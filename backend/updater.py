@@ -276,6 +276,11 @@ class AutoUpdater:
         valid_modes = {p["id"] for p in MIRROR_PRESETS}
         if cfg.get("mirror_mode") not in valid_modes:
             cfg["mirror_mode"] = "auto"
+        # One-time upgrade from legacy v1.0.3 default "direct" -> "auto" (24-thread multi-source swarm)
+        if cfg.get("mirror_mode") == "direct" and not cfg.get("migrated_swarm_v107"):
+            cfg["mirror_mode"] = "auto"
+            cfg["migrated_swarm_v107"] = True
+            self.store.set_setting(SETTINGS_KEY, cfg)
         return cfg
 
     def get_public_config(self) -> dict[str, Any]:
@@ -300,6 +305,7 @@ class AutoUpdater:
             valid_modes = {p["id"] for p in MIRROR_PRESETS}
             if mirror_mode.strip() in valid_modes:
                 cfg["mirror_mode"] = mirror_mode.strip()
+                cfg["migrated_swarm_v107"] = True
         if auto_check is not None:
             cfg["auto_check"] = bool(auto_check)
         self.store.set_setting(SETTINGS_KEY, cfg)

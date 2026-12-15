@@ -1231,16 +1231,19 @@ async function openUpdateModal() {
   state.updateModalOpen = true;
   openModal("版本与在线更新", `
     <div id="upd-dynamic-slot" style="display:flex;flex-direction:column;gap:10px"></div>
-    <div class="update-settings-body">
-      <div class="field-group">
-        <label class="field-label">下载线路</label>
-        <select id="upd-mirror-mode" class="field-input">${mirrorOptions}</select>
+    <details class="drawer update-settings-drawer" open>
+      <summary>${SVG.chev}<span>更新设置（下载线路）</span></summary>
+      <div class="update-settings-body">
+        <div class="field-group">
+          <label class="field-label">下载线路（默认智能满速，自动聚合最快节点）</label>
+          <select id="upd-mirror-mode" class="field-input">${mirrorOptions}</select>
+        </div>
+        <label class="update-check-row">
+          <input id="upd-auto-check" type="checkbox" ${cfg.auto_check !== false ? "checked" : ""} />
+          <span>每次打开「星屿 · Aether」时自动静默检查更新</span>
+        </label>
       </div>
-      <label class="update-check-row">
-        <input id="upd-auto-check" type="checkbox" ${cfg.auto_check !== false ? "checked" : ""} />
-        <span>每次打开「星屿 · Aether」时自动静默检查更新</span>
-      </label>
-    </div>
+    </details>
   `);
 
   renderUpdateDynamicSlot();

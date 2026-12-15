@@ -9,7 +9,8 @@
 param(
     [string]$Version = "",
     [string]$Notes = "",
-    [string]$GithubRepo = "Lyrics-Kirito/aether-desk"
+    [string]$GithubRepo = "Lyrics-Kirito/aether-desk",
+    [switch]$FastHotPatch
 )
 
 $ErrorActionPreference = "Stop"
@@ -43,12 +44,20 @@ Set-Location $Root
 & $PyExe -m py_compile launch.pyw backend/version.py backend/updater.py backend/paths.py backend/store.py backend/server.py backend/agy_adapter.py
 if ($LASTEXITCODE -ne 0) { throw "py_compile failed" }
 
-if (Test-Path "$Root\dist\Aether") { Remove-Item "$Root\dist\Aether" -Recurse -Force }
-if (Test-Path "$Root\build") { Remove-Item "$Root\build" -Recurse -Force }
+if ($FastHotPatch -and (Test-Path "$Root\dist\Aether\Aether.exe") -and (Test-Path "$Root\dist\Aether\_internal\app_code")) {
+    Write-Host "=== FastHotPatch mode: preserving Aether.exe & core_fingerprint ===" -ForegroundColor Yellow
+    if (Test-Path "$Root\dist\Aether\_internal\frontend") { Remove-Item "$Root\dist\Aether\_internal\frontend" -Recurse -Force }
+    if (Test-Path "$Root\dist\Aether\_internal\app_code\backend") { Remove-Item "$Root\dist\Aether\_internal\app_code\backend" -Recurse -Force }
+    Copy-Item "$Root\frontend" "$Root\dist\Aether\_internal\frontend" -Recurse -Force
+    Copy-Item "$Root\backend" "$Root\dist\Aether\_internal\app_code\backend" -Recurse -Force
+} else {
+    if (Test-Path "$Root\dist\Aether") { Remove-Item "$Root\dist\Aether" -Recurse -Force }
+    if (Test-Path "$Root\build") { Remove-Item "$Root\build" -Recurse -Force }
 
-& $PyiExe --clean --noconfirm "$Root\packaging\Aether.spec"
-if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
-if (Test-Path "$Root\build") { Remove-Item "$Root\build" -Recurse -Force }
+    & $PyiExe --clean --noconfirm "$Root\packaging\Aether.spec"
+    if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
+    if (Test-Path "$Root\build") { Remove-Item "$Root\build" -Recurse -Force }
+}
 
 # Remove any __pycache__ inside app_code/backend so builds & hot-patches stay clean and reproducible
 $appPyCache = "$Root\dist\Aether\_internal\app_code\backend\__pycache__"
