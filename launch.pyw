@@ -509,6 +509,24 @@ def _apply_native_window_chrome(dark: bool = False) -> None:
             if hicon_small:
                 _ICON_HANDLES.append(hicon_small)
                 user32.SendMessageW(hwnd, WM_SETICON, 0, hicon_small)
+        # Restore WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU (without WS_CAPTION) so clicking
+        # the Windows taskbar icon natively toggles Minimize <-> Restore/Foreground like Antigravity!
+        GWL_STYLE = -16
+        WS_MINIMIZEBOX = 0x00020000
+        WS_MAXIMIZEBOX = 0x00010000
+        WS_SYSMENU = 0x00080000
+        WS_CAPTION = 0x00C00000
+        user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        user32.GetWindowLongW.restype = ctypes.c_long
+        user32.SetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long]
+        user32.SetWindowLongW.restype = ctypes.c_long
+        cur_style = int(user32.GetWindowLongW(hwnd, GWL_STYLE))
+        new_style = (cur_style | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU) & ~WS_CAPTION
+        if new_style != cur_style:
+            user32.SetWindowLongW(hwnd, GWL_STYLE, new_style)
+            # SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+            user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)
+
         dwmapi = ctypes.windll.dwmapi
         val_dark = ctypes.c_int(1 if dark else 0)
         dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val_dark), ctypes.sizeof(val_dark))

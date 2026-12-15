@@ -1,0 +1,952 @@
+"""Multi-Account Isolated Profile Pool & Seamless Quota Auto-Failover Manager.
+
+Uses official documented CLI profile isolation:
+- Antigravity (`agy.exe`): isolated `USERPROFILE` + `HOME` per profile under `<data_dir>/profiles/antigravity/<id>`
+- Codex (`codex.exe`): isolated `CODEX_HOME` per profile under `<data_dir>/profiles/codex/<id>`
+
+Each profile authenticates independently through official OAuth / API Key flows,
+retains its own persistent login state & refresh tokens, monitors live remaining quota,
+and seamlessly switches + hands off conversation context when quota falls below the
+user-configured threshold (default 10%) or hits a rate limit.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from .agy_adapter import AntigravityAdapter, find_agy_exe
+from .codex_adapter import CodexAdapter, _get_windows_proxy_env, find_codex_exe
+from .paths import get_data_dir
+from .store import Store
+
+BroadcastFn = Callable[[dict[str, Any]], Awaitable[None]]
+
+POOL_SETTING_KEY = "account_pool_v1"
+SUPPORTED_ENGINES = ("antigravity", "codex")
+
+QUOTA_ERROR_RE = re.compile(
+    r"(?:429|resource[_\s-]?exhausted|rate[\s_-]?limit|quota[\s_-]?(?:exceeded|exhausted|reached|limit)|"
+    r"usage[\s_-]?limit|limit[\s_-]?reached|too\s+many\s+requests|insufficient[_\s]?quota|"
+    r"spend[_\s]?control|额度已用尽|额度不足|配额不足|触发限流)",
+    re.IGNORECASE,
+)
+
+EMAIL_RE = re.compile(r"Signed in as\s+([^\s(]+)", re.IGNORECASE)
+PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+
+
+def is_quota_error_text(text: str) -> bool:
+    return bool(text and QUOTA_ERROR_RE.search(text))
+
+
+def _default_engine_state() -> dict[str, Any]:
+    return {
+        "active_id": "default",
+        "auto_switch": True,
+        "threshold_pct": 10,
+        "profiles": [
+            {
+                "id": "default",
+                "label": "主账号（系统默认）",
+                "is_default": True,
+                "created_at": time.time(),
+                "last_email": "",
+                "last_plan": "",
+                "last_signed_in": False,
+                "last_usage": [],
+                "last_min_pct": None,
+                "last_group_pcts": {},
+                "last_checked_at": 0.0,
+                "cooldown_until": 0.0,
+            }
+        ],
+    }
+
+
+class AccountPoolManager:
+    """Manages multiple simultaneously signed-in profiles for Antigravity and Codex."""
+
+    def __init__(
+        self,
+        store: Store,
+        agy: AntigravityAdapter,
+        codex: CodexAdapter,
+        broadcast: BroadcastFn,
+    ) -> None:
+        self.store = store
+        self.agy = agy
+        self.codex = codex
+        self.broadcast = broadcast
+        self._locks: dict[str, asyncio.Lock] = {
+            "antigravity": asyncio.Lock(),
+            "codex": asyncio.Lock(),
+        }
+        self._post_refresh_ts: dict[str, float] = {}
+        self._login_watchers: dict[str, asyncio.Task[None]] = {}
+        self._state: dict[str, dict[str, Any]] = self._load_state()
+        # Apply persisted active profiles to adapters right away before startup warmup
+        self._sync_adapter_profile_config("antigravity")
+        self._sync_adapter_profile_config("codex")
+
+    # ---------- Persistence & Profile Paths ----------
+
+    def _load_state(self) -> dict[str, dict[str, Any]]:
+        raw = self.store.get_setting(POOL_SETTING_KEY)
+        state: dict[str, dict[str, Any]] = {}
+        for eng in SUPPORTED_ENGINES:
+            eng_raw = raw.get(eng) if isinstance(raw, dict) else None
+            if not isinstance(eng_raw, dict):
+                state[eng] = _default_engine_state()
+                continue
+            profs = eng_raw.get("profiles")
+            if not isinstance(profs, list) or not profs:
+                profs = _default_engine_state()["profiles"]
+            # Ensure default profile always exists at index 0
+            if not any(isinstance(p, dict) and p.get("id") == "default" for p in profs):
+                profs.insert(0, _default_engine_state()["profiles"][0])
+            clean_profs: list[dict[str, Any]] = []
+            for p in profs:
+                if not isinstance(p, dict) or not p.get("id"):
+                    continue
+                clean_profs.append(
+                    {
+                        "id": str(p["id"]),
+                        "label": str(p.get("label") or ("主账号（系统默认）" if p["id"] == "default" else p["id"])),
+                        "is_default": bool(p["id"] == "default"),
+                        "created_at": float(p.get("created_at") or time.time()),
+                        "last_email": str(p.get("last_email") or ""),
+                        "last_plan": str(p.get("last_plan") or ""),
+                        "last_signed_in": bool(p.get("last_signed_in", False)),
+                        "last_usage": list(p.get("last_usage") or []),
+                        "last_min_pct": p.get("last_min_pct") if isinstance(p.get("last_min_pct"), (int, float)) else None,
+                        "last_group_pcts": dict(p.get("last_group_pcts") or {}),
+                        "last_checked_at": float(p.get("last_checked_at") or 0.0),
+                        "cooldown_until": float(p.get("cooldown_until") or 0.0),
+                    }
+                )
+            active_id = str(eng_raw.get("active_id") or "default")
+            if not any(p["id"] == active_id for p in clean_profs):
+                active_id = "default"
+            thresh = eng_raw.get("threshold_pct", 10)
+            try:
+                thresh = max(0, min(50, int(thresh)))
+            except Exception:
+                thresh = 10
+            state[eng] = {
+                "active_id": active_id,
+                "auto_switch": bool(eng_raw.get("auto_switch", True)),
+                "threshold_pct": thresh,
+                "profiles": clean_profs,
+            }
+        return state
+
+    def _save_state(self) -> None:
+        self.store.set_setting(POOL_SETTING_KEY, self._state)
+
+    def _profile_dir(self, engine: str, profile_id: str) -> Path | None:
+        if profile_id == "default":
+            return None
+        d = get_data_dir() / "profiles" / engine / profile_id
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def get_profile_env_overrides(self, engine: str, profile_id: str) -> dict[str, str]:
+        pdir = self._profile_dir(engine, profile_id)
+        if pdir is None:
+            return {}
+        if engine == "antigravity":
+            return {"USERPROFILE": str(pdir), "HOME": str(pdir)}
+        if engine == "codex":
+            return {"CODEX_HOME": str(pdir)}
+        return {}
+
+    def _build_env(self, engine: str, profile_id: str) -> dict[str, str]:
+        env = _get_windows_proxy_env()
+        env.update(self.get_profile_env_overrides(engine, profile_id))
+        return env
+
+    def _sync_adapter_profile_config(self, engine: str) -> None:
+        active_id = self._state[engine]["active_id"]
+        overrides = self.get_profile_env_overrides(engine, active_id)
+        if engine == "antigravity":
+            self.agy.configure_profile(active_id, overrides)
+        elif engine == "codex":
+            self.codex.configure_profile(active_id, overrides)
+
+    def _find_profile(self, engine: str, profile_id: str) -> dict[str, Any] | None:
+        for p in self._state[engine]["profiles"]:
+            if p["id"] == profile_id:
+                return p
+        return None
+
+    # ---------- Public Read Views ----------
+
+    def get_pool_view(self, engine: str) -> dict[str, Any]:
+        if engine not in SUPPORTED_ENGINES:
+            raise ValueError(f"Unsupported engine: {engine}")
+        st = self._state[engine]
+        now = time.time()
+        active_id = st["active_id"]
+        profiles_out = []
+        signed_in_count = 0
+        active_profile = None
+        for p in st["profiles"]:
+            if p.get("last_signed_in"):
+                signed_in_count += 1
+            in_cooldown = float(p.get("cooldown_until") or 0.0) > now
+            item = {
+                "id": p["id"],
+                "label": p["label"],
+                "is_default": p["is_default"],
+                "active": p["id"] == active_id,
+                "signed_in": bool(p.get("last_signed_in")),
+                "email": p.get("last_email") or "",
+                "plan": p.get("last_plan") or "",
+                "min_pct": p.get("last_min_pct"),
+                "group_pcts": dict(p.get("last_group_pcts") or {}),
+                "usage": list(p.get("last_usage") or []),
+                "checked_at": float(p.get("last_checked_at") or 0.0),
+                "in_cooldown": in_cooldown,
+                "cooldown_remaining_s": max(0, int(float(p.get("cooldown_until") or 0.0) - now)) if in_cooldown else 0,
+            }
+            if item["active"]:
+                active_profile = item
+            profiles_out.append(item)
+        return {
+            "engine": engine,
+            "active_id": active_id,
+            "active_label": active_profile["label"] if active_profile else "",
+            "active_email": active_profile["email"] if active_profile else "",
+            "active_min_pct": active_profile["min_pct"] if active_profile else None,
+            "auto_switch": bool(st["auto_switch"]),
+            "threshold_pct": int(st["threshold_pct"]),
+            "signed_in_count": signed_in_count,
+            "total_count": len(profiles_out),
+            "profiles": profiles_out,
+        }
+
+    def get_all_pools_view(self) -> dict[str, dict[str, Any]]:
+        return {eng: self.get_pool_view(eng) for eng in SUPPORTED_ENGINES}
+
+    async def _broadcast_pool(self, engine: str) -> None:
+        await self.broadcast(
+            {
+                "type": "account_pool_updated",
+                "engine": engine,
+                "pool": self.get_pool_view(engine),
+            }
+        )
+
+    # ---------- Config & Profile CRUD ----------
+
+    async def update_policy(
+        self, engine: str, *, auto_switch: bool | None = None, threshold_pct: int | None = None
+    ) -> dict[str, Any]:
+        if engine not in SUPPORTED_ENGINES:
+            raise ValueError(f"Unsupported engine: {engine}")
+        st = self._state[engine]
+        if auto_switch is not None:
+            st["auto_switch"] = bool(auto_switch)
+        if threshold_pct is not None:
+            st["threshold_pct"] = max(0, min(50, int(threshold_pct)))
+        self._save_state()
+        await self._broadcast_pool(engine)
+        return self.get_pool_view(engine)
+
+    async def add_profile(self, engine: str, label: str = "") -> dict[str, Any]:
+        if engine not in SUPPORTED_ENGINES:
+            raise ValueError(f"Unsupported engine: {engine}")
+        st = self._state[engine]
+        idx = len(st["profiles"]) + 1
+        clean_label = (label or "").strip()[:40] or (
+            f"Pro 备用账号 #{idx - 1}" if engine == "antigravity" else f"Codex 账号 #{idx - 1}"
+        )
+        pid = f"p_{uuid.uuid4().hex[:8]}"
+        self._profile_dir(engine, pid)  # ensure directory exists
+        prof = {
+            "id": pid,
+            "label": clean_label,
+            "is_default": False,
+            "created_at": time.time(),
+            "last_email": "",
+            "last_plan": "",
+            "last_signed_in": False,
+            "last_usage": [],
+            "last_min_pct": None,
+            "last_group_pcts": {},
+            "last_checked_at": 0.0,
+            "cooldown_until": 0.0,
+        }
+        st["profiles"].append(prof)
+        self._save_state()
+        await self._broadcast_pool(engine)
+        return {"ok": True, "profile_id": pid, "label": clean_label, "pool": self.get_pool_view(engine)}
+
+    async def rename_profile(self, engine: str, profile_id: str, label: str) -> dict[str, Any]:
+        p = self._find_profile(engine, profile_id)
+        if not p:
+            raise ValueError("未找到对应账号配置")
+        clean = (label or "").strip()[:40]
+        if not clean:
+            raise ValueError("账号备注名不能为空")
+        p["label"] = clean
+        self._save_state()
+        await self._broadcast_pool(engine)
+        return self.get_pool_view(engine)
+
+    async def delete_profile(self, engine: str, profile_id: str) -> dict[str, Any]:
+        if profile_id == "default":
+            raise ValueError("系统默认主账号不可删除（可退出登录或改名）")
+        p = self._find_profile(engine, profile_id)
+        if not p:
+            raise ValueError("未找到对应账号配置")
+        if self._state[engine]["active_id"] == profile_id:
+            await self.switch_profile(engine, "default", reason="deleted_active")
+        self._state[engine]["profiles"] = [
+            x for x in self._state[engine]["profiles"] if x["id"] != profile_id
+        ]
+        self._save_state()
+        pdir = get_data_dir() / "profiles" / engine / profile_id
+        if pdir.exists():
+            try:
+                shutil.rmtree(pdir, ignore_errors=True)
+            except Exception:
+                pass
+        await self._broadcast_pool(engine)
+        return self.get_pool_view(engine)
+
+    # ---------- Probing Live Auth & Quota ----------
+
+    async def _run_cmd(
+        self, args: list[str], env: dict[str, str], timeout: float = 12.0, stdin_text: str | None = None
+    ) -> tuple[int, str, str]:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            stdin=asyncio.subprocess.PIPE if stdin_text is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+            creationflags=creationflags,
+        )
+        try:
+            in_bytes = stdin_text.encode("utf-8") if stdin_text is not None else None
+            out, err = await asyncio.wait_for(proc.communicate(input=in_bytes), timeout=timeout)
+            return (
+                int(proc.returncode or 0),
+                out.decode("utf-8", errors="replace").strip(),
+                err.decode("utf-8", errors="replace").strip(),
+            )
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            return -1, "", "timeout"
+
+    @staticmethod
+    def _parse_agy_usage(raw_json_or_text: str) -> tuple[list[dict[str, Any]], dict[str, int], int | None]:
+        rows: list[dict[str, Any]] = []
+        group_pcts: dict[str, int] = {}
+
+        def _record_row(group: str, window: str, rem_str: str, resets: str = "") -> None:
+            m = PCT_RE.search(rem_str or "")
+            pct = int(round(float(m.group(1)))) if m else None
+            rows.append(
+                {
+                    "group": group,
+                    "window": window,
+                    "remaining": rem_str or (f"{pct}%" if pct is not None else ""),
+                    "pct": pct,
+                    "resets_at": resets,
+                }
+            )
+            if pct is not None:
+                gl = group.lower()
+                bucket_key = "gemini" if "gemini" in gl else ("third_party" if ("claude" in gl or "gpt" in gl) else "other")
+                if bucket_key not in group_pcts or pct < group_pcts[bucket_key]:
+                    group_pcts[bucket_key] = pct
+
+        parsed_json = None
+        try:
+            parsed_json = json.loads(raw_json_or_text)
+        except Exception:
+            parsed_json = None
+
+        if isinstance(parsed_json, dict):
+            resp_txt = parsed_json.get("response") or ""
+            for line in resp_txt.splitlines():
+                parts = [p.strip() for p in line.split("\t")]
+                if len(parts) >= 3 and parts[0]:
+                    _record_row(parts[0], parts[1], parts[2], parts[3] if len(parts) >= 4 else "")
+            if not rows:
+                groups = ((parsed_json.get("command") or {}).get("data") or {}).get("groups") or []
+                for g in groups:
+                    gname = str(g.get("name") or "Quota")
+                    for b in g.get("buckets") or []:
+                        rem = b.get("remainingPercent")
+                        if rem is None:
+                            rem = b.get("remaining_percent")
+                        rem_str = f"{int(round(float(rem)))}%" if isinstance(rem, (int, float)) else str(b.get("remaining") or "")
+                        _record_row(gname, str(b.get("name") or b.get("id") or ""), rem_str, str(b.get("resetTime") or ""))
+        else:
+            for line in (raw_json_or_text or "").splitlines():
+                parts = [p.strip() for p in line.split("\t")]
+                if len(parts) >= 3 and parts[0]:
+                    _record_row(parts[0], parts[1], parts[2], parts[3] if len(parts) >= 4 else "")
+
+        if "gemini" in group_pcts:
+            min_pct: int | None = group_pcts["gemini"]
+        elif group_pcts:
+            min_pct = min(group_pcts.values())
+        else:
+            min_pct = None
+        return rows, group_pcts, min_pct
+
+    @staticmethod
+    def _parse_codex_limits(rl_result: dict[str, Any] | None) -> tuple[list[dict[str, Any]], dict[str, int], int | None, str]:
+        if not isinstance(rl_result, dict):
+            return [], {}, None, ""
+        rl = rl_result.get("rateLimits") or {}
+        if not isinstance(rl, dict):
+            return [], {}, None, ""
+        plan = str(rl.get("planType") or "")
+        credits = rl.get("credits") or {}
+        if isinstance(credits, dict) and credits.get("unlimited"):
+            return [{"group": "Codex", "window": "Unlimited", "remaining": "100%", "pct": 100, "resets_at": ""}], {"codex": 100}, 100, plan
+        if rl.get("rateLimitReachedType") or rl.get("spendControlReached"):
+            return [{"group": "Codex", "window": "Limit Reached", "remaining": "0%", "pct": 0, "resets_at": ""}], {"codex": 0}, 0, plan
+
+        rows: list[dict[str, Any]] = []
+        rem_vals: list[int] = []
+        for key, label in (("primary", "主周期额度"), ("secondary", "长周期额度")):
+            bucket = rl.get(key)
+            if isinstance(bucket, dict) and isinstance(bucket.get("usedPercent"), (int, float)):
+                rem = max(0, min(100, int(round(100 - float(bucket["usedPercent"])))))
+                rem_vals.append(rem)
+                mins = bucket.get("windowDurationMins")
+                wlabel = label
+                if isinstance(mins, (int, float)) and mins > 0:
+                    if mins >= 1440:
+                        wlabel = f"{int(round(mins / 1440))}天周期"
+                    elif mins >= 60:
+                        wlabel = f"{int(round(mins / 60))}小时周期"
+                rows.append(
+                    {
+                        "group": "Codex",
+                        "window": wlabel,
+                        "remaining": f"{rem}%",
+                        "pct": rem,
+                        "resets_at": str(bucket.get("resetsAt") or ""),
+                    }
+                )
+        min_pct = min(rem_vals) if rem_vals else None
+        group_pcts = {"codex": min_pct} if min_pct is not None else {}
+        return rows, group_pcts, min_pct, plan
+
+    async def _probe_codex_rpc_oneshot(self, env: dict[str, str], timeout: float = 10.0) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        exe = find_codex_exe()
+        if not exe:
+            return None, None
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = await asyncio.create_subprocess_exec(
+            exe,
+            "app-server",
+            "--stdio",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+            creationflags=creationflags,
+            limit=8 * 1024 * 1024,
+        )
+
+        async def _rpc(req_id: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            assert proc.stdin and proc.stdout
+            proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}) + "\n").encode("utf-8"))
+            await proc.stdin.drain()
+            while True:
+                line = await proc.stdout.readline()
+                if not line:
+                    return {}
+                try:
+                    obj = json.loads(line.decode("utf-8", errors="replace"))
+                except Exception:
+                    continue
+                if obj.get("id") == req_id:
+                    return obj.get("result") or {}
+
+        try:
+            await asyncio.wait_for(_rpc(1, "initialize", {"clientInfo": {"name": "aether-probe", "version": "1.0"}}), timeout=timeout)
+            assert proc.stdin
+            proc.stdin.write((json.dumps({"jsonrpc": "2.0", "method": "initialized", "params": {}}) + "\n").encode("utf-8"))
+            await proc.stdin.drain()
+            acc = await asyncio.wait_for(_rpc(2, "account/read", {}), timeout=timeout)
+            rl = None
+            try:
+                rl = await asyncio.wait_for(_rpc(3, "account/rateLimits/read", {}), timeout=timeout)
+            except Exception:
+                rl = None
+            return acc, rl
+        except Exception:
+            return None, None
+        finally:
+            try:
+                proc.terminate()
+                await asyncio.wait_for(proc.wait(), timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    async def probe_profile(self, engine: str, profile_id: str, *, save: bool = True) -> dict[str, Any] | None:
+        p = self._find_profile(engine, profile_id)
+        if not p:
+            return None
+        env = self._build_env(engine, profile_id)
+        now = time.time()
+
+        if engine == "antigravity":
+            exe = find_agy_exe()
+            if not exe:
+                return p
+            rc, out, err = await self._run_cmd([exe, "login", "--status"], env=env, timeout=10.0)
+            signed_in = rc == 0 and "signed in" in (out + " " + err).lower()
+            p["last_signed_in"] = signed_in
+            if signed_in:
+                m = EMAIL_RE.search(out or err)
+                if m:
+                    p["last_email"] = m.group(1).strip()
+                p["last_plan"] = "Google OAuth"
+                rc_u, out_u, _ = await self._run_cmd([exe, "usage", "--json"], env=env, timeout=14.0)
+                if rc_u == 0 and out_u:
+                    rows, gpcts, min_pct = self._parse_agy_usage(out_u)
+                    p["last_usage"] = rows
+                    p["last_group_pcts"] = gpcts
+                    p["last_min_pct"] = min_pct
+                    if min_pct is not None and min_pct > int(self._state[engine]["threshold_pct"]):
+                        p["cooldown_until"] = 0.0
+            else:
+                p["last_email"] = ""
+                p["last_plan"] = ""
+                p["last_usage"] = []
+                p["last_group_pcts"] = {}
+                p["last_min_pct"] = None
+            p["last_checked_at"] = now
+
+        elif engine == "codex":
+            exe = find_codex_exe()
+            if not exe:
+                return p
+            is_active = self._state["codex"]["active_id"] == profile_id
+            acc_res: dict[str, Any] | None = None
+            rl_res: dict[str, Any] | None = None
+
+            if is_active and self.codex.is_running():
+                acc_res, rl_res = await self.codex.read_account_and_limits()
+            else:
+                # Lightweight check first so brand-new empty profiles don't even spawn app-server
+                rc_s, out_s, err_s = await self._run_cmd([exe, "login", "status"], env=env, timeout=8.0)
+                status_txt = (out_s + " " + err_s).lower()
+                pdir = self._profile_dir("codex", profile_id)
+                has_cfg = bool(pdir is None or (pdir / "auth.json").is_file() or (pdir / "config.toml").is_file())
+                if rc_s == 0 or ("logged in" in status_txt) or has_cfg:
+                    acc_res, rl_res = await self._probe_codex_rpc_oneshot(env, timeout=10.0)
+                else:
+                    acc_res, rl_res = None, None
+
+            if acc_res is not None:
+                acc_obj = acc_res.get("account") if isinstance(acc_res, dict) else None
+                requires_auth = bool(acc_res.get("requiresOpenaiAuth", True)) if isinstance(acc_res, dict) else True
+                rows, gpcts, min_pct, plan = self._parse_codex_limits(rl_res)
+                if isinstance(acc_obj, dict) and (acc_obj.get("email") or acc_obj.get("type")):
+                    p["last_signed_in"] = True
+                    p["last_email"] = str(acc_obj.get("email") or acc_obj.get("type") or "ChatGPT")
+                    p["last_plan"] = plan or str(acc_obj.get("planType") or acc_obj.get("type") or "ChatGPT")
+                elif not requires_auth:
+                    p["last_signed_in"] = True
+                    p["last_email"] = "API / 网关已连"
+                    p["last_plan"] = plan or "API"
+                else:
+                    p["last_signed_in"] = False
+                    p["last_email"] = ""
+                    p["last_plan"] = ""
+                p["last_usage"] = rows
+                p["last_group_pcts"] = gpcts
+                p["last_min_pct"] = min_pct
+                if min_pct is not None and min_pct > int(self._state[engine]["threshold_pct"]):
+                    p["cooldown_until"] = 0.0
+            else:
+                p["last_signed_in"] = False
+                p["last_email"] = ""
+                p["last_plan"] = ""
+                p["last_usage"] = []
+                p["last_group_pcts"] = {}
+                p["last_min_pct"] = None
+            p["last_checked_at"] = now
+
+        if save:
+            self._save_state()
+        return p
+
+    async def refresh_all_profiles(self, engine: str) -> dict[str, Any]:
+        if engine not in SUPPORTED_ENGINES:
+            raise ValueError(f"Unsupported engine: {engine}")
+        pids = [p["id"] for p in self._state[engine]["profiles"]]
+        await asyncio.gather(
+            *(self.probe_profile(engine, pid, save=False) for pid in pids),
+            return_exceptions=True,
+        )
+        self._save_state()
+        await self._broadcast_pool(engine)
+        return self.get_pool_view(engine)
+
+    # ---------- Official Login / Logout per Profile ----------
+
+    async def _watch_login_process(self, engine: str, profile_id: str, proc: subprocess.Popen[Any]) -> None:
+        try:
+            deadline = time.monotonic() + 300.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    break
+                await asyncio.sleep(1.0)
+            p = await self.probe_profile(engine, profile_id, save=True)
+            await self._broadcast_pool(engine)
+            if p and p.get("last_signed_in"):
+                # If this is currently the active profile, restart adapter to pick up fresh credentials
+                if self._state[engine]["active_id"] == profile_id:
+                    if engine == "antigravity":
+                        await self.agy.restart()
+                    else:
+                        await self.codex.restart()
+                await self.broadcast(
+                    {
+                        "type": "account_login_completed",
+                        "engine": engine,
+                        "profile_id": profile_id,
+                        "label": p["label"],
+                        "email": p.get("last_email") or "",
+                        "min_pct": p.get("last_min_pct"),
+                    }
+                )
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+
+    async def start_profile_login(self, engine: str, profile_id: str) -> dict[str, Any]:
+        p = self._find_profile(engine, profile_id)
+        if not p:
+            raise ValueError("未找到对应账号配置")
+        env = self._build_env(engine, profile_id)
+        if engine == "antigravity":
+            exe = find_agy_exe()
+            if not exe:
+                raise RuntimeError("未在本机找到 agy.exe")
+            proc = subprocess.Popen([exe, "login"], env=env)
+            key = f"agy:{profile_id}"
+            old = self._login_watchers.get(key)
+            if old and not old.done():
+                old.cancel()
+            self._login_watchers[key] = asyncio.create_task(self._watch_login_process("antigravity", profile_id, proc))
+            return {
+                "ok": True,
+                "profile_id": profile_id,
+                "message": f"已为「{p['label']}」启动 Antigravity 官方 Google 登录，请在浏览器中选择对应账号完成授权（完成后会自动识别状态与额度）。",
+            }
+        if engine == "codex":
+            exe = find_codex_exe()
+            if not exe:
+                raise RuntimeError("未在本机找到 codex.exe")
+            proc = subprocess.Popen([exe, "login"], env=env)
+            key = f"codex:{profile_id}"
+            old = self._login_watchers.get(key)
+            if old and not old.done():
+                old.cancel()
+            self._login_watchers[key] = asyncio.create_task(self._watch_login_process("codex", profile_id, proc))
+            return {
+                "ok": True,
+                "profile_id": profile_id,
+                "message": f"已为「{p['label']}」启动 Codex 官方 ChatGPT 登录，请在浏览器中完成授权（完成后会自动识别状态与额度）。",
+            }
+        raise ValueError(f"Unsupported engine: {engine}")
+
+    async def login_codex_profile_api_key(self, profile_id: str, api_key: str) -> dict[str, Any]:
+        p = self._find_profile("codex", profile_id)
+        if not p:
+            raise ValueError("未找到对应账号配置")
+        exe = find_codex_exe()
+        if not exe:
+            raise RuntimeError("未在本机找到 codex.exe")
+        env = self._build_env("codex", profile_id)
+        rc, out, err = await self._run_cmd(
+            [exe, "login", "--with-api-key"],
+            env=env,
+            timeout=15.0,
+            stdin_text=api_key.strip() + "\n",
+        )
+        if rc != 0:
+            raise RuntimeError(err or out or "API Key 登录失败")
+        if self._state["codex"]["active_id"] == profile_id:
+            await self.codex.restart()
+        await self.probe_profile("codex", profile_id, save=True)
+        await self._broadcast_pool("codex")
+        return {"ok": True, "pool": self.get_pool_view("codex")}
+
+    async def logout_profile(self, engine: str, profile_id: str) -> dict[str, Any]:
+        p = self._find_profile(engine, profile_id)
+        if not p:
+            raise ValueError("未找到对应账号配置")
+        env = self._build_env(engine, profile_id)
+        if engine == "antigravity":
+            exe = find_agy_exe()
+            if exe:
+                await self._run_cmd([exe, "logout"], env=env, timeout=12.0)
+        elif engine == "codex":
+            exe = find_codex_exe()
+            if exe:
+                await self._run_cmd([exe, "logout"], env=env, timeout=12.0)
+        p["last_signed_in"] = False
+        p["last_email"] = ""
+        p["last_plan"] = ""
+        p["last_usage"] = []
+        p["last_group_pcts"] = {}
+        p["last_min_pct"] = None
+        p["cooldown_until"] = 0.0
+        p["last_checked_at"] = time.time()
+        self._save_state()
+        if self._state[engine]["active_id"] == profile_id:
+            if engine == "antigravity":
+                await self.agy.restart()
+            else:
+                await self.codex.restart()
+        await self._broadcast_pool(engine)
+        return self.get_pool_view(engine)
+
+    # ---------- Seamless Hot-Switching & Quota Auto-Failover ----------
+
+    def _effective_pct_for_model(self, engine: str, profile: dict[str, Any], model_id: str = "") -> int | None:
+        gpcts = profile.get("last_group_pcts") or {}
+        if engine == "antigravity":
+            ml = (model_id or "").lower()
+            if any(k in ml for k in ("claude", "gpt", "opus", "sonnet", "haiku", "o3", "o4")):
+                if "third_party" in gpcts:
+                    return int(gpcts["third_party"])
+            if "gemini" in gpcts:
+                return int(gpcts["gemini"])
+        val = profile.get("last_min_pct")
+        return int(val) if isinstance(val, (int, float)) else None
+
+    async def switch_profile(
+        self,
+        engine: str,
+        profile_id: str,
+        *,
+        reason: str = "manual",
+    ) -> dict[str, Any]:
+        if engine not in SUPPORTED_ENGINES:
+            raise ValueError(f"Unsupported engine: {engine}")
+        async with self._locks[engine]:
+            target = self._find_profile(engine, profile_id)
+            if not target:
+                raise ValueError("未找到目标账号")
+            prev_id = self._state[engine]["active_id"]
+            prev = self._find_profile(engine, prev_id)
+            self._state[engine]["active_id"] = profile_id
+            self._save_state()
+
+            overrides = self.get_profile_env_overrides(engine, profile_id)
+            if engine == "antigravity":
+                self.agy.configure_profile(profile_id, overrides)
+                await self.agy.restart()
+            elif engine == "codex":
+                self.codex.configure_profile(profile_id, overrides)
+                await self.codex.restart()
+
+            # Refresh newly activated profile snapshot
+            await self.probe_profile(engine, profile_id, save=True)
+            pool = self.get_pool_view(engine)
+            await self._broadcast_pool(engine)
+            await self.broadcast(
+                {
+                    "type": "account_switched",
+                    "engine": engine,
+                    "from_id": prev_id,
+                    "from_label": prev["label"] if prev else "",
+                    "to_id": profile_id,
+                    "to_label": target["label"],
+                    "to_email": target.get("last_email") or "",
+                    "to_min_pct": target.get("last_min_pct"),
+                    "reason": reason,
+                }
+            )
+            return {
+                "ok": True,
+                "from_id": prev_id,
+                "from_label": prev["label"] if prev else "",
+                "to_id": profile_id,
+                "to_label": target["label"],
+                "to_email": target.get("last_email") or "",
+                "to_min_pct": target.get("last_min_pct"),
+                "pool": pool,
+            }
+
+    async def _pick_best_backup(
+        self,
+        engine: str,
+        model_id: str,
+        *,
+        exclude_ids: set[str],
+        min_required_pct: int,
+    ) -> tuple[dict[str, Any] | None, int | None]:
+        now = time.time()
+        candidates = [
+            p
+            for p in self._state[engine]["profiles"]
+            if p["id"] not in exclude_ids and float(p.get("cooldown_until") or 0.0) <= now
+        ]
+        if not candidates:
+            return None, None
+
+        # Refresh candidates whose snapshot is stale (> 45s) or unchecked
+        stale = [p for p in candidates if (now - float(p.get("last_checked_at") or 0.0)) > 45.0]
+        if stale:
+            await asyncio.gather(
+                *(self.probe_profile(engine, p["id"], save=False) for p in stale),
+                return_exceptions=True,
+            )
+            self._save_state()
+
+        ranked: list[tuple[int, int, dict[str, Any], int | None]] = []
+        for idx, p in enumerate(candidates):
+            if not p.get("last_signed_in"):
+                continue
+            pct = self._effective_pct_for_model(engine, p, model_id)
+            if pct is not None and pct <= min_required_pct:
+                continue
+            # Prefer highest known remaining %; unknown (e.g. unlimited/API) ranks at 95
+            score = pct if pct is not None else 95
+            ranked.append((score, -idx, p, pct))
+        if not ranked:
+            return None, None
+        ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        _, _, best_prof, best_pct = ranked[0]
+        return best_prof, best_pct
+
+    async def ensure_healthy_before_turn(self, engine: str, model_id: str = "") -> dict[str, Any] | None:
+        """Proactively switch accounts BEFORE a turn if active quota <= threshold_pct."""
+        if engine not in SUPPORTED_ENGINES:
+            return None
+        st = self._state[engine]
+        if not st.get("auto_switch", True) or len(st["profiles"]) < 2:
+            return None
+
+        active_id = st["active_id"]
+        active = self._find_profile(engine, active_id)
+        if not active:
+            return None
+        threshold = int(st.get("threshold_pct", 10))
+        now = time.time()
+
+        # Refresh active quota if stale (> 45s)
+        if (now - float(active.get("last_checked_at") or 0.0)) > 45.0:
+            await self.probe_profile(engine, active_id, save=True)
+
+        active_pct = self._effective_pct_for_model(engine, active, model_id)
+        in_cooldown = float(active.get("cooldown_until") or 0.0) > now
+        needs_switch = (
+            (not active.get("last_signed_in"))
+            or in_cooldown
+            or (active_pct is not None and active_pct <= threshold)
+        )
+        if not needs_switch:
+            return None
+
+        best, best_pct = await self._pick_best_backup(
+            engine, model_id, exclude_ids={active_id}, min_required_pct=threshold
+        )
+        if not best:
+            return None
+
+        from_label = active["label"]
+        res = await self.switch_profile(engine, best["id"], reason="threshold")
+        return {
+            "switched": True,
+            "reason": "threshold",
+            "threshold": threshold,
+            "from_id": active_id,
+            "from_label": from_label,
+            "from_pct": active_pct,
+            "to_id": best["id"],
+            "to_label": best["label"],
+            "to_pct": best_pct if best_pct is not None else res.get("to_min_pct"),
+        }
+
+    async def failover_on_quota_error(
+        self, engine: str, model_id: str, exclude_ids: set[str]
+    ) -> dict[str, Any] | None:
+        """Reactively switch to the healthiest backup account when an engine hits 429 / quota limit."""
+        if engine not in SUPPORTED_ENGINES:
+            return None
+        st = self._state[engine]
+        if not st.get("auto_switch", True) or len(st["profiles"]) < 2:
+            return None
+
+        active_id = st["active_id"]
+        active = self._find_profile(engine, active_id)
+        if active:
+            active["cooldown_until"] = time.time() + 180.0
+            active["last_min_pct"] = 0
+            self._save_state()
+        excluded = set(exclude_ids) | {active_id}
+
+        best, best_pct = await self._pick_best_backup(
+            engine, model_id, exclude_ids=excluded, min_required_pct=0
+        )
+        if not best:
+            await self._broadcast_pool(engine)
+            return None
+
+        from_label = active["label"] if active else active_id
+        res = await self.switch_profile(engine, best["id"], reason="quota_error")
+        return {
+            "switched": True,
+            "reason": "quota_error",
+            "from_id": active_id,
+            "from_label": from_label,
+            "to_id": best["id"],
+            "to_label": best["label"],
+            "to_pct": best_pct if best_pct is not None else res.get("to_min_pct"),
+        }
+
+    def schedule_post_turn_refresh(self, engine: str) -> None:
+        """Quietly refresh active account quota after a turn so UI & next-turn threshold stay accurate."""
+        if engine not in SUPPORTED_ENGINES:
+            return
+        now = time.time()
+        if (now - self._post_refresh_ts.get(engine, 0.0)) < 15.0:
+            return
+        self._post_refresh_ts[engine] = now
+
+        async def _job() -> None:
+            try:
+                pid = self._state[engine]["active_id"]
+                await self.probe_profile(engine, pid, save=True)
+                await self._broadcast_pool(engine)
+            except Exception:
+                pass
+
+        try:
+            asyncio.create_task(_job())
+        except RuntimeError:
+            pass

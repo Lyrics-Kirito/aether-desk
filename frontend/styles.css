@@ -1511,3 +1511,180 @@ body.light .chat-stage.drag-over::after { background: rgba(255, 255, 255, 0.92);
   color: var(--text-secondary);
   cursor: pointer;
 }
+
+/* ---------- Multi-Account Pool & Auto-Failover Modal ---------- */
+.acc-policy-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 11px 13px;
+  border-radius: 11px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+.acc-policy-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.acc-thresh-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.acc-thresh-chip {
+  padding: 3px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-family: var(--font-mono);
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+.acc-thresh-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+.acc-thresh-chip.active {
+  background: var(--agy-soft);
+  border-color: rgba(142, 168, 255, 0.5);
+  color: var(--agy-tint);
+  font-weight: 600;
+}
+.acc-thresh-input {
+  width: 54px;
+  padding: 3px 6px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-family: var(--font-mono);
+  text-align: center;
+}
+.acc-pool-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 290px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.acc-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  transition: border-color 0.15s ease;
+}
+.acc-card.active {
+  border-color: rgba(101, 198, 148, 0.55);
+  background: color-mix(in srgb, var(--codex-soft) 32%, var(--bg-elevated));
+}
+.acc-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.acc-card-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.acc-card-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.acc-badge {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 99px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.acc-badge.active {
+  background: var(--codex-soft);
+  border-color: rgba(101, 198, 148, 0.45);
+  color: var(--ok-dot);
+  font-weight: 600;
+}
+.acc-badge.ready {
+  background: var(--agy-soft);
+  border-color: rgba(142, 168, 255, 0.4);
+  color: var(--agy-tint);
+}
+.acc-badge.warn {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.35);
+  color: #d97706;
+}
+.acc-quota-bar-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.acc-quota-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 99px;
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+.acc-quota-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--ok-dot);
+  transition: width 0.25s ease;
+}
+.acc-quota-fill.mid { background: #eab308; }
+.acc-quota-fill.low { background: #ef4444; }
+.acc-quota-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+}
+.acc-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.acc-inline-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+.acc-add-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding-top: 2px;
+}
+.acc-add-bar .auth-input {
+  flex: 1;
+}

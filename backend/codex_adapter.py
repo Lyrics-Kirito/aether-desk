@@ -101,6 +101,34 @@ class CodexAdapter:
         self._loaded_threads: set[str] = set()
         self._cached_models: list[dict[str, Any]] = []
         self._last_error: str | None = None
+        self._profile_id: str = "default"
+        self._profile_env: dict[str, str] = {}
+
+    def configure_profile(self, profile_id: str, env_overrides: dict[str, str]) -> None:
+        self._profile_id = profile_id or "default"
+        self._profile_env = dict(env_overrides or {})
+
+    def is_running(self) -> bool:
+        return bool(self._proc is not None and self._proc.returncode is None and self._initialized)
+
+    def _build_env(self) -> dict[str, str]:
+        env = _get_windows_proxy_env()
+        if self._profile_env:
+            env.update(self._profile_env)
+        return env
+
+    async def read_account_and_limits(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        try:
+            await self.ensure_started()
+            acc = await self.rpc("account/read", {}, timeout=8.0)
+            rl = None
+            try:
+                rl = await self.rpc("account/rateLimits/read", {}, timeout=8.0)
+            except Exception:
+                rl = None
+            return acc, rl
+        except Exception:
+            return None, None
 
     def set_callbacks(
         self,
@@ -126,7 +154,7 @@ class CodexAdapter:
         if not exe:
             raise RuntimeError("未在本机找到 codex.exe，请先安装 Codex 桌面端或 CLI。")
         self._codex_exe = exe
-        env = _get_windows_proxy_env()
+        env = self._build_env()
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         self._proc = await asyncio.create_subprocess_exec(
             exe,
@@ -459,6 +487,12 @@ class CodexAdapter:
             except Exception:
                 pass
 
+            rate_limits = None
+            try:
+                rate_limits = await self.rpc("account/rateLimits/read", {}, timeout=6.0)
+            except Exception:
+                pass
+
             account_info = acc.get("account")
             auth_mode = "chatgpt" if (account_info and account_info.get("type") == "chatgpt") else (
                 "api" if provider != "openai" or not acc.get("requiresOpenaiAuth") else "logged_out"
@@ -467,9 +501,11 @@ class CodexAdapter:
                 "engine": "codex",
                 "ready": True,
                 "exe": self._codex_exe,
+                "profile_id": self._profile_id,
                 "auth_mode": auth_mode,
                 "provider": provider,
                 "account": account_info,
+                "rate_limits": rate_limits,
                 "providers": providers_list,
                 "models": models,
                 "default_model": cfg_obj.get("model") or "gpt-6.3-astra-fast",

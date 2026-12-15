@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import subprocess
 import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from .account_pool import AccountPoolManager, is_quota_error_text
 from .agy_adapter import AntigravityAdapter
 from .codex_adapter import CodexAdapter
 from .extra_engines import EXTRA_SPECS, ExtraEngineManager
@@ -44,11 +46,13 @@ class Coordinator:
         agy: AntigravityAdapter,
         broadcast: BroadcastFn,
         extra: ExtraEngineManager | None = None,
+        account_pool: AccountPoolManager | None = None,
     ) -> None:
         self.store = store
         self.codex = codex
         self.agy = agy
         self.extra = extra
+        self.account_pool = account_pool
         self.broadcast = broadcast
         self._room_tasks: dict[str, asyncio.Task[None]] = {}
         self._pending_approvals: dict[str, asyncio.Future[str]] = {}
@@ -192,6 +196,9 @@ class Coordinator:
         elif engine == "antigravity":
             last_seq = int(room["agy_last_seen_seq"])
             need_full_intro = last_seq == 0
+            if not self.agy.is_session_loaded(room.get("agy_session_id")):
+                last_seq = 0
+                need_full_intro = True
         else:
             last_seq = 0
             need_full_intro = True
@@ -224,7 +231,7 @@ class Coordinator:
                 if txt and ("加入当前对话" in txt or "移出当前对话" in txt):
                     transcript_lines.append(f"[系统通知]: {txt}")
                 continue
-            if m["sender"] == engine and not (need_full_intro and (engine not in ("codex", "antigravity") or room.get("codex_last_seen_seq", 0) > 0)):
+            if m["sender"] == engine and not need_full_intro:
                 continue
             who = "用户" if m["sender"] == "user" else ENGINE_LABELS.get(m["sender"], "系统")
             body = (m.get("content") or "").strip()
@@ -267,6 +274,36 @@ class Coordinator:
         room = self.store.get_room(room_id)
         if not room:
             raise ValueError("Room deleted")
+
+        active_model = (
+            room["codex_model"] if engine == "codex" else (room["agy_model"] if engine == "antigravity" else "")
+        )
+
+        # Proactive threshold-based seamless account switch BEFORE starting the turn
+        if self.account_pool and engine in ("antigravity", "codex"):
+            try:
+                pre_sw = await self.account_pool.ensure_healthy_before_turn(engine, active_model)
+                if pre_sw and pre_sw.get("switched"):
+                    if engine == "antigravity":
+                        self.store.update_room(room_id, agy_session_id=None, agy_last_seen_seq=0)
+                    else:
+                        self.store.update_room(room_id, codex_thread_id=None, codex_last_seen_seq=0)
+                    room = self.store.get_room(room_id) or room
+                    eng_name = ENGINE_LABELS.get(engine, engine)
+                    from_pct_s = f"{pre_sw['from_pct']}%" if pre_sw.get("from_pct") is not None else "不足"
+                    to_pct_s = f"（余 {pre_sw['to_pct']}%）" if pre_sw.get("to_pct") is not None else ""
+                    div = self.store.add_message(
+                        room_id=room_id,
+                        sender="system",
+                        kind="divider",
+                        content=(
+                            f"⚡ {eng_name} 账号「{pre_sw['from_label']}」剩余额度 {from_pct_s}"
+                            f"（≤ 下限 {pre_sw['threshold']}%），已无缝切换至「{pre_sw['to_label']}」{to_pct_s}，上下文已自动衔接"
+                        ),
+                    )
+                    await self.broadcast({"type": "message_created", "message": div})
+            except Exception:
+                pass
 
         prompt_text, attachments, latest_seq = self._build_incremental_prompt(
             room, engine, role_directive, extra_attachments
@@ -366,68 +403,120 @@ class Coordinator:
                 await self.broadcast({"type": "workspace_diff", "room_id": room_id, "diff": d})
 
         status = "done"
+        final_text = ""
+        final_thinking = ""
+        tried_profiles: set[str] = set()
+        if self.account_pool and engine in ("antigravity", "codex"):
+            tried_profiles.add(self.account_pool.get_pool_view(engine)["active_id"])
+
         try:
-            if engine == "codex":
-                res = await self.codex.send_turn(
-                    room_id=room_id,
-                    thread_id=room.get("codex_thread_id"),
-                    cwd=room["workspace_dir"],
-                    prompt_text=prompt_text,
-                    attachments=attachments,
-                    model=room["codex_model"],
-                    effort="low" if fast_live else room["codex_effort"],
-                    approval_policy=room["codex_approval"],
-                    sandbox="read-only" if override_readonly else room["codex_sandbox"],
-                    on_thinking=on_thinking,
-                    on_text=on_text,
-                    on_tool=on_tool,
-                    on_usage=on_usage,
-                    on_diff=on_diff,
-                )
-                final_text = "".join(text_buf).strip() or res.get("text", "")
-                final_thinking = "".join(thinking_buf).strip() or res.get("thinking", "")
-                self.store.update_room(
-                    room_id,
-                    codex_thread_id=res.get("thread_id"),
-                    codex_last_seen_seq=latest_seq,
-                )
-            elif engine == "antigravity":
-                res = await self.agy.send_turn(
-                    room_id=room_id,
-                    session_id=room.get("agy_session_id"),
-                    cwd=room["workspace_dir"],
-                    prompt_text=prompt_text,
-                    attachments=attachments,
-                    model=room["agy_model"],
-                    effort="low" if fast_live else room["agy_effort"],
-                    mode="plan" if override_readonly else room["agy_mode"],
-                    auto_approve=(room["agy_mode"] == "full-auto"),
-                    on_thinking=on_thinking,
-                    on_text=on_text,
-                    on_tool=on_tool,
-                    on_usage=on_usage,
-                )
-                final_text = "".join(text_buf).strip() or res.get("text", "")
-                final_thinking = "".join(thinking_buf).strip() or res.get("thinking", "")
-                self.store.update_room(
-                    room_id,
-                    agy_session_id=res.get("session_id"),
-                    agy_last_seen_seq=latest_seq,
-                )
-            elif self.extra and engine in EXTRA_SPECS:
-                res = await self.extra.send_turn(
-                    engine=engine,
-                    cwd=room["workspace_dir"],
-                    prompt_text=prompt_text,
-                    attachments=attachments,
-                    effort="low" if fast_live else "medium",
-                    on_thinking=on_thinking,
-                    on_text=on_text,
-                )
-                final_text = "".join(text_buf).strip() or res.get("text", "")
-                final_thinking = "".join(thinking_buf).strip() or res.get("thinking", "")
-            else:
-                raise RuntimeError(f"未注册的引擎：{engine}")
+            for _attempt in range(4):
+                try:
+                    if engine == "codex":
+                        res = await self.codex.send_turn(
+                            room_id=room_id,
+                            thread_id=room.get("codex_thread_id"),
+                            cwd=room["workspace_dir"],
+                            prompt_text=prompt_text,
+                            attachments=attachments,
+                            model=room["codex_model"],
+                            effort="low" if fast_live else room["codex_effort"],
+                            approval_policy=room["codex_approval"],
+                            sandbox="read-only" if override_readonly else room["codex_sandbox"],
+                            on_thinking=on_thinking,
+                            on_text=on_text,
+                            on_tool=on_tool,
+                            on_usage=on_usage,
+                            on_diff=on_diff,
+                        )
+                        err_obj = res.get("error")
+                        err_str = json.dumps(err_obj, ensure_ascii=False) if isinstance(err_obj, dict) else str(err_obj or "")
+                        if (res.get("status") == "failed" or err_str) and is_quota_error_text(err_str):
+                            raise RuntimeError(err_str or "Codex quota limit reached")
+                        final_text = "".join(text_buf).strip() or res.get("text", "")
+                        final_thinking = "".join(thinking_buf).strip() or res.get("thinking", "")
+                        self.store.update_room(
+                            room_id,
+                            codex_thread_id=res.get("thread_id"),
+                            codex_last_seen_seq=latest_seq,
+                        )
+                    elif engine == "antigravity":
+                        res = await self.agy.send_turn(
+                            room_id=room_id,
+                            session_id=room.get("agy_session_id"),
+                            cwd=room["workspace_dir"],
+                            prompt_text=prompt_text,
+                            attachments=attachments,
+                            model=room["agy_model"],
+                            effort="low" if fast_live else room["agy_effort"],
+                            mode="plan" if override_readonly else room["agy_mode"],
+                            auto_approve=(room["agy_mode"] == "full-auto"),
+                            on_thinking=on_thinking,
+                            on_text=on_text,
+                            on_tool=on_tool,
+                            on_usage=on_usage,
+                        )
+                        final_text = "".join(text_buf).strip() or res.get("text", "")
+                        final_thinking = "".join(thinking_buf).strip() or res.get("thinking", "")
+                        self.store.update_room(
+                            room_id,
+                            agy_session_id=res.get("session_id"),
+                            agy_last_seen_seq=latest_seq,
+                        )
+                    elif self.extra and engine in EXTRA_SPECS:
+                        res = await self.extra.send_turn(
+                            engine=engine,
+                            cwd=room["workspace_dir"],
+                            prompt_text=prompt_text,
+                            attachments=attachments,
+                            effort="low" if fast_live else "medium",
+                            on_thinking=on_thinking,
+                            on_text=on_text,
+                        )
+                        final_text = "".join(text_buf).strip() or res.get("text", "")
+                        final_thinking = "".join(thinking_buf).strip() or res.get("thinking", "")
+                    else:
+                        raise RuntimeError(f"未注册的引擎：{engine}")
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if (
+                        self.account_pool
+                        and engine in ("antigravity", "codex")
+                        and is_quota_error_text(str(exc))
+                    ):
+                        sw = await self.account_pool.failover_on_quota_error(
+                            engine, active_model, tried_profiles
+                        )
+                        if sw and sw.get("switched"):
+                            tried_profiles.add(sw["to_id"])
+                            text_buf.clear()
+                            thinking_buf.clear()
+                            tools_map.clear()
+                            tools_order.clear()
+                            if engine == "antigravity":
+                                self.store.update_room(room_id, agy_session_id=None, agy_last_seen_seq=0)
+                            else:
+                                self.store.update_room(room_id, codex_thread_id=None, codex_last_seen_seq=0)
+                            room = self.store.get_room(room_id) or room
+                            prompt_text, attachments, latest_seq = self._build_incremental_prompt(
+                                room, engine, role_directive, extra_attachments
+                            )
+                            eng_name = ENGINE_LABELS.get(engine, engine)
+                            to_pct_s = f"（余 {sw['to_pct']}%）" if sw.get("to_pct") is not None else ""
+                            div = self.store.add_message(
+                                room_id=room_id,
+                                sender="system",
+                                kind="divider",
+                                content=(
+                                    f"⚡ {eng_name} 账号「{sw['from_label']}」触发额度上限，"
+                                    f"已无缝切换至「{sw['to_label']}」{to_pct_s}并自动继续回复"
+                                ),
+                            )
+                            await self.broadcast({"type": "message_created", "message": div})
+                            continue
+                    raise
         except asyncio.CancelledError:
             final_text = "".join(text_buf).strip() or "（已手动中止）"
             final_thinking = "".join(thinking_buf).strip()
@@ -438,6 +527,8 @@ class Coordinator:
             status = "error"
         finally:
             await self._set_engine_busy(room_id, engine, False)
+            if self.account_pool and engine in ("antigravity", "codex"):
+                self.account_pool.schedule_post_turn_refresh(engine)
 
         msg = await ensure_msg_created()
         msg_id = msg["id"]

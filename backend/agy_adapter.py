@@ -57,6 +57,21 @@ class AntigravityAdapter:
             {"value": "high", "label": "High"},
             {"value": "xhigh", "label": "Extra High"},
         ]
+        self._profile_id: str = "default"
+        self._profile_env: dict[str, str] = {}
+
+    def configure_profile(self, profile_id: str, env_overrides: dict[str, str]) -> None:
+        self._profile_id = profile_id or "default"
+        self._profile_env = dict(env_overrides or {})
+
+    def is_session_loaded(self, session_id: str | None) -> bool:
+        return bool(session_id and session_id in self._session_cwds)
+
+    def _build_env(self) -> dict[str, str]:
+        env = _get_windows_proxy_env()
+        if self._profile_env:
+            env.update(self._profile_env)
+        return env
 
     def set_callbacks(
         self,
@@ -84,7 +99,7 @@ class AntigravityAdapter:
                 "未在本机找到 agy.exe，请先安装官方 Antigravity CLI。"
             )
         self._agy_exe = exe
-        env = _get_windows_proxy_env()
+        env = self._build_env()
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         self._proc = await asyncio.create_subprocess_exec(
             exe,
@@ -355,7 +370,7 @@ class AntigravityAdapter:
         exe = find_agy_exe()
         if not exe:
             return ""
-        env = _get_windows_proxy_env()
+        env = self._build_env()
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = await asyncio.create_subprocess_exec(
             exe,
@@ -453,6 +468,7 @@ class AntigravityAdapter:
                 "engine": "antigravity",
                 "ready": True,
                 "exe": self._agy_exe,
+                "profile_id": self._profile_id,
                 "auth_mode": "google_oauth" if logged_in else "logged_out",
                 "auth_methods": self._init_result.get("authMethods") or [],
                 "models": self._cached_models,
@@ -486,7 +502,7 @@ class AntigravityAdapter:
         exe = find_agy_exe()
         if not exe:
             raise RuntimeError("未找到 agy.exe")
-        env = _get_windows_proxy_env()
+        env = self._build_env()
         # Launch in a small console window so Google OAuth URL / browser callback completes cleanly
         subprocess.Popen([exe, "login"], env=env)
         return {"ok": True, "message": "已启动 Antigravity 官方 Google 登录，请在弹出的浏览器中完成授权，完成后点击刷新状态。"}

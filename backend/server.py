@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from .account_pool import SUPPORTED_ENGINES, AccountPoolManager
 from .agy_adapter import AntigravityAdapter
 from .attachments import (
     inspect_local_path,
@@ -92,7 +93,10 @@ class ConnectionHub:
 
 
 hub = ConnectionHub()
-coordinator = Coordinator(store, codex, agy, hub.broadcast, extra=extra_engines)
+account_pool = AccountPoolManager(store, agy, codex, hub.broadcast)
+coordinator = Coordinator(
+    store, codex, agy, hub.broadcast, extra=extra_engines, account_pool=account_pool
+)
 updater = AutoUpdater(store, hub.broadcast)
 
 
@@ -117,6 +121,11 @@ async def _warmup() -> None:
     await asyncio.gather(
         codex.ensure_started(),
         agy.ensure_started(),
+        return_exceptions=True,
+    )
+    await asyncio.gather(
+        account_pool.refresh_all_profiles("antigravity"),
+        account_pool.refresh_all_profiles("codex"),
         return_exceptions=True,
     )
 
@@ -152,6 +161,7 @@ async def engines_status(refresh: bool = False) -> dict[str, Any]:
         "codex": c_stat,
         "antigravity": a_stat,
         **extras,
+        "account_pools": account_pool.get_all_pools_view(),
         "pending_approvals": coordinator.list_pending_approvals(),
     }
 
@@ -258,6 +268,115 @@ async def extra_engine_switch_model(engine: str, req: ExtraModelSwitchRequest) -
         await hub.broadcast({"type": "message_created", "message": div})
     await hub.broadcast({"type": "engine_auth_updated", "engine": engine})
     return {"ok": True, "model": new_model}
+
+
+# ---------- Multi-Account Pool & Seamless Auto-Failover ----------
+
+class AccountPolicyRequest(BaseModel):
+    auto_switch: bool | None = None
+    threshold_pct: int | None = None
+
+
+class AddProfileRequest(BaseModel):
+    label: str = ""
+    start_login: bool = False
+
+
+class RenameProfileRequest(BaseModel):
+    label: str
+
+
+class ProfileLoginRequest(BaseModel):
+    mode: str = "oauth"  # 'oauth' | 'api_key'
+    api_key: str | None = None
+
+
+@app.get("/api/accounts/{engine}")
+async def get_account_pool(engine: str) -> dict[str, Any]:
+    if engine not in SUPPORTED_ENGINES:
+        raise HTTPException(404, f"Unsupported engine: {engine}")
+    return account_pool.get_pool_view(engine)
+
+
+@app.post("/api/accounts/{engine}/refresh")
+async def refresh_account_pool(engine: str) -> dict[str, Any]:
+    if engine not in SUPPORTED_ENGINES:
+        raise HTTPException(404, f"Unsupported engine: {engine}")
+    return await account_pool.refresh_all_profiles(engine)
+
+
+@app.post("/api/accounts/{engine}/policy")
+async def update_account_policy(engine: str, req: AccountPolicyRequest) -> dict[str, Any]:
+    if engine not in SUPPORTED_ENGINES:
+        raise HTTPException(404, f"Unsupported engine: {engine}")
+    return await account_pool.update_policy(
+        engine, auto_switch=req.auto_switch, threshold_pct=req.threshold_pct
+    )
+
+
+@app.post("/api/accounts/{engine}/profiles")
+async def create_account_profile(engine: str, req: AddProfileRequest) -> dict[str, Any]:
+    if engine not in SUPPORTED_ENGINES:
+        raise HTTPException(404, f"Unsupported engine: {engine}")
+    res = await account_pool.add_profile(engine, req.label)
+    if req.start_login:
+        login_res = await account_pool.start_profile_login(engine, res["profile_id"])
+        res["login"] = login_res
+    return res
+
+
+@app.post("/api/accounts/{engine}/profiles/{profile_id}/switch")
+async def switch_account_profile(engine: str, profile_id: str) -> dict[str, Any]:
+    if engine not in SUPPORTED_ENGINES:
+        raise HTTPException(404, f"Unsupported engine: {engine}")
+    try:
+        return await account_pool.switch_profile(engine, profile_id, reason="manual")
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/accounts/{engine}/profiles/{profile_id}/login")
+async def login_account_profile(engine: str, profile_id: str, req: ProfileLoginRequest) -> dict[str, Any]:
+    if engine not in SUPPORTED_ENGINES:
+        raise HTTPException(404, f"Unsupported engine: {engine}")
+    try:
+        if engine == "codex" and req.mode == "api_key":
+            if not (req.api_key or "").strip():
+                raise ValueError("请输入有效的 API Key")
+            return await account_pool.login_codex_profile_api_key(profile_id, req.api_key or "")
+        return await account_pool.start_profile_login(engine, profile_id)
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/accounts/{engine}/profiles/{profile_id}/logout")
+async def logout_account_profile(engine: str, profile_id: str) -> dict[str, Any]:
+    if engine not in SUPPORTED_ENGINES:
+        raise HTTPException(404, f"Unsupported engine: {engine}")
+    try:
+        return await account_pool.logout_profile(engine, profile_id)
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.patch("/api/accounts/{engine}/profiles/{profile_id}")
+async def rename_account_profile(engine: str, profile_id: str, req: RenameProfileRequest) -> dict[str, Any]:
+    if engine not in SUPPORTED_ENGINES:
+        raise HTTPException(404, f"Unsupported engine: {engine}")
+    try:
+        return await account_pool.rename_profile(engine, profile_id, req.label)
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.delete("/api/accounts/{engine}/profiles/{profile_id}")
+async def delete_account_profile(engine: str, profile_id: str) -> dict[str, Any]:
+    if engine not in SUPPORTED_ENGINES:
+        raise HTTPException(404, f"Unsupported engine: {engine}")
+    try:
+        return await account_pool.delete_profile(engine, profile_id)
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
 
 
 # ---------- Rooms & Settings (with automatic model/permission switch dividers!) ----------
