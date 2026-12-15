@@ -275,6 +275,9 @@ async def extra_engine_switch_model(engine: str, req: ExtraModelSwitchRequest) -
 class AccountPolicyRequest(BaseModel):
     auto_switch: bool | None = None
     threshold_pct: int | None = None
+    short_threshold_pct: int | None = None
+    weekly_threshold_pct: int | None = None
+    api_balance_threshold: float | None = None
 
 
 class AddProfileRequest(BaseModel):
@@ -313,8 +316,23 @@ async def update_account_policy(engine: str, req: AccountPolicyRequest) -> dict[
     if engine not in SUPPORTED_ENGINES:
         raise HTTPException(404, f"Unsupported engine: {engine}")
     return await account_pool.update_policy(
-        engine, auto_switch=req.auto_switch, threshold_pct=req.threshold_pct
+        engine,
+        auto_switch=req.auto_switch,
+        threshold_pct=req.threshold_pct,
+        short_threshold_pct=req.short_threshold_pct,
+        weekly_threshold_pct=req.weekly_threshold_pct,
+        api_balance_threshold=req.api_balance_threshold,
     )
+
+
+@app.post("/api/accounts/{engine}/profiles/{profile_id}/primary")
+async def set_primary_account_profile(engine: str, profile_id: str) -> dict[str, Any]:
+    if engine not in SUPPORTED_ENGINES:
+        raise HTTPException(404, f"Unsupported engine: {engine}")
+    try:
+        return await account_pool.set_primary_profile(engine, profile_id)
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
 
 
 @app.post("/api/accounts/{engine}/profiles")

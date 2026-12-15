@@ -292,16 +292,22 @@ class Coordinator:
                         self.store.update_room(room_id, codex_thread_id=None, codex_last_seen_seq=0)
                     room = self.store.get_room(room_id) or room
                     eng_name = ENGINE_LABELS.get(engine, engine)
-                    from_pct_s = f"{pre_sw['from_pct']}%" if pre_sw.get("from_pct") is not None else "不足"
-                    to_pct_s = f"（余 {pre_sw['to_pct']}%）" if pre_sw.get("to_pct") is not None else ""
+                    detail_s = pre_sw.get("detail") or "额度低于设定下限"
+                    to_sum = f"（{pre_sw['to_summary']}）" if pre_sw.get("to_summary") else (
+                        f"（余 {pre_sw['to_pct']}%）" if pre_sw.get("to_pct") is not None else ""
+                    )
+                    if pre_sw.get("reason") == "primary_prefer":
+                        div_txt = f"★ {eng_name} {detail_s}，已自动优先切回主账号「{pre_sw['to_label']}」{to_sum}，上下文已自动衔接"
+                    else:
+                        div_txt = (
+                            f"⚡ {eng_name} 账号「{pre_sw['from_label']}」触发切换（{detail_s}），"
+                            f"已无缝切换至余量最高的「{pre_sw['to_label']}」{to_sum}，上下文已自动衔接"
+                        )
                     div = self.store.add_message(
                         room_id=room_id,
                         sender="system",
                         kind="divider",
-                        content=(
-                            f"⚡ {eng_name} 账号「{pre_sw['from_label']}」剩余额度 {from_pct_s}"
-                            f"（≤ 下限 {pre_sw['threshold']}%），已无缝切换至「{pre_sw['to_label']}」{to_pct_s}，上下文已自动衔接"
-                        ),
+                        content=div_txt,
                     )
                     await self.broadcast({"type": "message_created", "message": div})
             except Exception:
@@ -527,14 +533,16 @@ class Coordinator:
                                 room, engine, role_directive, extra_attachments
                             )
                             eng_name = ENGINE_LABELS.get(engine, engine)
-                            to_pct_s = f"（余 {sw['to_pct']}%）" if sw.get("to_pct") is not None else ""
+                            to_sum = f"（{sw['to_summary']}）" if sw.get("to_summary") else (
+                                f"（余 {sw['to_pct']}%）" if sw.get("to_pct") is not None else ""
+                            )
                             div = self.store.add_message(
                                 room_id=room_id,
                                 sender="system",
                                 kind="divider",
                                 content=(
-                                    f"⚡ {eng_name} 账号「{sw['from_label']}」触发额度上限，"
-                                    f"已无缝切换至「{sw['to_label']}」{to_pct_s}并自动继续回复"
+                                    f"⚡ {eng_name} 账号「{sw['from_label']}」触发限流或余额不足，"
+                                    f"已无缝切换至「{sw['to_label']}」{to_sum}并自动继续回复"
                                 ),
                             )
                             await self.broadcast({"type": "message_created", "message": div})

@@ -499,9 +499,11 @@ function renderEngineCards() {
     pill.textContent = c.ready ? (c.auth_mode === "chatgpt" ? "账号" : c.auth_mode === "api" ? "已连" : "未登") : "离线";
     pill.className = `dot-pill ${c.ready ? (c.auth_mode === "logged_out" ? "warn" : "ok") : "err"}`;
     const cMulti = cPool && cPool.signed_in_count > 1 ? ` · ${cPool.signed_in_count} 账号` : "";
-    const cPct = cPool && cPool.active_min_pct != null ? ` · 余 ${cPool.active_min_pct}%` : "";
+    const cMetric = cPool && cPool.active_min_pct != null
+      ? ` · 余 ${cPool.active_min_pct}%`
+      : (cPool && cPool.active_balance != null ? ` · 余额 ${cPool.active_balance_currency || "$"}${Number(cPool.active_balance).toFixed(2)}` : "");
     const cTag = cPool && cPool.total_count > 1 && cPool.active_label ? cPool.active_label : (c.provider || "openai");
-    $("meta-codex").textContent = c.ready ? `${cTag}${cPct}${cMulti || ` · ${(c.models || []).length} 模型`}` : c.error || "未就绪";
+    $("meta-codex").textContent = c.ready ? `${cTag}${cMetric}${cMulti || ` · ${(c.models || []).length} 模型`}` : c.error || "未就绪";
   }
   const a = state.engines.antigravity;
   const aPool = state.accountPools.antigravity;
@@ -510,10 +512,14 @@ function renderEngineCards() {
     pill.textContent = a.ready ? (a.auth_mode === "google_oauth" ? "已登" : "未登") : "离线";
     pill.className = `dot-pill ${a.ready ? (a.auth_mode === "google_oauth" ? "ok" : "warn") : "err"}`;
     const q = (a.usage || [])[0];
-    const pctText = aPool && aPool.active_min_pct != null ? `${aPool.active_min_pct}%` : (q ? q.remaining : "");
+    const aMetric = aPool && aPool.active_min_pct != null
+      ? ` · 余 ${aPool.active_min_pct}%`
+      : (aPool && aPool.active_balance != null
+          ? ` · 余额 ${aPool.active_balance_currency || "$"}${Number(aPool.active_balance).toFixed(2)}`
+          : (q ? ` · 余 ${q.remaining}` : ""));
     const aMulti = aPool && aPool.signed_in_count > 1 ? ` · ${aPool.signed_in_count} 账号` : "";
     const aPrefix = aPool && aPool.total_count > 1 && aPool.active_label ? aPool.active_label : `${(a.models || []).length} 模型`;
-    $("meta-agy").textContent = a.ready ? `${aPrefix}${pctText ? ` · 余 ${pctText}` : ""}${aMulti}` : a.error || "未就绪";
+    $("meta-agy").textContent = a.ready ? `${aPrefix}${aMetric}${aMulti}` : a.error || "未就绪";
   }
   for (const id of ["claude", "deepseek", "doubao"]) {
     const e = state.engines[id];
@@ -1708,14 +1714,19 @@ function _formatUsageSummary(engine, prof) {
   const rows = prof.usage || [];
   if (!rows.length) return "";
   if (engine === "antigravity") {
+    const hasPrimarySummary = prof.short_pct != null || prof.weekly_pct != null;
     const parts = [];
     for (const r of rows) {
-      const g = (r.group || "").toLowerCase().includes("gemini") ? "Gemini" : "Claude/GPT";
+      const isGemini = (r.group || "").toLowerCase().includes("gemini");
+      if (hasPrimarySummary && isGemini) continue;
+      const g = isGemini ? "Gemini" : "Claude/GPT";
       const w = (r.window || "").toLowerCase().includes("five") ? "5h" : ((r.window || "").toLowerCase().includes("week") ? "周" : r.window);
       parts.push(`${g} ${w}: ${r.remaining}`);
     }
     return parts.slice(0, 4).map((t) => `<span>${escapeHtml(t)}</span>`).join("");
   }
+  const hasSummary = prof.short_pct != null || prof.weekly_pct != null;
+  if (hasSummary) return "";
   return rows.map((r) => `<span>${escapeHtml(r.window || r.group)}: ${escapeHtml(r.remaining)}</span>`).join("");
 }
 
@@ -1724,12 +1735,17 @@ function renderAccountPoolSlot(engine) {
   if (!slot) return;
   const pool = state.accountPools[engine] || {
     active_id: "default",
+    primary_id: "default",
     auto_switch: true,
-    threshold_pct: 10,
+    short_threshold_pct: 10,
+    weekly_threshold_pct: 10,
+    api_balance_threshold: 1.0,
     profiles: [],
   };
   const profiles = pool.profiles || [];
-  const thresh = Number(pool.threshold_pct ?? 10);
+  const shortTh = Number(pool.short_threshold_pct ?? pool.threshold_pct ?? 10);
+  const weeklyTh = Number(pool.weekly_threshold_pct ?? pool.threshold_pct ?? 10);
+  const balTh = Number(pool.api_balance_threshold ?? 1.0);
 
   const policyEl = $("acc-policy-slot");
   if (policyEl) {
@@ -1737,46 +1753,83 @@ function renderAccountPoolSlot(engine) {
       <div class="acc-policy-top">
         <label class="update-check-row" style="font-weight:600;color:var(--text-primary)">
           <input id="acc-auto-switch" type="checkbox" ${pool.auto_switch ? "checked" : ""} />
-          <span>额度不足 / 限流时自动无缝切换账号</span>
+          <span>多维额度 / 余额触达下限或限流时自动无缝切换</span>
         </label>
         <span class="acc-badge ready">在线 ${pool.signed_in_count || 0} / ${profiles.length}</span>
       </div>
-      <div class="acc-thresh-row">
-        <span>切换下限阈值：</span>
-        ${[5, 10, 15, 20].map((v) => `<button type="button" class="acc-thresh-chip ${thresh === v ? "active" : ""}" data-thresh="${v}">${v}%</button>`).join("")}
-        <input id="acc-thresh-input" class="acc-thresh-input" type="number" min="0" max="50" value="${thresh}" title="自定义切换下限（0-50%）" />
-        <span>%</span>
-        <button id="acc-thresh-save" type="button" class="mini-btn ghost">应用</button>
+      <div class="acc-thresh-grid">
+        <div class="acc-thresh-item">
+          <span>5小时 / 短周期下限 <span class="muted-text">(Pro 等含短周期号生效，Ultra 自动跳过)</span></span>
+          <div class="acc-thresh-ctrl">
+            ${[5, 10, 15, 20].map((v) => `<button type="button" class="acc-thresh-chip ${shortTh === v ? "active" : ""}" data-short-th="${v}">${v}%</button>`).join("")}
+            <input id="acc-short-input" class="acc-thresh-input" type="number" min="0" max="50" value="${shortTh}" />
+            <span>%</span>
+          </div>
+        </div>
+        <div class="acc-thresh-item">
+          <span>周额度 / 长周期下限 <span class="muted-text">(Pro / Ultra 等含周额度号生效)</span></span>
+          <div class="acc-thresh-ctrl">
+            ${[5, 10, 15, 20].map((v) => `<button type="button" class="acc-thresh-chip ${weeklyTh === v ? "active" : ""}" data-weekly-th="${v}">${v}%</button>`).join("")}
+            <input id="acc-weekly-input" class="acc-thresh-input" type="number" min="0" max="50" value="${weeklyTh}" />
+            <span>%</span>
+          </div>
+        </div>
+        <div class="acc-thresh-item">
+          <span>API / 中转余额下限 <span class="muted-text">(API Key / Sub2API 余额可查询时生效)</span></span>
+          <div class="acc-thresh-ctrl">
+            <span>$</span>
+            <input id="acc-bal-input" class="acc-thresh-input" style="width:66px" type="number" min="0" max="10000" step="0.5" value="${balTh}" />
+            <button id="acc-thresh-save" type="button" class="mini-btn">保存策略</button>
+          </div>
+        </div>
       </div>
-      <div class="muted-text">每个账号独立隔离保存官方登录态；当当前账号余量 ≤ ${thresh}% 或触发限流时，自动切到余量最高的已登录账号并续接最近 40 条上下文，无需重新验证。</div>
+      <div class="muted-text">任一维度触达下限或遇 429/402 限流即自动切换至余量最高的已登录账号并续接最近 40 条上下文；余量相同时优先使用 <strong>★ 主账号</strong>（随时支持手动切换）。</div>
     `;
-    const savePolicy = async (autoSw, thVal) => {
+    const savePolicy = async (autoSw, sVal, wVal, bVal) => {
       try {
         const res = await api(`/api/accounts/${engine}/policy`, {
           method: "POST",
-          body: JSON.stringify({ auto_switch: autoSw, threshold_pct: thVal }),
+          body: JSON.stringify({
+            auto_switch: autoSw,
+            short_threshold_pct: Math.max(0, Math.min(50, Math.round(Number(sVal)))),
+            weekly_threshold_pct: Math.max(0, Math.min(50, Math.round(Number(wVal)))),
+            api_balance_threshold: Math.max(0, Math.min(10000, Number(bVal))),
+          }),
         });
         state.accountPools[engine] = res;
         renderAccountPoolSlot(engine);
         renderEngineCards();
-        showToast(`已更新自动切换策略：${res.auto_switch ? `开启（下限 ${res.threshold_pct}%）` : "已关闭"}`);
+        showToast(
+          res.auto_switch
+            ? `自动切换已开启（5h ≤ ${res.short_threshold_pct}% · 周 ≤ ${res.weekly_threshold_pct}% · 余额 ≤ $${res.api_balance_threshold}）`
+            : "已关闭自动切换（仍可随时手动无缝切换）"
+        );
       } catch (e) {
         showToast(`保存策略失败：${e.message || e}`, "err");
       }
     };
-    $("acc-auto-switch").onchange = (ev) => savePolicy(ev.target.checked, Number($("acc-thresh-input").value || 10));
-    policyEl.querySelectorAll("[data-thresh]").forEach((btn) => {
-      btn.onclick = () => savePolicy($("acc-auto-switch").checked, Number(btn.dataset.thresh));
+    const readInputs = () => [
+      $("acc-auto-switch").checked,
+      Number($("acc-short-input").value || 0),
+      Number($("acc-weekly-input").value || 0),
+      Number($("acc-bal-input").value || 0),
+    ];
+    $("acc-auto-switch").onchange = () => savePolicy(...readInputs());
+    policyEl.querySelectorAll("[data-short-th]").forEach((btn) => {
+      btn.onclick = () => savePolicy($("acc-auto-switch").checked, Number(btn.dataset.shortTh), Number($("acc-weekly-input").value || 10), Number($("acc-bal-input").value || 1));
     });
-    $("acc-thresh-save").onclick = () => {
-      const v = Math.max(0, Math.min(50, Math.round(Number($("acc-thresh-input").value || 10))));
-      savePolicy($("acc-auto-switch").checked, v);
-    };
+    policyEl.querySelectorAll("[data-weekly-th]").forEach((btn) => {
+      btn.onclick = () => savePolicy($("acc-auto-switch").checked, Number($("acc-short-input").value || 10), Number(btn.dataset.weeklyTh), Number($("acc-bal-input").value || 1));
+    });
+    $("acc-thresh-save").onclick = () => savePolicy(...readInputs());
   }
 
   slot.innerHTML = profiles.map((p) => {
     const pct = p.min_pct != null ? Number(p.min_pct) : null;
-    const fillCls = pct == null ? "" : (pct <= thresh ? "low" : pct <= 25 ? "mid" : "");
+    const isShortLow = p.short_pct != null && Number(p.short_pct) <= shortTh;
+    const isWeeklyLow = p.weekly_pct != null && Number(p.weekly_pct) <= weeklyTh;
+    const isBalLow = p.balance != null && Number(p.balance) <= balTh;
+    const fillCls = (isShortLow || isWeeklyLow) ? "low" : (pct != null && pct <= 25 ? "mid" : "");
     const statusBadge = p.active
       ? `<span class="acc-badge active">当前使用</span>`
       : p.in_cooldown
@@ -1801,23 +1854,33 @@ function renderAccountPoolSlot(engine) {
           : (isAgy ? "支持 Google 账号登录 / Gemini API Key / Sub2API 中转三种方式" : "支持独立 ChatGPT 账号 / OpenAI API Key / Sub2API 中转三种方式")
       );
     }
-    const quotaHtml = p.signed_in && (pct != null || (p.usage && p.usage.length))
+    const balBadge = p.balance != null
+      ? `<span style="${isBalLow ? "color:#ef4444;font-weight:600" : ""}">余额 ${escapeHtml(p.balance_currency || "$")}${Number(p.balance).toFixed(2)}</span>`
+      : (p.auth_type === "gateway" && p.signed_in ? `<span class="muted-text">中转在线（余额接口未公开）</span>` : "");
+    const quotaHtml = p.signed_in && (pct != null || (p.usage && p.usage.length) || balBadge)
       ? `
         <div class="acc-quota-bar-wrap">
           ${pct != null ? `<div class="acc-quota-track"><div class="acc-quota-fill ${fillCls}" style="width:${Math.max(2, Math.min(100, pct))}%"></div></div>` : ""}
           <div class="acc-quota-meta">
-            ${pct != null ? `<span><strong>余 ${pct}%</strong></span>` : ""}
+            ${p.short_pct != null ? `<span style="${isShortLow ? "color:#ef4444;font-weight:600" : ""}"><strong>5h 余 ${p.short_pct}%</strong></span>` : ""}
+            ${p.weekly_pct != null ? `<span style="${isWeeklyLow ? "color:#ef4444;font-weight:600" : ""}"><strong>周余 ${p.weekly_pct}%</strong></span>` : ""}
+            ${p.short_pct == null && p.weekly_pct == null && pct != null ? `<span><strong>余 ${pct}%</strong></span>` : ""}
+            ${balBadge}
             ${_formatUsageSummary(engine, p)}
           </div>
         </div>
       `
       : "";
     const gwProto = p.gateway_protocol || "openai";
+    const logoutWarn = isAgy && p.is_default && p.auth_type === "oauth"
+      ? "注意：该槽位与本机 Antigravity 桌面版共享 Windows 凭据，退出会同步登出桌面版！"
+      : "退出后将清除该槽位已保存的登录态（不影响其他账号槽位）。";
     return `
       <div class="acc-card ${p.active ? "active" : ""}" data-prof-id="${escapeHtml(p.id)}">
         <div class="acc-card-head">
           <div class="acc-card-title">
             <span>${escapeHtml(p.label)}</span>
+            ${p.is_primary ? `<span class="acc-badge primary" title="额度相同时优先使用主账号">★ 主账号</span>` : ""}
             ${p.signed_in && authTagMap[p.auth_type] ? `<span class="acc-badge">${authTagMap[p.auth_type]}</span>` : ""}
           </div>
           ${statusBadge}
@@ -1826,13 +1889,29 @@ function renderAccountPoolSlot(engine) {
         ${quotaHtml}
         <div class="acc-card-actions">
           ${!p.active && p.signed_in ? `<button type="button" class="mini-btn" data-acc-act="switch" data-pid="${escapeHtml(p.id)}">⚡ 立即无缝切换</button>` : ""}
+          ${!p.is_primary ? `<button type="button" class="mini-btn ghost" data-acc-act="set-primary" data-pid="${escapeHtml(p.id)}" title="设为默认主账号（自动切换时余量相同优先使用）">★ 设为主账号</button>` : ""}
           <button type="button" class="mini-btn ghost" data-acc-act="login" data-pid="${escapeHtml(p.id)}" title="${isAgy ? "官方 Google 登录（提示：会同步更新本机 Antigravity 桌面端）" : "官方 ChatGPT 独立文件隔离登录（不影响 Codex 桌面端）"}">${isAgy ? "Google 登录" : "ChatGPT 登录"}</button>
           ${(!isAgy || isAgyBackup) ? `<button type="button" class="mini-btn ghost" data-acc-act="toggle-key" data-pid="${escapeHtml(p.id)}">API Key</button>` : ""}
           <button type="button" class="mini-btn ghost" data-acc-act="toggle-gw" data-pid="${escapeHtml(p.id)}">Sub2API / 中转</button>
           <button type="button" class="mini-btn ghost" data-acc-act="toggle-rename" data-pid="${escapeHtml(p.id)}">改名</button>
-          ${p.signed_in ? `<button type="button" class="mini-btn ghost" data-acc-act="logout" data-pid="${escapeHtml(p.id)}">退出</button>` : ""}
-          ${!p.is_default ? `<button type="button" class="mini-btn ghost" data-acc-act="delete" data-pid="${escapeHtml(p.id)}">删除</button>` : ""}
+          ${p.signed_in ? `<button type="button" class="mini-btn ghost" data-acc-act="confirm-logout" data-pid="${escapeHtml(p.id)}">退出</button>` : ""}
+          ${!p.is_default ? `<button type="button" class="mini-btn ghost" data-acc-act="confirm-delete" data-pid="${escapeHtml(p.id)}">删除</button>` : ""}
         </div>
+        <div class="acc-confirm-box hidden" data-confirm-logout-box="${escapeHtml(p.id)}">
+          <div class="acc-confirm-text">⚠️ 确认退出账号「<strong>${escapeHtml(p.label)}</strong>」？${logoutWarn}</div>
+          <div class="acc-confirm-btns">
+            <button type="button" class="mini-btn ghost" data-acc-act="cancel-confirm" data-pid="${escapeHtml(p.id)}">取消</button>
+            <button type="button" class="mini-btn danger-outline" data-acc-act="logout" data-pid="${escapeHtml(p.id)}">确认退出</button>
+          </div>
+        </div>
+        ${!p.is_default ? `
+        <div class="acc-confirm-box hidden" data-confirm-delete-box="${escapeHtml(p.id)}">
+          <div class="acc-confirm-text">⚠️ 确认永久删除槽位「<strong>${escapeHtml(p.label)}</strong>」？该槽位的独立隔离目录与保存的密钥将被彻底清除且无法恢复。</div>
+          <div class="acc-confirm-btns">
+            <button type="button" class="mini-btn ghost" data-acc-act="cancel-confirm" data-pid="${escapeHtml(p.id)}">取消</button>
+            <button type="button" class="mini-btn danger-outline" data-acc-act="delete" data-pid="${escapeHtml(p.id)}">确认删除</button>
+          </div>
+        </div>` : ""}
         <div class="acc-inline-row hidden" data-rename-box="${escapeHtml(p.id)}">
           <input class="auth-input" type="text" value="${escapeHtml(p.label)}" data-rename-input="${escapeHtml(p.id)}" placeholder="输入账号备注名" />
           <button type="button" class="mini-btn" data-acc-act="save-rename" data-pid="${escapeHtml(p.id)}">保存</button>
@@ -1870,10 +1949,34 @@ function renderAccountPoolSlot(engine) {
     btn.onclick = async () => {
       const act = btn.dataset.accAct;
       const pid = btn.dataset.pid;
-      if (act === "toggle-rename" || act === "toggle-key" || act === "toggle-gw") {
-        const targetAttr = act === "toggle-rename" ? "data-rename-box" : (act === "toggle-key" ? "data-key-box" : "data-gw-box");
+      const panelAttrs = [
+        "data-rename-box",
+        "data-key-box",
+        "data-gw-box",
+        "data-confirm-logout-box",
+        "data-confirm-delete-box",
+      ];
+      if (act === "cancel-confirm") {
+        for (const attr of panelAttrs) slot.querySelector(`[${attr}="${pid}"]`)?.classList.add("hidden");
+        return;
+      }
+      if (
+        act === "toggle-rename" ||
+        act === "toggle-key" ||
+        act === "toggle-gw" ||
+        act === "confirm-logout" ||
+        act === "confirm-delete"
+      ) {
+        const attrMap = {
+          "toggle-rename": "data-rename-box",
+          "toggle-key": "data-key-box",
+          "toggle-gw": "data-gw-box",
+          "confirm-logout": "data-confirm-logout-box",
+          "confirm-delete": "data-confirm-delete-box",
+        };
+        const targetAttr = attrMap[act];
         const box = slot.querySelector(`[${targetAttr}="${pid}"]`);
-        for (const attr of ["data-rename-box", "data-key-box", "data-gw-box"]) {
+        for (const attr of panelAttrs) {
           if (attr !== targetAttr) slot.querySelector(`[${attr}="${pid}"]`)?.classList.add("hidden");
         }
         if (box) {
@@ -1890,6 +1993,12 @@ function renderAccountPoolSlot(engine) {
           if (res.pool) state.accountPools[engine] = res.pool;
           await loadEngines(true);
           renderAccountPoolSlot(engine);
+        } else if (act === "set-primary") {
+          const poolRes = await api(`/api/accounts/${engine}/profiles/${pid}/primary`, { method: "POST" });
+          state.accountPools[engine] = poolRes;
+          renderAccountPoolSlot(engine);
+          renderEngineCards();
+          showToast("已设为主账号（自动择优时余量相同将优先使用）");
         } else if (act === "login") {
           const res = await api(`/api/accounts/${engine}/profiles/${pid}/login`, {
             method: "POST",

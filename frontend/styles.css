@@ -1301,8 +1301,11 @@ body.light .chat-stage.drag-over::after { background: rgba(255, 255, 255, 0.92);
 }
 
 .modal-card {
-  width: 468px;
+  width: 540px;
   max-width: 92vw;
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
   background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   border-radius: 16px;
@@ -1310,9 +1313,9 @@ body.light .chat-stage.drag-over::after { background: rgba(255, 255, 255, 0.92);
   box-shadow: var(--shadow-popover);
 }
 
-.modal-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
+.modal-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; flex-shrink: 0; }
 .modal-head h3 { font-size: 15px; font-weight: 600; }
-.modal-body { display: flex; flex-direction: column; gap: 12px; font-size: 13px; }
+.modal-body { display: flex; flex-direction: column; gap: 11px; font-size: 13px; overflow-y: auto; min-height: 0; padding-right: 2px; }
 .modal-footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
 
 .field-group { display: flex; flex-direction: column; gap: 6px; }
@@ -1638,6 +1641,67 @@ body.light .chat-stage.drag-over::after { background: rgba(255, 255, 255, 0.92);
   background: rgba(245, 158, 11, 0.12);
   border-color: rgba(245, 158, 11, 0.35);
   color: #d97706;
+}
+.acc-badge.primary {
+  background: rgba(234, 179, 8, 0.14);
+  border-color: rgba(234, 179, 8, 0.45);
+  color: #b45309;
+  font-weight: 600;
+}
+body:not(.light) .acc-badge.primary {
+  color: #fbbf24;
+}
+.acc-thresh-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.acc-thresh-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  flex-wrap: wrap;
+}
+.acc-thresh-ctrl {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.acc-confirm-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  margin-top: 4px;
+  border-radius: 8px;
+  border: 1px solid rgba(239, 68, 68, 0.42);
+  background: rgba(239, 68, 68, 0.08);
+  font-size: 12px;
+  color: var(--text-primary);
+  flex-wrap: wrap;
+}
+.acc-confirm-text {
+  flex: 1;
+  min-width: 180px;
+  line-height: 1.45;
+}
+.acc-confirm-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.mini-btn.danger-outline {
+  border-color: rgba(239, 68, 68, 0.48);
+  color: #ef4444;
+  background: rgba(239, 68, 68, 0.08);
+}
+.mini-btn.danger-outline:hover {
+  background: #ef4444;
+  color: #fff;
 }
 .acc-quota-bar-wrap {
   display: flex;

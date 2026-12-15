@@ -38,9 +38,11 @@ POOL_SETTING_KEY = "account_pool_v1"
 SUPPORTED_ENGINES = ("antigravity", "codex")
 
 QUOTA_ERROR_RE = re.compile(
-    r"(?:429|resource[_\s-]?exhausted|rate[\s_-]?limit|quota[\s_-]?(?:exceeded|exhausted|reached|limit)|"
-    r"usage[\s_-]?limit|limit[\s_-]?reached|too\s+many\s+requests|insufficient[_\s]?quota|"
-    r"spend[_\s]?control|额度已用尽|额度不足|配额不足|触发限流)",
+    r"(?:402|429|payment[\s_-]?required|resource[_\s-]?exhausted|rate[\s_-]?limit|"
+    r"quota[\s_-]?(?:exceeded|exhausted|reached|limit)|usage[\s_-]?limit|limit[\s_-]?reached|"
+    r"too\s+many\s+requests|insufficient[_\s]?(?:quota|balance|funds|credit)|"
+    r"balance[\s_-]?(?:low|insufficient|exhausted)|spend[_\s]?control|"
+    r"额度已用尽|额度不足|配额不足|余额不足|欠费|触发限流)",
     re.IGNORECASE,
 )
 
@@ -55,8 +57,12 @@ def is_quota_error_text(text: str) -> bool:
 def _default_engine_state() -> dict[str, Any]:
     return {
         "active_id": "default",
+        "primary_id": "default",
         "auto_switch": True,
         "threshold_pct": 10,
+        "short_threshold_pct": 10,
+        "weekly_threshold_pct": 10,
+        "api_balance_threshold": 1.0,
         "profiles": [
             {
                 "id": "default",
@@ -69,7 +75,12 @@ def _default_engine_state() -> dict[str, Any]:
                 "last_signed_in": False,
                 "last_usage": [],
                 "last_min_pct": None,
+                "last_short_pct": None,
+                "last_weekly_pct": None,
                 "last_group_pcts": {},
+                "last_group_buckets": {},
+                "last_balance": None,
+                "last_balance_currency": "$",
                 "last_checked_at": 0.0,
                 "cooldown_until": 0.0,
             }
@@ -134,7 +145,12 @@ class AccountPoolManager:
                         "last_signed_in": bool(p.get("last_signed_in", False)),
                         "last_usage": list(p.get("last_usage") or []),
                         "last_min_pct": p.get("last_min_pct") if isinstance(p.get("last_min_pct"), (int, float)) else None,
+                        "last_short_pct": p.get("last_short_pct") if isinstance(p.get("last_short_pct"), (int, float)) else None,
+                        "last_weekly_pct": p.get("last_weekly_pct") if isinstance(p.get("last_weekly_pct"), (int, float)) else None,
                         "last_group_pcts": dict(p.get("last_group_pcts") or {}),
+                        "last_group_buckets": dict(p.get("last_group_buckets") or {}),
+                        "last_balance": float(p["last_balance"]) if isinstance(p.get("last_balance"), (int, float)) else None,
+                        "last_balance_currency": str(p.get("last_balance_currency") or "$"),
                         "last_checked_at": float(p.get("last_checked_at") or 0.0),
                         "cooldown_until": float(p.get("cooldown_until") or 0.0),
                     }
@@ -142,15 +158,34 @@ class AccountPoolManager:
             active_id = str(eng_raw.get("active_id") or "default")
             if not any(p["id"] == active_id for p in clean_profs):
                 active_id = "default"
-            thresh = eng_raw.get("threshold_pct", 10)
+            primary_id = str(eng_raw.get("primary_id") or "default")
+            if not any(p["id"] == primary_id for p in clean_profs):
+                primary_id = "default"
+            legacy_th = eng_raw.get("threshold_pct", 10)
             try:
-                thresh = max(0, min(50, int(thresh)))
+                legacy_th = max(0, min(50, int(legacy_th)))
             except Exception:
-                thresh = 10
+                legacy_th = 10
+            try:
+                short_th = max(0, min(50, int(eng_raw.get("short_threshold_pct", legacy_th))))
+            except Exception:
+                short_th = legacy_th
+            try:
+                weekly_th = max(0, min(50, int(eng_raw.get("weekly_threshold_pct", legacy_th))))
+            except Exception:
+                weekly_th = legacy_th
+            try:
+                bal_th = max(0.0, min(10000.0, float(eng_raw.get("api_balance_threshold", 1.0))))
+            except Exception:
+                bal_th = 1.0
             state[eng] = {
                 "active_id": active_id,
+                "primary_id": primary_id,
                 "auto_switch": bool(eng_raw.get("auto_switch", True)),
-                "threshold_pct": thresh,
+                "threshold_pct": short_th,
+                "short_threshold_pct": short_th,
+                "weekly_threshold_pct": weekly_th,
+                "api_balance_threshold": round(bal_th, 2),
                 "profiles": clean_profs,
             }
         return state
@@ -265,18 +300,29 @@ class AccountPoolManager:
         st = self._state[engine]
         now = time.time()
         active_id = st["active_id"]
+        primary_id = st.get("primary_id") or "default"
         profiles_out = []
         signed_in_count = 0
         active_profile = None
+        has_short_bucket = False
+        has_weekly_bucket = False
+        has_api_or_gw = False
         for p in st["profiles"]:
             if p.get("last_signed_in"):
                 signed_in_count += 1
+            if p.get("last_short_pct") is not None:
+                has_short_bucket = True
+            if p.get("last_weekly_pct") is not None:
+                has_weekly_bucket = True
+            if p.get("auth_type") in ("api_key", "gateway") or p.get("last_balance") is not None:
+                has_api_or_gw = True
             in_cooldown = float(p.get("cooldown_until") or 0.0) > now
             gw = self._read_gateway_config(engine, p["id"])
             item = {
                 "id": p["id"],
                 "label": p["label"],
                 "is_default": p["is_default"],
+                "is_primary": p["id"] == primary_id,
                 "auth_type": p.get("auth_type") or ("gateway" if gw else "oauth"),
                 "gateway_base_url": str(gw.get("base_url") or "") if gw else "",
                 "gateway_protocol": str(gw.get("protocol") or "openai") if gw else "openai",
@@ -286,7 +332,12 @@ class AccountPoolManager:
                 "email": p.get("last_email") or "",
                 "plan": p.get("last_plan") or "",
                 "min_pct": p.get("last_min_pct"),
+                "short_pct": p.get("last_short_pct"),
+                "weekly_pct": p.get("last_weekly_pct"),
                 "group_pcts": dict(p.get("last_group_pcts") or {}),
+                "group_buckets": dict(p.get("last_group_buckets") or {}),
+                "balance": p.get("last_balance"),
+                "balance_currency": p.get("last_balance_currency") or "$",
                 "usage": list(p.get("last_usage") or []),
                 "checked_at": float(p.get("last_checked_at") or 0.0),
                 "in_cooldown": in_cooldown,
@@ -298,11 +349,20 @@ class AccountPoolManager:
         return {
             "engine": engine,
             "active_id": active_id,
+            "primary_id": primary_id,
             "active_label": active_profile["label"] if active_profile else "",
             "active_email": active_profile["email"] if active_profile else "",
             "active_min_pct": active_profile["min_pct"] if active_profile else None,
+            "active_balance": active_profile["balance"] if active_profile else None,
+            "active_balance_currency": active_profile["balance_currency"] if active_profile else "$",
             "auto_switch": bool(st["auto_switch"]),
-            "threshold_pct": int(st["threshold_pct"]),
+            "threshold_pct": int(st.get("short_threshold_pct", st.get("threshold_pct", 10))),
+            "short_threshold_pct": int(st.get("short_threshold_pct", st.get("threshold_pct", 10))),
+            "weekly_threshold_pct": int(st.get("weekly_threshold_pct", st.get("threshold_pct", 10))),
+            "api_balance_threshold": float(st.get("api_balance_threshold", 1.0)),
+            "has_short_bucket": has_short_bucket,
+            "has_weekly_bucket": has_weekly_bucket,
+            "has_api_or_gw": has_api_or_gw,
             "signed_in_count": signed_in_count,
             "total_count": len(profiles_out),
             "profiles": profiles_out,
@@ -323,15 +383,44 @@ class AccountPoolManager:
     # ---------- Config & Profile CRUD ----------
 
     async def update_policy(
-        self, engine: str, *, auto_switch: bool | None = None, threshold_pct: int | None = None
+        self,
+        engine: str,
+        *,
+        auto_switch: bool | None = None,
+        threshold_pct: int | None = None,
+        short_threshold_pct: int | None = None,
+        weekly_threshold_pct: int | None = None,
+        api_balance_threshold: float | None = None,
     ) -> dict[str, Any]:
         if engine not in SUPPORTED_ENGINES:
             raise ValueError(f"Unsupported engine: {engine}")
         st = self._state[engine]
         if auto_switch is not None:
             st["auto_switch"] = bool(auto_switch)
-        if threshold_pct is not None:
-            st["threshold_pct"] = max(0, min(50, int(threshold_pct)))
+        if threshold_pct is not None and short_threshold_pct is None and weekly_threshold_pct is None:
+            v = max(0, min(50, int(threshold_pct)))
+            st["threshold_pct"] = v
+            st["short_threshold_pct"] = v
+            st["weekly_threshold_pct"] = v
+        if short_threshold_pct is not None:
+            v = max(0, min(50, int(short_threshold_pct)))
+            st["short_threshold_pct"] = v
+            st["threshold_pct"] = v
+        if weekly_threshold_pct is not None:
+            st["weekly_threshold_pct"] = max(0, min(50, int(weekly_threshold_pct)))
+        if api_balance_threshold is not None:
+            st["api_balance_threshold"] = round(max(0.0, min(10000.0, float(api_balance_threshold))), 2)
+        self._save_state()
+        await self._broadcast_pool(engine)
+        return self.get_pool_view(engine)
+
+    async def set_primary_profile(self, engine: str, profile_id: str) -> dict[str, Any]:
+        if engine not in SUPPORTED_ENGINES:
+            raise ValueError(f"Unsupported engine: {engine}")
+        p = self._find_profile(engine, profile_id)
+        if not p:
+            raise ValueError("未找到对应账号槽位")
+        self._state[engine]["primary_id"] = profile_id
         self._save_state()
         await self._broadcast_pool(engine)
         return self.get_pool_view(engine)
@@ -357,7 +446,12 @@ class AccountPoolManager:
             "last_signed_in": False,
             "last_usage": [],
             "last_min_pct": None,
+            "last_short_pct": None,
+            "last_weekly_pct": None,
             "last_group_pcts": {},
+            "last_group_buckets": {},
+            "last_balance": None,
+            "last_balance_currency": "$",
             "last_checked_at": 0.0,
             "cooldown_until": 0.0,
         }
@@ -380,12 +474,17 @@ class AccountPoolManager:
 
     async def delete_profile(self, engine: str, profile_id: str) -> dict[str, Any]:
         if profile_id == "default":
-            raise ValueError("系统默认主账号不可删除（可退出登录或改名）")
+            raise ValueError("系统默认槽位不可删除（可退出登录、改名或将其他槽位设为主账号）")
         p = self._find_profile(engine, profile_id)
         if not p:
             raise ValueError("未找到对应账号配置")
+        if self._state[engine].get("primary_id") == profile_id:
+            self._state[engine]["primary_id"] = "default"
         if self._state[engine]["active_id"] == profile_id:
-            await self.switch_profile(engine, "default", reason="deleted_active")
+            fallback_id = self._state[engine].get("primary_id") or "default"
+            if fallback_id == profile_id:
+                fallback_id = "default"
+            await self.switch_profile(engine, fallback_id, reason="deleted_active")
         self._state[engine]["profiles"] = [
             x for x in self._state[engine]["profiles"] if x["id"] != profile_id
         ]
@@ -429,17 +528,35 @@ class AccountPoolManager:
             return -1, "", "timeout"
 
     @staticmethod
-    def _parse_agy_usage(raw_json_or_text: str) -> tuple[list[dict[str, Any]], dict[str, int], int | None]:
+    def _classify_window_kind(window_name: str, mins: float | int | None = None) -> str:
+        """Classify a quota window as 'short' (e.g. 5-hour) or 'weekly' (e.g. 7-day / 30-day)."""
+        if isinstance(mins, (int, float)) and mins > 0:
+            return "short" if mins <= 720 else "weekly"
+        wl = (window_name or "").lower()
+        if any(k in wl for k in ("five", "5h", "5-hour", "5 hour", "hour", "小时", "short", "daily", "天")):
+            if "week" not in wl and "7天" not in wl and "30天" not in wl and "month" not in wl:
+                return "short"
+        if any(k in wl for k in ("week", "7天", "30天", "month", "长周期")):
+            return "weekly"
+        return "weekly"
+
+    @classmethod
+    def _parse_agy_usage(
+        cls, raw_json_or_text: str
+    ) -> tuple[list[dict[str, Any]], dict[str, int], dict[str, dict[str, int | None]], int | None, int | None, int | None]:
         rows: list[dict[str, Any]] = []
         group_pcts: dict[str, int] = {}
+        group_buckets: dict[str, dict[str, int | None]] = {}
 
         def _record_row(group: str, window: str, rem_str: str, resets: str = "") -> None:
             m = PCT_RE.search(rem_str or "")
             pct = int(round(float(m.group(1)))) if m else None
+            wkind = cls._classify_window_kind(window)
             rows.append(
                 {
                     "group": group,
                     "window": window,
+                    "window_kind": wkind,
                     "remaining": rem_str or (f"{pct}%" if pct is not None else ""),
                     "pct": pct,
                     "resets_at": resets,
@@ -450,6 +567,10 @@ class AccountPoolManager:
                 bucket_key = "gemini" if "gemini" in gl else ("third_party" if ("claude" in gl or "gpt" in gl) else "other")
                 if bucket_key not in group_pcts or pct < group_pcts[bucket_key]:
                     group_pcts[bucket_key] = pct
+                gb = group_buckets.setdefault(bucket_key, {"short": None, "weekly": None})
+                cur_v = gb.get(wkind)
+                if cur_v is None or pct < cur_v:
+                    gb[wkind] = pct
 
         parsed_json = None
         try:
@@ -479,46 +600,83 @@ class AccountPoolManager:
                 if len(parts) >= 3 and parts[0]:
                     _record_row(parts[0], parts[1], parts[2], parts[3] if len(parts) >= 4 else "")
 
+        primary_group = "gemini" if "gemini" in group_buckets else (next(iter(group_buckets), "") if group_buckets else "")
+        short_pct = group_buckets[primary_group]["short"] if primary_group else None
+        weekly_pct = group_buckets[primary_group]["weekly"] if primary_group else None
         if "gemini" in group_pcts:
             min_pct: int | None = group_pcts["gemini"]
         elif group_pcts:
             min_pct = min(group_pcts.values())
         else:
             min_pct = None
-        return rows, group_pcts, min_pct
+        return rows, group_pcts, group_buckets, min_pct, short_pct, weekly_pct
 
-    @staticmethod
-    def _parse_codex_limits(rl_result: dict[str, Any] | None) -> tuple[list[dict[str, Any]], dict[str, int], int | None, str]:
+    @classmethod
+    def _parse_codex_limits(
+        cls, rl_result: dict[str, Any] | None
+    ) -> tuple[list[dict[str, Any]], dict[str, int], dict[str, dict[str, int | None]], int | None, int | None, int | None, str, float | None]:
         if not isinstance(rl_result, dict):
-            return [], {}, None, ""
+            return [], {}, {}, None, None, None, "", None
         rl = rl_result.get("rateLimits") or {}
         if not isinstance(rl, dict):
-            return [], {}, None, ""
+            return [], {}, {}, None, None, None, "", None
         plan = str(rl.get("planType") or "")
         credits = rl.get("credits") or {}
+        balance: float | None = None
+        if isinstance(credits, dict) and credits.get("hasCredits") and credits.get("balance") is not None:
+            try:
+                balance = round(float(credits["balance"]), 2)
+            except Exception:
+                balance = None
         if isinstance(credits, dict) and credits.get("unlimited"):
-            return [{"group": "Codex", "window": "Unlimited", "remaining": "100%", "pct": 100, "resets_at": ""}], {"codex": 100}, 100, plan
+            return (
+                [{"group": "Codex", "window": "Unlimited", "window_kind": "weekly", "remaining": "100%", "pct": 100, "resets_at": ""}],
+                {"codex": 100},
+                {"codex": {"short": None, "weekly": 100}},
+                100,
+                None,
+                100,
+                plan,
+                balance,
+            )
         if rl.get("rateLimitReachedType") or rl.get("spendControlReached"):
-            return [{"group": "Codex", "window": "Limit Reached", "remaining": "0%", "pct": 0, "resets_at": ""}], {"codex": 0}, 0, plan
+            return (
+                [{"group": "Codex", "window": "Limit Reached", "window_kind": "short", "remaining": "0%", "pct": 0, "resets_at": ""}],
+                {"codex": 0},
+                {"codex": {"short": 0, "weekly": 0}},
+                0,
+                0,
+                0,
+                plan,
+                balance,
+            )
 
         rows: list[dict[str, Any]] = []
         rem_vals: list[int] = []
-        for key, label in (("primary", "主周期额度"), ("secondary", "长周期额度")):
+        short_pct: int | None = None
+        weekly_pct: int | None = None
+        for key, label in (("primary", "短周期额度"), ("secondary", "长周期额度")):
             bucket = rl.get(key)
             if isinstance(bucket, dict) and isinstance(bucket.get("usedPercent"), (int, float)):
                 rem = max(0, min(100, int(round(100 - float(bucket["usedPercent"])))))
                 rem_vals.append(rem)
                 mins = bucket.get("windowDurationMins")
+                wkind = cls._classify_window_kind(label, mins)
                 wlabel = label
                 if isinstance(mins, (int, float)) and mins > 0:
                     if mins >= 1440:
                         wlabel = f"{int(round(mins / 1440))}天周期"
                     elif mins >= 60:
                         wlabel = f"{int(round(mins / 60))}小时周期"
+                if wkind == "short":
+                    short_pct = rem if short_pct is None else min(short_pct, rem)
+                else:
+                    weekly_pct = rem if weekly_pct is None else min(weekly_pct, rem)
                 rows.append(
                     {
                         "group": "Codex",
                         "window": wlabel,
+                        "window_kind": wkind,
                         "remaining": f"{rem}%",
                         "pct": rem,
                         "resets_at": str(bucket.get("resetsAt") or ""),
@@ -526,7 +684,85 @@ class AccountPoolManager:
                 )
         min_pct = min(rem_vals) if rem_vals else None
         group_pcts = {"codex": min_pct} if min_pct is not None else {}
-        return rows, group_pcts, min_pct, plan
+        group_buckets = {"codex": {"short": short_pct, "weekly": weekly_pct}} if rem_vals else {}
+        return rows, group_pcts, group_buckets, min_pct, short_pct, weekly_pct, plan, balance
+
+    async def _probe_gateway_balance(
+        self, base_url: str, api_key: str, protocol: str = "openai"
+    ) -> tuple[float | None, str]:
+        """Best-effort balance query for Sub2API / NewAPI / OneAPI / OpenAI / DeepSeek relays.
+        Returns (remaining_balance, currency_symbol) or (None, '$') if relay hides billing endpoints."""
+        root = base_url.rstrip("/")
+        for suffix in ("/v1/chat/completions", "/v1/messages", "/v1beta", "/v1"):
+            if root.endswith(suffix):
+                root = root[: -len(suffix)]
+                break
+        if not root:
+            return None, "$"
+        verify_ssl = not self._is_ip_or_local(root)
+        headers = {"Authorization": f"Bearer {api_key.strip()}"}
+        try:
+            async with httpx.AsyncClient(timeout=5.0, verify=verify_ssl, trust_env=True) as client:
+                # 1. OpenAI / OneAPI / NewAPI / Sub2API standard billing subscription + usage
+                try:
+                    sub_r = await client.get(f"{root}/v1/dashboard/billing/subscription", headers=headers)
+                    if sub_r.status_code == 200:
+                        sub = sub_r.json()
+                        hard = sub.get("hard_limit_usd")
+                        if hard is None:
+                            hard = sub.get("system_hard_limit_usd")
+                        if isinstance(hard, (int, float)):
+                            now_t = time.localtime()
+                            end_d = time.strftime("%Y-%m-%d", now_t)
+                            start_d = time.strftime("%Y-%m-01", now_t)
+                            used = 0.0
+                            try:
+                                us_r = await client.get(
+                                    f"{root}/v1/dashboard/billing/usage?start_date={start_d}&end_date={end_d}",
+                                    headers=headers,
+                                )
+                                if us_r.status_code == 200:
+                                    tu = us_r.json().get("total_usage")
+                                    if isinstance(tu, (int, float)):
+                                        used = float(tu) / 100.0
+                            except Exception:
+                                pass
+                            return round(max(0.0, float(hard) - used), 2), "$"
+                except Exception:
+                    pass
+
+                # 2. Credit grants endpoint (OpenAI / OpenRouter / Relay)
+                for path in ("/v1/dashboard/billing/credit_grants", "/dashboard/billing/credit_grants"):
+                    try:
+                        r = await client.get(f"{root}{path}", headers=headers)
+                        if r.status_code == 200:
+                            d = r.json()
+                            avail = d.get("total_available")
+                            if isinstance(avail, (int, float)):
+                                return round(max(0.0, float(avail)), 2), "$"
+                    except Exception:
+                        pass
+
+                # 3. DeepSeek / Sub2API / custom user balance endpoints
+                for path in ("/user/balance", "/v1/user/balance", "/api/user/balance"):
+                    try:
+                        r = await client.get(f"{root}{path}", headers=headers)
+                        if r.status_code == 200:
+                            d = r.json()
+                            infos = d.get("balance_infos")
+                            if isinstance(infos, list) and infos:
+                                cur = str(infos[0].get("currency") or "USD").upper()
+                                sym = "¥" if cur == "CNY" else "$"
+                                val = float(infos[0].get("total_balance") or 0)
+                                return round(max(0.0, val), 2), sym
+                            for key in ("balance", "remaining", "remaining_balance", "quota"):
+                                if isinstance(d.get(key), (int, float)):
+                                    return round(max(0.0, float(d[key])), 2), "$"
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        return None, "$"
 
     async def _probe_codex_rpc_oneshot(
         self, env: dict[str, str], profile_id: str = "default", timeout: float = 10.0
@@ -599,12 +835,20 @@ class AccountPoolManager:
             k = gw["api_key"].strip()
             masked = f"{k[:5]}...{k[-4:]}" if len(k) > 10 else "已配密钥"
             proto = str(gw.get("protocol") or "openai").upper()
+            bal, sym = await self._probe_gateway_balance(gw["base_url"], k, proto.lower())
             p["last_signed_in"] = True
             p["last_email"] = f"{host} ({masked})"
             p["last_plan"] = f"Sub2API / 中转 ({proto})" + (f" · {gw['model']}" if gw.get("model") else "")
             p["last_usage"] = []
             p["last_group_pcts"] = {}
+            p["last_group_buckets"] = {}
             p["last_min_pct"] = None
+            p["last_short_pct"] = None
+            p["last_weekly_pct"] = None
+            p["last_balance"] = bal
+            p["last_balance_currency"] = sym
+            if bal is not None and bal > float(self._state[engine].get("api_balance_threshold", 1.0)):
+                p["cooldown_until"] = 0.0
             p["last_checked_at"] = now
             if save:
                 self._save_state()
@@ -621,7 +865,11 @@ class AccountPoolManager:
                 p["last_plan"] = "官方 API Key · 零干扰隔离"
                 p["last_usage"] = []
                 p["last_group_pcts"] = {}
+                p["last_group_buckets"] = {}
                 p["last_min_pct"] = None
+                p["last_short_pct"] = None
+                p["last_weekly_pct"] = None
+                p["last_balance"] = None
                 p["last_checked_at"] = now
                 if save:
                     self._save_state()
@@ -640,18 +888,26 @@ class AccountPoolManager:
                 p["last_plan"] = "Google 官方账号"
                 rc_u, out_u, _ = await self._run_cmd([exe, "usage", "--json"], env=env, timeout=14.0)
                 if rc_u == 0 and out_u:
-                    rows, gpcts, min_pct = self._parse_agy_usage(out_u)
+                    rows, gpcts, gbuckets, min_pct, short_pct, weekly_pct = self._parse_agy_usage(out_u)
                     p["last_usage"] = rows
                     p["last_group_pcts"] = gpcts
+                    p["last_group_buckets"] = gbuckets
                     p["last_min_pct"] = min_pct
-                    if min_pct is not None and min_pct > int(self._state[engine]["threshold_pct"]):
+                    p["last_short_pct"] = short_pct
+                    p["last_weekly_pct"] = weekly_pct
+                    p["last_balance"] = None
+                    if self._evaluate_profile_health(engine, p)["healthy"]:
                         p["cooldown_until"] = 0.0
             else:
                 p["last_email"] = ""
                 p["last_plan"] = ""
                 p["last_usage"] = []
                 p["last_group_pcts"] = {}
+                p["last_group_buckets"] = {}
                 p["last_min_pct"] = None
+                p["last_short_pct"] = None
+                p["last_weekly_pct"] = None
+                p["last_balance"] = None
             p["last_checked_at"] = now
 
         elif engine == "codex":
@@ -680,7 +936,7 @@ class AccountPoolManager:
             if acc_res is not None:
                 acc_obj = acc_res.get("account") if isinstance(acc_res, dict) else None
                 requires_auth = bool(acc_res.get("requiresOpenaiAuth", True)) if isinstance(acc_res, dict) else True
-                rows, gpcts, min_pct, plan = self._parse_codex_limits(rl_res)
+                rows, gpcts, gbuckets, min_pct, short_pct, weekly_pct, plan, balance = self._parse_codex_limits(rl_res)
                 if isinstance(acc_obj, dict) and (acc_obj.get("email") or acc_obj.get("type")):
                     p["last_signed_in"] = True
                     p["last_email"] = str(acc_obj.get("email") or acc_obj.get("type") or "ChatGPT")
@@ -695,8 +951,13 @@ class AccountPoolManager:
                     p["last_plan"] = ""
                 p["last_usage"] = rows
                 p["last_group_pcts"] = gpcts
+                p["last_group_buckets"] = gbuckets
                 p["last_min_pct"] = min_pct
-                if min_pct is not None and min_pct > int(self._state[engine]["threshold_pct"]):
+                p["last_short_pct"] = short_pct
+                p["last_weekly_pct"] = weekly_pct
+                p["last_balance"] = balance
+                p["last_balance_currency"] = "$"
+                if self._evaluate_profile_health(engine, p)["healthy"]:
                     p["cooldown_until"] = 0.0
             else:
                 p["last_signed_in"] = False
@@ -704,7 +965,11 @@ class AccountPoolManager:
                 p["last_plan"] = ""
                 p["last_usage"] = []
                 p["last_group_pcts"] = {}
+                p["last_group_buckets"] = {}
                 p["last_min_pct"] = None
+                p["last_short_pct"] = None
+                p["last_weekly_pct"] = None
+                p["last_balance"] = None
             p["last_checked_at"] = now
 
         if save:
@@ -1218,25 +1483,116 @@ class AccountPoolManager:
                 "pool": pool,
             }
 
+    def _buckets_for_model(self, engine: str, profile: dict[str, Any], model_id: str = "") -> tuple[int | None, int | None]:
+        gb = profile.get("last_group_buckets") or {}
+        if engine == "antigravity" and gb:
+            ml = (model_id or "").lower()
+            if any(k in ml for k in ("claude", "gpt", "opus", "sonnet", "haiku", "o3", "o4")):
+                if "third_party" in gb:
+                    b = gb["third_party"]
+                    return b.get("short"), b.get("weekly")
+            if "gemini" in gb:
+                b = gb["gemini"]
+                return b.get("short"), b.get("weekly")
+        if engine == "codex" and "codex" in gb:
+            b = gb["codex"]
+            return b.get("short"), b.get("weekly")
+        return profile.get("last_short_pct"), profile.get("last_weekly_pct")
+
+    def _evaluate_profile_health(
+        self, engine: str, profile: dict[str, Any], model_id: str = "", *, strict_thresholds: bool = True
+    ) -> dict[str, Any]:
+        """Evaluate 5h/short quota, weekly/long quota, and API/relay balance independently.
+        - Ultra/Team accounts without 5h limit only evaluate weekly quota;
+        - Pro/Plus accounts evaluate BOTH 5h and weekly thresholds (whichever triggers first switches!);
+        - API/Sub2API accounts evaluate balance threshold when balance is exposed."""
+        st = self._state[engine]
+        now = time.time()
+        short_th = int(st.get("short_threshold_pct", st.get("threshold_pct", 10))) if strict_thresholds else 0
+        weekly_th = int(st.get("weekly_threshold_pct", st.get("threshold_pct", 10))) if strict_thresholds else 0
+        bal_th = float(st.get("api_balance_threshold", 1.0)) if strict_thresholds else 0.0
+
+        short_pct, weekly_pct = self._buckets_for_model(engine, profile, model_id)
+        if short_pct is None and weekly_pct is None:
+            fallback_min = self._effective_pct_for_model(engine, profile, model_id)
+            weekly_pct = fallback_min
+        bal = profile.get("last_balance")
+        sym = str(profile.get("last_balance_currency") or "$")
+        signed_in = bool(profile.get("last_signed_in"))
+        in_cooldown = float(profile.get("cooldown_until") or 0.0) > now
+
+        breach_reason = ""
+        healthy = True
+        if not signed_in:
+            healthy = False
+            breach_reason = "账号未登录"
+        elif in_cooldown:
+            healthy = False
+            breach_reason = "处于限流冷却期"
+        else:
+            if short_pct is not None and short_pct <= short_th:
+                healthy = False
+                breach_reason = f"5小时/短周期额度 {short_pct}% ≤ 下限 {short_th}%"
+            elif weekly_pct is not None and weekly_pct <= weekly_th:
+                healthy = False
+                breach_reason = f"周/长周期额度 {weekly_pct}% ≤ 下限 {weekly_th}%"
+            elif bal is not None and float(bal) <= bal_th:
+                healthy = False
+                breach_reason = f"API/中转余额 {sym}{float(bal):.2f} ≤ 下限 {sym}{bal_th:.2f}"
+
+        pct_vals = [int(v) for v in (short_pct, weekly_pct) if v is not None]
+        effective_pct = min(pct_vals) if pct_vals else None
+        if not healthy:
+            score = 0.0
+        elif effective_pct is not None:
+            score = float(effective_pct)
+        elif bal is not None:
+            score = 50.0 + min(49.0, float(bal))
+        else:
+            # Healthy API Key / relay whose upstream hides balance
+            score = 80.0
+
+        summary_parts = []
+        if short_pct is not None:
+            summary_parts.append(f"5h余{short_pct}%")
+        if weekly_pct is not None:
+            summary_parts.append(f"周余{weekly_pct}%")
+        if bal is not None:
+            summary_parts.append(f"余额{sym}{float(bal):.2f}")
+        summary = " · ".join(summary_parts) if summary_parts else ("在线可用" if signed_in else "未登录")
+
+        return {
+            "healthy": healthy,
+            "breach_reason": breach_reason,
+            "short_pct": short_pct,
+            "weekly_pct": weekly_pct,
+            "effective_pct": effective_pct,
+            "balance": float(bal) if bal is not None else None,
+            "balance_currency": sym,
+            "score": score,
+            "summary": summary,
+        }
+
     async def _pick_best_backup(
         self,
         engine: str,
         model_id: str,
         *,
         exclude_ids: set[str],
-        min_required_pct: int,
-    ) -> tuple[dict[str, Any] | None, int | None]:
+        strict_thresholds: bool = True,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         now = time.time()
+        primary_id = self._state[engine].get("primary_id") or "default"
         candidates = [
-            p
-            for p in self._state[engine]["profiles"]
+            (idx, p)
+            for idx, p in enumerate(self._state[engine]["profiles"])
             if p["id"] not in exclude_ids and float(p.get("cooldown_until") or 0.0) <= now
         ]
         if not candidates:
             return None, None
 
         # Refresh candidates whose snapshot is stale (> 45s) or unchecked
-        stale = [p for p in candidates if (now - float(p.get("last_checked_at") or 0.0)) > 45.0]
+        stale = [p for _, p in candidates if (now - float(p.get("last_checked_at") or 0.0)) > 45.0]
         if stale:
             await asyncio.gather(
                 *(self.probe_profile(engine, p["id"], save=False) for p in stale),
@@ -1244,24 +1600,27 @@ class AccountPoolManager:
             )
             self._save_state()
 
-        ranked: list[tuple[int, int, dict[str, Any], int | None]] = []
-        for idx, p in enumerate(candidates):
-            if not p.get("last_signed_in"):
+        ranked: list[tuple[float, int, int, dict[str, Any], dict[str, Any]]] = []
+        for idx, p in candidates:
+            h = self._evaluate_profile_health(engine, p, model_id, strict_thresholds=strict_thresholds)
+            if not h["healthy"]:
                 continue
-            pct = self._effective_pct_for_model(engine, p, model_id)
-            if pct is not None and pct <= min_required_pct:
-                continue
-            # Prefer highest known remaining %; unknown (e.g. unlimited/API) ranks at 95
-            score = pct if pct is not None else 95
-            ranked.append((score, -idx, p, pct))
+            # Exact priority: 1) Highest remaining quota/balance score first;
+            # 2) If tied, user-designated Primary Account ALWAYS wins!
+            is_prim = 1 if p["id"] == primary_id else 0
+            ranked.append((h["score"], is_prim, -idx, p, h))
         if not ranked:
             return None, None
-        ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        _, _, best_prof, best_pct = ranked[0]
-        return best_prof, best_pct
+        ranked.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        _, _, _, best_prof, best_health = ranked[0]
+        return best_prof, best_health
 
     async def ensure_healthy_before_turn(self, engine: str, model_id: str = "") -> dict[str, Any] | None:
-        """Proactively switch accounts BEFORE a turn if active quota <= threshold_pct."""
+        """Proactively switch accounts BEFORE a turn:
+        1) If active account breaches 5h threshold, weekly threshold, API balance threshold, or is cooled down ->
+           switch to the highest-quota healthy account (preferring Primary on ties);
+        2) If currently on a backup account AND the user-designated Primary Account is healthy with quota >= active ->
+           automatically return to Primary seamlessly!"""
         if engine not in SUPPORTED_ENGINES:
             return None
         st = self._state[engine]
@@ -1269,50 +1628,69 @@ class AccountPoolManager:
             return None
 
         active_id = st["active_id"]
+        primary_id = st.get("primary_id") or "default"
         active = self._find_profile(engine, active_id)
         if not active:
             return None
-        threshold = int(st.get("threshold_pct", 10))
         now = time.time()
 
         # Refresh active quota if stale (> 45s)
         if (now - float(active.get("last_checked_at") or 0.0)) > 45.0:
             await self.probe_profile(engine, active_id, save=True)
 
-        active_pct = self._effective_pct_for_model(engine, active, model_id)
-        in_cooldown = float(active.get("cooldown_until") or 0.0) > now
-        needs_switch = (
-            (not active.get("last_signed_in"))
-            or in_cooldown
-            or (active_pct is not None and active_pct <= threshold)
-        )
-        if not needs_switch:
-            return None
+        active_h = self._evaluate_profile_health(engine, active, model_id, strict_thresholds=True)
 
-        best, best_pct = await self._pick_best_backup(
-            engine, model_id, exclude_ids={active_id}, min_required_pct=threshold
-        )
-        if not best:
-            return None
+        # Case A: Active account breached threshold / offline / cooled down -> pick highest-quota healthy account
+        if not active_h["healthy"]:
+            best, best_h = await self._pick_best_backup(
+                engine, model_id, exclude_ids={active_id}, strict_thresholds=True
+            )
+            if not best or not best_h:
+                return None
+            from_label = active["label"]
+            res = await self.switch_profile(engine, best["id"], reason="threshold")
+            return {
+                "switched": True,
+                "reason": "threshold",
+                "detail": active_h["breach_reason"],
+                "from_id": active_id,
+                "from_label": from_label,
+                "from_pct": active_h["effective_pct"],
+                "to_id": best["id"],
+                "to_label": best["label"],
+                "to_pct": best_h["effective_pct"] if best_h["effective_pct"] is not None else res.get("to_min_pct"),
+                "to_summary": best_h["summary"],
+            }
 
-        from_label = active["label"]
-        res = await self.switch_profile(engine, best["id"], reason="threshold")
-        return {
-            "switched": True,
-            "reason": "threshold",
-            "threshold": threshold,
-            "from_id": active_id,
-            "from_label": from_label,
-            "from_pct": active_pct,
-            "to_id": best["id"],
-            "to_label": best["label"],
-            "to_pct": best_pct if best_pct is not None else res.get("to_min_pct"),
-        }
+        # Case B: Active is a backup, check if designated Primary is healthy & has >= quota (equal or more -> prefer Primary!)
+        if active_id != primary_id:
+            prim = self._find_profile(engine, primary_id)
+            if prim and float(prim.get("cooldown_until") or 0.0) <= now:
+                if (now - float(prim.get("last_checked_at") or 0.0)) > 45.0:
+                    await self.probe_profile(engine, primary_id, save=True)
+                prim_h = self._evaluate_profile_health(engine, prim, model_id, strict_thresholds=True)
+                if prim_h["healthy"] and prim_h["score"] >= active_h["score"]:
+                    from_label = active["label"]
+                    res = await self.switch_profile(engine, prim["id"], reason="primary_prefer")
+                    return {
+                        "switched": True,
+                        "reason": "primary_prefer",
+                        "detail": f"主账号额度充足（{prim_h['summary']} ≥ 当前辅号 {active_h['summary']}）",
+                        "from_id": active_id,
+                        "from_label": from_label,
+                        "from_pct": active_h["effective_pct"],
+                        "to_id": prim["id"],
+                        "to_label": prim["label"],
+                        "to_pct": prim_h["effective_pct"] if prim_h["effective_pct"] is not None else res.get("to_min_pct"),
+                        "to_summary": prim_h["summary"],
+                    }
+
+        return None
 
     async def failover_on_quota_error(
         self, engine: str, model_id: str, exclude_ids: set[str]
     ) -> dict[str, Any] | None:
-        """Reactively switch to the healthiest backup account when an engine hits 429 / quota limit."""
+        """Reactively switch to the healthiest backup account when an engine hits 429 / 402 / quota limit."""
         if engine not in SUPPORTED_ENGINES:
             return None
         st = self._state[engine]
@@ -1323,14 +1701,19 @@ class AccountPoolManager:
         active = self._find_profile(engine, active_id)
         if active:
             active["cooldown_until"] = time.time() + 180.0
-            active["last_min_pct"] = 0
+            if active.get("auth_type") == "gateway" or active.get("last_balance") is not None:
+                active["last_balance"] = 0.0
+            else:
+                active["last_min_pct"] = 0
+                if active.get("last_short_pct") is not None:
+                    active["last_short_pct"] = 0
             self._save_state()
         excluded = set(exclude_ids) | {active_id}
 
-        best, best_pct = await self._pick_best_backup(
-            engine, model_id, exclude_ids=excluded, min_required_pct=0
+        best, best_h = await self._pick_best_backup(
+            engine, model_id, exclude_ids=excluded, strict_thresholds=False
         )
-        if not best:
+        if not best or not best_h:
             await self._broadcast_pool(engine)
             return None
 
@@ -1343,7 +1726,8 @@ class AccountPoolManager:
             "from_label": from_label,
             "to_id": best["id"],
             "to_label": best["label"],
-            "to_pct": best_pct if best_pct is not None else res.get("to_min_pct"),
+            "to_pct": best_h["effective_pct"] if best_h["effective_pct"] is not None else res.get("to_min_pct"),
+            "to_summary": best_h["summary"],
         }
 
     def schedule_post_turn_refresh(self, engine: str) -> None:
