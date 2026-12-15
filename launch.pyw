@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import socket
 import subprocess
@@ -10,23 +11,158 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 APP_TITLE = "星屿 · Aether"
 APP_USER_MODEL_ID = "Aether.StarIsle.Desktop.1"
 SINGLE_INSTANCE_MUTEX = "Local\\AetherStarIsleSingleInstance_8E92D6F4"
+MIN_WIN_W = 920
+MIN_WIN_H = 600
+
 _ICON_HANDLES: list[int] = []
 _MUTEX_HANDLE: int = 0
+_OWN_HWND: int = 0
+_WINDOW_POSITIONED: bool = False
+_LAST_NORMAL_BOUNDS: tuple[int, int, int, int] | None = None
+_SAVE_TIMER_LOCK = threading.Lock()
+_SAVE_TIMER: threading.Timer | None = None
+_EXIT_STARTED = threading.Event()
 
 
-def _get_hwnd() -> int:
+def _enable_dpi_awareness() -> None:
+    """Use Per-Monitor V2 DPI awareness so Win32 rects & work-area coords are exact physical pixels."""
     try:
-        return int(ctypes.windll.user32.FindWindowW(None, APP_TITLE) or 0)
+        u32 = ctypes.windll.user32
+        u32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        u32.SetProcessDpiAwarenessContext.restype = ctypes.c_bool
+        if u32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):  # PER_MONITOR_AWARE_V2
+            return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+_enable_dpi_awareness()
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint32),
+        ("rcMonitor", _RECT),
+        ("rcWork", _RECT),
+        ("dwFlags", ctypes.c_uint32),
+    ]
+
+
+class _WINDOWPLACEMENT(ctypes.Structure):
+    _fields_ = [
+        ("length", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("showCmd", ctypes.c_uint32),
+        ("ptMinPosition", _POINT),
+        ("ptMaxPosition", _POINT),
+        ("rcNormalPosition", _RECT),
+    ]
+
+
+def _find_window_by_title(*, own_pid_only: bool = False, other_pid_only: bool = False, visible_only: bool = False) -> int:
+    """Locate an Aether top-level window filtered by PID and visibility."""
+    try:
+        user32 = ctypes.windll.user32
+        my_pid = os.getpid()
+        found = 0
+
+        def _cb(hwnd: int, _lparam: int) -> bool:
+            nonlocal found
+            pid = ctypes.c_uint32(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if own_pid_only and pid.value != my_pid:
+                return True
+            if other_pid_only and pid.value == my_pid:
+                return True
+            if visible_only and not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0 or length > 128:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            if buf.value == APP_TITLE:
+                found = int(hwnd)
+                return False
+            return True
+
+        cb_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        user32.EnumWindows(cb_type(_cb), 0)
+        return found
     except Exception:
         return 0
 
 
+def _get_hwnd() -> int:
+    """Return this process's own main window HWND (immune to title collisions)."""
+    global _OWN_HWND
+    user32 = ctypes.windll.user32
+    if _OWN_HWND and user32.IsWindow(_OWN_HWND):
+        return _OWN_HWND
+    hwnd = _find_window_by_title(own_pid_only=True)
+    if hwnd:
+        _OWN_HWND = hwnd
+        return hwnd
+    try:
+        return int(user32.FindWindowW(None, APP_TITLE) or 0)
+    except Exception:
+        return 0
+
+
+def _focus_hwnd(hwnd: int) -> None:
+    try:
+        user32 = ctypes.windll.user32
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        else:
+            user32.ShowWindow(hwnd, 5)  # SW_SHOW
+        user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+
+
+def _release_single_instance_mutex() -> None:
+    """Release the single-instance mutex immediately on close so rapid relaunches never block."""
+    global _MUTEX_HANDLE
+    h = _MUTEX_HANDLE
+    if h:
+        _MUTEX_HANDLE = 0
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_bool
+            kernel32.CloseHandle(ctypes.c_void_p(h))
+        except Exception:
+            pass
+
+
 def _acquire_single_instance() -> bool:
-    """Ensure only one Aether desktop window runs at a time; focus existing window if open."""
+    """Ensure only one Aether desktop window runs at a time without EVER swallowing rapid relaunches."""
     global _MUTEX_HANDLE
     if os.environ.get("AETHER_ALLOW_MULTI") == "1":
         return True
@@ -34,22 +170,50 @@ def _acquire_single_instance() -> bool:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
         kernel32.CreateMutexW.restype = ctypes.c_void_p
-        handle = kernel32.CreateMutexW(None, False, SINGLE_INSTANCE_MUTEX)
-        last_err = ctypes.get_last_error()
-        _MUTEX_HANDLE = int(handle or 0)
-        if last_err == 183:  # ERROR_ALREADY_EXISTS
-            hwnd = _get_hwnd()
-            if hwnd:
-                user32 = ctypes.windll.user32
-                if user32.IsIconic(hwnd):
-                    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-                else:
-                    user32.ShowWindow(hwnd, 5)  # SW_SHOW
-                user32.SetForegroundWindow(hwnd)
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_bool
+
+        def _try_grab() -> tuple[int, bool]:
+            h = kernel32.CreateMutexW(None, False, SINGLE_INSTANCE_MUTEX)
+            err = ctypes.get_last_error()
+            return int(h or 0), err != 183
+
+        handle, owned = _try_grab()
+        if owned:
+            _MUTEX_HANDLE = handle
+            return True
+
+        # Another instance holds the mutex. If its visible window already exists, focus it immediately.
+        hwnd = _find_window_by_title(other_pid_only=True, visible_only=True)
+        if hwnd:
+            _focus_hwnd(hwnd)
+            if handle:
+                kernel32.CloseHandle(ctypes.c_void_p(handle))
             return False
+
+        # No visible window yet: the other instance is either mid-shutdown OR mid-boot.
+        # Release our duplicate handle so we don't keep the mutex alive, then wait briefly.
+        if handle:
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            time.sleep(0.12)
+            hwnd = _find_window_by_title(other_pid_only=True, visible_only=True)
+            if hwnd:
+                _focus_hwnd(hwnd)
+                return False
+            h2, owned2 = _try_grab()
+            if owned2:
+                _MUTEX_HANDLE = h2
+                return True
+            if h2:
+                kernel32.CloseHandle(ctypes.c_void_p(h2))
+
+        # Stale/ghost mutex with no visible window after 3s: never swallow the user's launch click!
+        return True
     except Exception:
-        pass
-    return True
+        return True
 
 
 if __name__ == "__main__" and not _acquire_single_instance():
@@ -58,7 +222,7 @@ if __name__ == "__main__" and not _acquire_single_instance():
 
 def _install_hotpatch_loader() -> None:
     """In frozen builds, load `backend.*` from `_internal/app_code/backend` first
-    so ~100KB micro hot-patches update all Python backend code without replacing Aether.exe!
+    so ~150KB micro hot-patches update all Python backend code without replacing Aether.exe!
     """
     if not getattr(sys, "frozen", False):
         return
@@ -90,18 +254,55 @@ def _install_hotpatch_loader() -> None:
 
 _install_hotpatch_loader()
 
-import uvicorn  # noqa: E402
-import webview  # noqa: E402
-
 ROOT_DIR = Path(__file__).resolve().parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from backend.paths import get_data_dir, get_default_workspace_dir, get_frontend_dir  # noqa: E402
-from backend.server import app, updater  # noqa: E402
 
 ICON_PATH = get_frontend_dir() / "aether.ico"
 WEBVIEW_STORAGE = get_data_dir() / "webview_profile"
+WINDOW_STATE_PATH = get_data_dir() / "window_state.json"
+
+_SPLASH_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #f6f6f4; color: #1a1a18;
+    font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif;
+    display: flex; align-items: center; justify-content: center;
+    user-select: none; overflow: hidden;
+  }
+  .splash { display: flex; flex-direction: column; align-items: center; gap: 14px; animation: fadeIn .18s ease-out; }
+  .orb {
+    width: 48px; height: 48px; border-radius: 14px;
+    background: linear-gradient(135deg, #1b1d24 0%, #2c3244 100%);
+    display: flex; align-items: center; justify-content: center;
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
+    animation: pulse 1.6s ease-in-out infinite;
+  }
+  .name { font-size: 14px; font-weight: 600; letter-spacing: 0.4px; color: #2b2b28; }
+  .hint { font-size: 12px; color: #8c8c85; }
+  @keyframes pulse { 0%,100% { transform: scale(1); opacity: .96; } 50% { transform: scale(1.04); opacity: 1; } }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+</style>
+</head>
+<body>
+  <div class="splash">
+    <div class="orb">
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+        <circle cx="12" cy="12" r="7.5" stroke="#9ec5ff" stroke-width="1.6" stroke-dasharray="3 2.5"/>
+        <circle cx="12" cy="12" r="3" fill="#ffffff"/>
+      </svg>
+    </div>
+    <div class="name">星屿 · Aether</div>
+    <div class="hint">正在唤醒协作工作台…</div>
+  </div>
+</body>
+</html>"""
 
 
 def _set_app_user_model_id() -> None:
@@ -112,17 +313,172 @@ def _set_app_user_model_id() -> None:
         pass
 
 
-class _POINT(ctypes.Structure):
-    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+def _get_primary_work_area() -> tuple[int, int, int, int]:
+    """Return primary display work area (excludes fixed taskbar) in physical pixels."""
+    try:
+        r = _RECT()
+        if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(r), 0):  # SPI_GETWORKAREA
+            if r.right - r.left >= 640 and r.bottom - r.top >= 480:
+                return int(r.left), int(r.top), int(r.right), int(r.bottom)
+    except Exception:
+        pass
+    return 0, 0, 1920, 1040
 
 
-class _RECT(ctypes.Structure):
-    _fields_ = [
-        ("left", ctypes.c_long),
-        ("top", ctypes.c_long),
-        ("right", ctypes.c_long),
-        ("bottom", ctypes.c_long),
-    ]
+def _get_primary_dpi_scale() -> float:
+    try:
+        dpi = ctypes.windll.user32.GetDpiForSystem()
+        if dpi and dpi >= 96:
+            return float(dpi) / 96.0
+    except Exception:
+        pass
+    return 1.0
+
+
+def _compute_default_bounds() -> tuple[int, int, int, int]:
+    """Compute a crisp, comfortably upper-centered initial frame inside the primary work area."""
+    wl, wt, wr, wb = _get_primary_work_area()
+    ww = max(MIN_WIN_W, wr - wl)
+    wh = max(MIN_WIN_H, wb - wt)
+    w = min(max(MIN_WIN_W, int(ww * 0.78)), 1440, max(MIN_WIN_W, ww - 24))
+    h = min(max(MIN_WIN_H, int(wh * 0.84)), 900, max(MIN_WIN_H, wh - 24))
+    x = wl + (ww - w) // 2
+    # Slightly above geometric center so the window sits comfortably high above the taskbar like Antigravity
+    y = wt + max(16, (wh - h) // 2 - 14)
+    if y + h > wb - 8:
+        y = max(wt, wb - h - 8)
+    return int(x), int(y), int(w), int(h)
+
+
+def _validate_bounds_on_monitors(x: int, y: int, w: int, h: int) -> tuple[int, int, int, int] | None:
+    """Verify saved bounds land on an active monitor with a reachable title bar; clamp if needed."""
+    if w < MIN_WIN_W or h < MIN_WIN_H:
+        return None
+    if x < -10000 or y < -10000:
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        user32.MonitorFromRect.argtypes = [ctypes.POINTER(_RECT), ctypes.c_uint32]
+        user32.MonitorFromRect.restype = ctypes.c_void_p
+        user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MONITORINFO)]
+        user32.GetMonitorInfoW.restype = ctypes.c_bool
+
+        # Probe the draggable titlebar area so unplugged monitors or off-screen headers never trap the user
+        probe = _RECT(x + 48, y + 4, x + max(120, w - 48), y + 44)
+        hmon = user32.MonitorFromRect(ctypes.byref(probe), 0)  # MONITOR_DEFAULTTONULL
+        if not hmon:
+            return None
+        mi = _MONITORINFO()
+        mi.cbSize = ctypes.sizeof(_MONITORINFO)
+        if not user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            return None
+        work = mi.rcWork
+        mw = max(MIN_WIN_W, work.right - work.left)
+        mh = max(MIN_WIN_H, work.bottom - work.top)
+        w = min(w, mw)
+        h = min(h, mh)
+        x = max(work.left - w + 160, min(x, work.right - 160))
+        y = max(work.top, min(y, work.bottom - 80))
+        return int(x), int(y), int(w), int(h)
+    except Exception:
+        return None
+
+
+def _load_window_state() -> dict[str, Any] | None:
+    try:
+        if not WINDOW_STATE_PATH.is_file():
+            return None
+        data = json.loads(WINDOW_STATE_PATH.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        x = int(data["x"])
+        y = int(data["y"])
+        w = int(data["w"])
+        h = int(data["h"])
+        maximized = bool(data.get("maximized", False))
+        return {"x": x, "y": y, "w": w, "h": h, "maximized": maximized}
+    except Exception:
+        return None
+
+
+def _resolve_initial_bounds() -> tuple[int, int, int, int, bool]:
+    saved = _load_window_state()
+    if saved:
+        valid = _validate_bounds_on_monitors(saved["x"], saved["y"], saved["w"], saved["h"])
+        if valid is not None:
+            x, y, w, h = valid
+            return x, y, w, h, bool(saved["maximized"])
+    x, y, w, h = _compute_default_bounds()
+    return x, y, w, h, False
+
+
+def _save_window_state(hwnd: int | None = None, force_maximized: bool | None = None) -> None:
+    """Persist current window position, size, and maximized flag atomically (Antigravity-style)."""
+    global _LAST_NORMAL_BOUNDS
+    if not _WINDOW_POSITIONED:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        target = hwnd or _get_hwnd()
+        if not target or not user32.IsWindow(target):
+            return
+        if user32.IsIconic(target):
+            return  # Never overwrite saved bounds with minimized (-32000, -32000)
+
+        is_max = bool(force_maximized) if force_maximized is not None else bool(user32.IsZoomed(target))
+        bounds: tuple[int, int, int, int] | None = None
+
+        if not is_max:
+            rect = _RECT()
+            if user32.GetWindowRect(target, ctypes.byref(rect)):
+                w = int(rect.right - rect.left)
+                h = int(rect.bottom - rect.top)
+                if w >= MIN_WIN_W and h >= MIN_WIN_H and rect.left > -10000 and rect.top > -10000:
+                    bounds = (int(rect.left), int(rect.top), w, h)
+                    _LAST_NORMAL_BOUNDS = bounds
+        else:
+            bounds = _LAST_NORMAL_BOUNDS
+            if bounds is None:
+                wp = _WINDOWPLACEMENT()
+                wp.length = ctypes.sizeof(_WINDOWPLACEMENT)
+                if user32.GetWindowPlacement(target, ctypes.byref(wp)):
+                    nr = wp.rcNormalPosition
+                    nw = int(nr.right - nr.left)
+                    nh = int(nr.bottom - nr.top)
+                    if nw >= MIN_WIN_W and nh >= MIN_WIN_H:
+                        bounds = (int(nr.left), int(nr.top), nw, nh)
+                        _LAST_NORMAL_BOUNDS = bounds
+
+        if bounds is None:
+            bounds = _compute_default_bounds()
+
+        payload = {
+            "x": bounds[0],
+            "y": bounds[1],
+            "w": bounds[2],
+            "h": bounds[3],
+            "maximized": is_max,
+        }
+        WINDOW_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = WINDOW_STATE_PATH.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, WINDOW_STATE_PATH)
+    except Exception:
+        pass
+
+
+def _schedule_save_window_state() -> None:
+    """Debounced save for OS-driven moves/resizes (e.g. Win+Arrow snap)."""
+    global _SAVE_TIMER
+    if not _WINDOW_POSITIONED:
+        return
+    with _SAVE_TIMER_LOCK:
+        if _SAVE_TIMER is not None:
+            _SAVE_TIMER.cancel()
+        t = threading.Timer(0.3, _save_window_state)
+        t.daemon = True
+        _SAVE_TIMER = t
+        t.start()
 
 
 def _find_free_port(preferred: int = 18765) -> int:
@@ -167,10 +523,11 @@ class DesktopBridge:
     Keep internal handles prefixed with `_` so pywebview never serializes WinForms objects.
     """
 
-    def __init__(self) -> None:
-        self._main_window: webview.Window | None = None
-        self._browser_win: webview.Window | None = None
+    def __init__(self, on_request_close=None) -> None:
+        self._main_window: Any = None
+        self._browser_win: Any = None
         self._drag_lock = threading.Lock()
+        self._on_request_close = on_request_close
 
     def set_titlebar_theme(self, dark: bool = False) -> bool:
         _apply_native_window_chrome(dark=bool(dark))
@@ -192,7 +549,11 @@ class DesktopBridge:
             return False
         user32 = ctypes.windll.user32
         is_max = bool(user32.IsZoomed(hwnd))
+        if not is_max:
+            # Capture normal bounds right before maximizing so un-maximize & restart preserve them cleanly
+            _save_window_state(hwnd, force_maximized=False)
         user32.ShowWindow(hwnd, 9 if is_max else 3)  # SW_RESTORE : SW_MAXIMIZE
+        _save_window_state(hwnd, force_maximized=(not is_max))
         return not is_max
 
     def win_is_maximized(self) -> bool:
@@ -200,6 +561,19 @@ class DesktopBridge:
         return bool(ctypes.windll.user32.IsZoomed(hwnd)) if hwnd else False
 
     def win_close(self) -> bool:
+        hwnd = _get_hwnd()
+        _save_window_state(hwnd)
+        _release_single_instance_mutex()
+        if self._on_request_close:
+            try:
+                self._on_request_close()
+            except Exception:
+                pass
+        if hwnd:
+            try:
+                ctypes.windll.user32.ShowWindow(hwnd, 0)  # SW_HIDE for instant visual response
+            except Exception:
+                pass
         if self._main_window:
             self._main_window.destroy()
             return True
@@ -212,6 +586,7 @@ class DesktopBridge:
             return False
         if not self._drag_lock.acquire(blocking=False):
             return False
+        moved = False
         try:
             user32 = ctypes.windll.user32
             pt = _POINT()
@@ -221,7 +596,6 @@ class DesktopBridge:
             start_cx, start_cy = pt.x, pt.y
             start_l, start_t = rect.left, rect.top
             was_max = bool(user32.IsZoomed(hwnd))
-            moved = False
             SWP_FLAGS = 0x0001 | 0x0004 | 0x0010  # NOSIZE | NOZORDER | NOACTIVATE
 
             while user32.GetAsyncKeyState(0x01) & 0x8000:
@@ -247,12 +621,15 @@ class DesktopBridge:
             if moved:
                 user32.GetCursorPos(ctypes.byref(pt))
                 if pt.y <= 3 and not user32.IsZoomed(hwnd):
+                    _save_window_state(hwnd, force_maximized=False)
                     user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
             return True
         except Exception:
             return False
         finally:
             self._drag_lock.release()
+            if moved:
+                _save_window_state(hwnd)
 
     def win_start_resize(self, edge: str = "se") -> bool:
         """Buttery 200Hz native physical-pixel resize on all 8 edges & corners."""
@@ -261,6 +638,7 @@ class DesktopBridge:
             return False
         if not self._drag_lock.acquire(blocking=False):
             return False
+        resized = False
         try:
             user32 = ctypes.windll.user32
             if user32.IsZoomed(hwnd):
@@ -271,7 +649,6 @@ class DesktopBridge:
             user32.GetWindowRect(hwnd, ctypes.byref(rect))
             start_cx, start_cy = pt.x, pt.y
             sl, st, sr, sb = rect.left, rect.top, rect.right, rect.bottom
-            min_w, min_h = 920, 600
             SWP_FLAGS = 0x0004 | 0x0010  # NOZORDER | NOACTIVATE
 
             while user32.GetAsyncKeyState(0x01) & 0x8000:
@@ -279,22 +656,27 @@ class DesktopBridge:
                 dx, dy = pt.x - start_cx, pt.y - start_cy
                 l, t, r, b = sl, st, sr, sb
                 if "w" in edge:
-                    l = min(sr - min_w, sl + dx)
+                    l = min(sr - MIN_WIN_W, sl + dx)
                 if "e" in edge:
-                    r = max(sl + min_w, sr + dx)
+                    r = max(sl + MIN_WIN_W, sr + dx)
                 if "n" in edge:
-                    t = min(sb - min_h, st + dy)
+                    t = min(sb - MIN_WIN_H, st + dy)
                 if "s" in edge:
-                    b = max(st + min_h, sb + dy)
+                    b = max(st + MIN_WIN_H, sb + dy)
                 user32.SetWindowPos(hwnd, 0, l, t, r - l, b - t, SWP_FLAGS)
+                resized = True
                 time.sleep(0.005)
             return True
         except Exception:
             return False
         finally:
             self._drag_lock.release()
+            if resized:
+                _save_window_state(hwnd)
 
     def pick_files(self) -> list[str]:
+        import webview
+
         if not self._main_window:
             return []
         res = self._main_window.create_file_dialog(
@@ -303,6 +685,8 @@ class DesktopBridge:
         return list(res) if res else []
 
     def pick_folder(self) -> str:
+        import webview
+
         if not self._main_window:
             return ""
         res = self._main_window.create_file_dialog(webview.FileDialog.FOLDER)
@@ -311,6 +695,8 @@ class DesktopBridge:
         return ""
 
     def open_browser_window(self, url: str = "https://www.google.com") -> bool:
+        import webview
+
         target = url.strip() or "about:blank"
         if not target.startswith(("http://", "https://", "about:")):
             target = "https://" + target
@@ -378,31 +764,117 @@ class DesktopBridge:
 
 
 def main() -> None:
+    global _OWN_HWND, _WINDOW_POSITIONED, _LAST_NORMAL_BOUNDS
+
     _set_app_user_model_id()
     WEBVIEW_STORAGE.mkdir(parents=True, exist_ok=True)
     get_default_workspace_dir().mkdir(parents=True, exist_ok=True)
+
+    # Resolve target physical bounds BEFORE booting UI so window spawns right in place
+    init_x, init_y, init_w, init_h, init_max = _resolve_initial_bounds()
+    _LAST_NORMAL_BOUNDS = (init_x, init_y, init_w, init_h)
+    scale = _get_primary_dpi_scale()
+    logical_x = int(round(init_x / scale))
+    logical_y = int(round(init_y / scale))
+    logical_w = max(MIN_WIN_W, int(round(init_w / scale)))
+    logical_h = max(MIN_WIN_H, int(round(init_h / scale)))
+
     port = _find_free_port(18765)
-    config = uvicorn.Config(
-        app, host="127.0.0.1", port=port, log_level="warning", loop="asyncio"
-    )
-    server = uvicorn.Server(config)
-    t = threading.Thread(target=server.run, daemon=True)
-    t.start()
+    backend_state: dict[str, Any] = {
+        "server": None,
+        "updater": None,
+        "codex": None,
+        "agy": None,
+        "store": None,
+        "error": None,
+    }
+    backend_ready = threading.Event()
 
-    for _ in range(40):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            if s.connect_ex(("127.0.0.1", port)) == 0:
-                break
-        time.sleep(0.1)
+    def _boot_backend() -> None:
+        """Import FastAPI/uvicorn and bind 127.0.0.1 in parallel with WebView2/CLR startup."""
+        try:
+            import uvicorn
+            from backend.server import agy, app, codex, store, updater
 
-    bridge = DesktopBridge()
+            backend_state["updater"] = updater
+            backend_state["codex"] = codex
+            backend_state["agy"] = agy
+            backend_state["store"] = store
+
+            config = uvicorn.Config(
+                app, host="127.0.0.1", port=port, log_level="warning", loop="asyncio"
+            )
+            server = uvicorn.Server(config)
+            backend_state["server"] = server
+            t_srv = threading.Thread(target=server.run, daemon=True)
+            t_srv.start()
+
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    if s.connect_ex(("127.0.0.1", port)) == 0:
+                        break
+                time.sleep(0.015)
+        except Exception as exc:
+            backend_state["error"] = exc
+        finally:
+            backend_ready.set()
+
+    threading.Thread(target=_boot_backend, daemon=True).start()
+
+    def _fast_cleanup_and_exit(*, hard_exit: bool = True) -> None:
+        """Reap child engine subprocesses, flush SQLite, release mutex, and exit cleanly without CLR hang."""
+        _release_single_instance_mutex()
+        srv = backend_state.get("server")
+        if srv is not None:
+            try:
+                srv.should_exit = True
+            except Exception:
+                pass
+        for key in ("codex", "agy"):
+            adapter = backend_state.get(key)
+            proc = getattr(adapter, "_proc", None) if adapter is not None else None
+            if proc is not None and getattr(proc, "returncode", None) is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        st = backend_state.get("store")
+        if st is not None:
+            try:
+                conn = getattr(st, "_conn", None)
+                if conn is not None:
+                    conn.close()
+            except Exception:
+                pass
+        if hard_exit:
+            os._exit(0)
+
+    def _arm_exit_watchdog() -> None:
+        if _EXIT_STARTED.is_set():
+            return
+        _EXIT_STARTED.set()
+        # Guarantee Aether.exe finishes within 300ms even if WebView2 / pythonnet CLR stalls on Exit()
+        wd = threading.Timer(0.30, lambda: _fast_cleanup_and_exit(hard_exit=True))
+        wd.daemon = True
+        wd.start()
+
+    import webview
+
+    bridge = DesktopBridge(on_request_close=_arm_exit_watchdog)
     win = webview.create_window(
         APP_TITLE,
-        url=f"http://127.0.0.1:{port}/",
+        html=_SPLASH_HTML,
         js_api=bridge,
-        width=1380,
-        height=880,
-        min_size=(920, 600),
+        x=logical_x,
+        y=logical_y,
+        width=logical_w,
+        height=logical_h,
+        min_size=(MIN_WIN_W, MIN_WIN_H),
         resizable=True,
         frameless=True,
         easy_drag=False,
@@ -411,30 +883,92 @@ def main() -> None:
     )
     bridge._main_window = win
 
-    def _graceful_shutdown_for_update() -> None:
+    def _capture_own_hwnd() -> int:
+        global _OWN_HWND
         try:
-            server.should_exit = True
+            native = getattr(win, "native", None)
+            if native is not None and getattr(native, "Handle", None) is not None:
+                h = int(native.Handle.ToInt32())
+                if h:
+                    _OWN_HWND = h
+                    return h
         except Exception:
             pass
+        return _get_hwnd()
+
+    def _apply_initial_bounds(*, apply_maximize: bool) -> None:
+        global _WINDOW_POSITIONED
+        hwnd = _capture_own_hwnd()
+        if not hwnd:
+            return
+        user32 = ctypes.windll.user32
+        SWP_FLAGS = 0x0004 | 0x0010  # NOZORDER | NOACTIVATE
+        user32.SetWindowPos(hwnd, 0, init_x, init_y, init_w, init_h, SWP_FLAGS)
+        if apply_maximize:
+            if init_max:
+                user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
+            _WINDOW_POSITIONED = True
+
+    def _on_before_show() -> None:
+        _apply_initial_bounds(apply_maximize=False)
+        _apply_native_window_chrome(dark=False)
+
+    def _on_shown() -> None:
+        _apply_initial_bounds(apply_maximize=True)
+        _apply_native_window_chrome(dark=False)
+
+    def _on_closing() -> None:
+        hwnd = _capture_own_hwnd()
+        _save_window_state(hwnd)
+        _release_single_instance_mutex()
+        if hwnd:
+            try:
+                ctypes.windll.user32.ShowWindow(hwnd, 0)  # SW_HIDE for instant visual close
+            except Exception:
+                pass
+        _arm_exit_watchdog()
+
+    def _on_closed() -> None:
+        _release_single_instance_mutex()
+        _arm_exit_watchdog()
+
+    def _graceful_shutdown_for_update() -> None:
+        _save_window_state(_capture_own_hwnd())
+        _release_single_instance_mutex()
+        _arm_exit_watchdog()
         try:
             win.destroy()
         except Exception:
             pass
 
-    updater.set_shutdown_callback(_graceful_shutdown_for_update)
+    def _on_webview_ready() -> None:
+        win.events.loaded.wait(10)
+        backend_ready.wait(timeout=15.0)
+        upd = backend_state.get("updater")
+        if upd is not None:
+            upd.set_shutdown_callback(_graceful_shutdown_for_update)
+        if backend_state.get("error") is None:
+            try:
+                win.load_url(f"http://127.0.0.1:{port}/")
+            except Exception:
+                pass
 
-    def _on_shown() -> None:
-        _apply_native_window_chrome(dark=False)
-
+    win.events.before_show += _on_before_show
     win.events.shown += _on_shown
+    win.events.closing += _on_closing
+    win.events.closed += _on_closed
+    win.events.moved += lambda *_: _schedule_save_window_state()
+    win.events.resized += lambda *_: _schedule_save_window_state()
+
     webview.start(
+        func=_on_webview_ready,
         gui="edgechromium",
         debug=False,
         private_mode=False,
         storage_path=str(WEBVIEW_STORAGE),
         icon=str(ICON_PATH) if ICON_PATH.is_file() else None,
     )
-    server.should_exit = True
+    _fast_cleanup_and_exit(hard_exit=True)
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@
 ; - Full Chinese install & uninstall wizard (Windows Apps & Features + Start Menu uninstall entry)
 
 #define MyAppName "星屿 · Aether"
-#define MyAppVersion "1.0.10"
+#define MyAppVersion "1.0.11"
 #define MyAppPublisher "Aether StarIsle"
 #define MyAppExeName "Aether.exe"
 #define MyAppGuid "{8E92D6F4-A7B1-4C5E-9A2B-1F4D8C7E2026}"
@@ -391,6 +391,8 @@ begin
     end;
   end;
 end;
+
+
 
 
 

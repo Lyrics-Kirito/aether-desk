@@ -7,9 +7,6 @@ import io
 import os
 import re
 
-import edge_tts
-import speech_recognition as sr
-
 from .codex_adapter import _get_windows_proxy_env
 
 NEURAL_VOICES: list[dict[str, str]] = [
@@ -52,6 +49,8 @@ def _clean_text_for_speech(text: str) -> str:
 
 
 def _transcribe_wav_sync(wav_bytes: bytes, language: str = "zh-CN") -> str:
+    import speech_recognition as sr
+
     _apply_proxy_env()
     recognizer = sr.Recognizer()
     with sr.AudioFile(io.BytesIO(wav_bytes)) as src:
@@ -92,6 +91,8 @@ async def synthesize_speech(
         if v["id"] == chosen_id:
             rate = v["rate"]
             break
+    import edge_tts
+
     proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or None
     comm = edge_tts.Communicate(cleaned, voice=chosen_id, rate=rate, proxy=proxy)
     chunks: list[bytes] = []
