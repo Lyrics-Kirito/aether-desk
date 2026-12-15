@@ -1212,86 +1212,53 @@ async function openUpdateModal() {
   const u = state.updateState || { config: {} };
   const cfg = u.config || {};
   const presets = cfg.mirror_presets || [
-    { id: "direct", name: "直连 GitHub（默认 / 代理环境推荐）" },
+    { id: "auto", name: "智能自动（直连优先，无代理自动切国内加速）" },
+    { id: "direct", name: "直连 GitHub（代理环境推荐）" },
     { id: "ghfast", name: "国内加速 · ghfast.top" },
     { id: "ghproxy", name: "国内加速 · gh-proxy.com" },
   ];
-  const settingsOpen = !cfg.source ? "open" : "";
-  const mirrorOptions = [
-    ...presets.map((p) => `<option value="${escapeHtml(p.id)}" ${cfg.mirror_mode === p.id ? "selected" : ""}>${escapeHtml(p.name)}</option>`),
-    `<option value="custom" ${cfg.mirror_mode === "custom" ? "selected" : ""}>自定义加速镜像前缀</option>`,
-  ].join("");
+  const mirrorOptions = presets
+    .map((p) => `<option value="${escapeHtml(p.id)}" ${(cfg.mirror_mode || "auto") === p.id ? "selected" : ""}>${escapeHtml(p.name)}</option>`)
+    .join("");
 
   state.updateModalOpen = true;
   openModal("版本与在线更新", `
     <div id="upd-dynamic-slot" style="display:flex;flex-direction:column;gap:10px"></div>
-    <details class="drawer update-settings-drawer" ${settingsOpen}>
-      <summary>${SVG.chev}<span>更新源设置（GitHub Releases / 国内镜像 / 自定义源）</span></summary>
-      <div class="update-settings-body">
-        <div class="field-group">
-          <label class="field-label">GitHub 仓库（owner/repo）或自定义 latest.json 网址</label>
-          <input id="upd-source" class="field-input" type="text" value="${escapeHtml(cfg.source || "")}" placeholder="例如：yourname/aether-desk 或 https://.../latest.json" />
-        </div>
-        <div class="field-group">
-          <label class="field-label">下载线路（支持国内镜像加速，失败自动回退直连）</label>
-          <select id="upd-mirror-mode" class="field-input">${mirrorOptions}</select>
-        </div>
-        <div id="upd-custom-mirror-row" class="field-group ${cfg.mirror_mode === "custom" ? "" : "hidden"}">
-          <label class="field-label">自定义镜像前缀 URL</label>
-          <input id="upd-custom-mirror" class="field-input" type="text" value="${escapeHtml(cfg.custom_mirror || "")}" placeholder="例如：https://ghfast.top/" />
-        </div>
-        <div class="field-group">
-          <label class="field-label">GitHub Token（仅私有仓库需要，公开仓库留空即可）${cfg.has_github_token ? ` · 已保存 ${escapeHtml(cfg.token_masked)}` : ""}</label>
-          <input id="upd-token" class="field-input" type="password" placeholder="${cfg.has_github_token ? "留空保持现有 Token，输入新值可替换" : "ghp_...（公开仓库无需填写）"}" />
-        </div>
-        <label class="update-check-row">
-          <input id="upd-auto-check" type="checkbox" ${cfg.auto_check !== false ? "checked" : ""} />
-          <span>每次打开「星屿 · Aether」时自动静默检查更新</span>
-        </label>
-        <div class="auth-row" style="justify-content:flex-end">
-          ${cfg.has_github_token ? `<button id="upd-clear-token" class="mini-btn ghost" type="button">清除 Token</button>` : ""}
-          <button id="upd-save-cfg" class="mini-btn" type="button">保存设置并立即检查</button>
-        </div>
+    <div class="update-settings-body">
+      <div class="field-group">
+        <label class="field-label">下载线路</label>
+        <select id="upd-mirror-mode" class="field-input">${mirrorOptions}</select>
       </div>
-    </details>
+      <label class="update-check-row">
+        <input id="upd-auto-check" type="checkbox" ${cfg.auto_check !== false ? "checked" : ""} />
+        <span>每次打开「星屿 · Aether」时自动静默检查更新</span>
+      </label>
+    </div>
   `);
 
   renderUpdateDynamicSlot();
 
-  $("upd-mirror-mode").onchange = (e) => {
-    $("upd-custom-mirror-row").classList.toggle("hidden", e.target.value !== "custom");
-  };
-  const btnClearTok = $("upd-clear-token");
-  if (btnClearTok) {
-    btnClearTok.onclick = async () => {
-      const r = await api("/api/update/config", { method: "POST", body: JSON.stringify({ clear_token: true }) });
-      applyUpdateState(r);
-      showToast("已清除 GitHub Token");
-      openUpdateModal();
-    };
-  }
-  $("upd-save-cfg").onclick = async () => {
+  const savePrefs = async () => {
     try {
       const r = await api("/api/update/config", {
         method: "POST",
         body: JSON.stringify({
-          source: $("upd-source").value.trim(),
           mirror_mode: $("upd-mirror-mode").value,
-          custom_mirror: $("upd-custom-mirror").value.trim(),
-          github_token: $("upd-token").value.trim() || undefined,
           auto_check: $("upd-auto-check").checked,
-          check_now: true,
+          check_now: false,
         }),
       });
       applyUpdateState(r);
-      showToast("更新源配置已保存");
+      showToast("更新偏好已保存");
     } catch (err) {
       showToast("保存失败：" + err.message);
     }
   };
+  $("upd-mirror-mode").onchange = savePrefs;
+  $("upd-auto-check").onchange = savePrefs;
 
-  // Auto-trigger a fresh check when user opens the modal and source is configured & idle/up_to_date
-  if (cfg.source && ["idle", "up_to_date", "error"].includes(u.status)) {
+  // Auto-trigger a fresh check when user opens the modal and idle/up_to_date/error
+  if (["idle", "up_to_date", "error"].includes(u.status)) {
     api("/api/update/check", { method: "POST" }).then(applyUpdateState).catch(() => {});
   }
 }

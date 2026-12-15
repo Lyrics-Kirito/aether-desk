@@ -52,7 +52,7 @@ if (Test-Path "$Root\build") { Remove-Item "$Root\build" -Recurse -Force }
 & $IsccExe "$IssFile"
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup compile failed" }
 
-$SetupName = "星屿-Aether-Setup-$Version.exe"
+$SetupName = "Aether-Setup-$Version.exe"
 $SetupPath = Join-Path $Root "release\$SetupName"
 if (-not (Test-Path $SetupPath)) { throw "Expected installer missing: $SetupPath" }
 

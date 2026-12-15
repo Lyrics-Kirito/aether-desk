@@ -24,14 +24,14 @@ import httpx
 
 from .paths import get_app_dir, get_data_dir, is_frozen
 from .store import Store
-from .version import APP_VERSION, DEFAULT_UPDATE_SOURCE, MIRROR_PRESETS
+from .version import APP_VERSION, DEFAULT_UPDATE_SOURCE, FALLBACK_MIRROR_PREFIXES, MIRROR_PRESETS
 
 SETTINGS_KEY = "app_updater_config"
 DEFAULT_CONFIG: dict[str, Any] = {
-    "source": DEFAULT_UPDATE_SOURCE,  # "owner/repo" or "https://.../latest.json"
-    "mirror_mode": "direct",          # "direct" | "ghfast" | "ghproxy" | "custom"
+    "source": DEFAULT_UPDATE_SOURCE,  # Locked to official repo unless explicitly overridden via API
+    "mirror_mode": "auto",            # "auto" | "direct" | "ghfast" | "ghproxy"
     "custom_mirror": "",
-    "github_token": "",               # Optional PAT for private GitHub repos
+    "github_token": "",
     "auto_check": True,
 }
 
@@ -154,19 +154,18 @@ class AutoUpdater:
         saved = self.store.get_setting(SETTINGS_KEY, {}) or {}
         cfg = dict(DEFAULT_CONFIG)
         cfg.update(saved)
-        if not (cfg.get("source") or "").strip() and DEFAULT_UPDATE_SOURCE:
+        # Always lock official public repo so users never accidentally break auto-update
+        # (only permit localhost URLs for automated tests)
+        if DEFAULT_UPDATE_SOURCE and not str(cfg.get("source") or "").startswith("http://127.0.0.1"):
             cfg["source"] = DEFAULT_UPDATE_SOURCE
+        if cfg.get("mirror_mode") not in ("auto", "direct", "ghfast", "ghproxy", "custom"):
+            cfg["mirror_mode"] = "auto"
         return cfg
 
     def get_public_config(self) -> dict[str, Any]:
         cfg = self.get_config()
-        token = (cfg.get("github_token") or "").strip()
         return {
-            "source": cfg.get("source", ""),
-            "mirror_mode": cfg.get("mirror_mode", "direct"),
-            "custom_mirror": cfg.get("custom_mirror", ""),
-            "has_github_token": bool(token),
-            "token_masked": (f"{token[:6]}...{token[-4:]}" if len(token) >= 12 else ("已配置" if token else "")),
+            "mirror_mode": cfg.get("mirror_mode", "auto"),
             "auto_check": bool(cfg.get("auto_check", True)),
             "mirror_presets": MIRROR_PRESETS,
         }
@@ -250,7 +249,7 @@ class AutoUpdater:
 
         try:
             if kind == "github":
-                info = await self._fetch_github_release(value, cfg.get("github_token", ""))
+                info = await self._fetch_github_release(value, cfg.get("github_token", ""), cfg.get("mirror_mode", "auto"))
             else:
                 info = await self._fetch_json_feed(value)
 
@@ -304,7 +303,7 @@ class AutoUpdater:
         await self._emit()
         return self.get_state()
 
-    async def _fetch_github_release(self, repo: str, token: str) -> dict[str, Any]:
+    async def _fetch_github_release(self, repo: str, token: str, mirror_mode: str = "auto") -> dict[str, Any]:
         headers = {
             "Accept": "application/vnd.github+json",
             "User-Agent": f"Aether-Desktop/{APP_VERSION}",
@@ -312,15 +311,38 @@ class AutoUpdater:
         if token.strip():
             headers["Authorization"] = f"Bearer {token.strip()}"
 
+        # If user selected a China mainland mirror explicitly, try mirrored latest.json first
+        raw_latest_json = f"https://github.com/{repo}/releases/latest/download/latest.json"
+        if not token.strip() and mirror_mode in ("ghfast", "ghproxy"):
+            prefix = self._resolve_mirror_prefix({"mirror_mode": mirror_mode})
+            if prefix:
+                try:
+                    return await self._fetch_json_feed(_build_mirror_url(raw_latest_json, prefix))
+                except Exception:
+                    pass
+
         api_url = f"https://api.github.com/repos/{repo}/releases/latest"
-        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+        try:
+            return await self._fetch_github_api_direct(repo, api_url, headers, token)
+        except Exception as direct_err:
+            # In auto/mirror mode for public repos, gracefully fall back to mirrored latest.json!
+            if not token.strip() and mirror_mode in ("auto", "ghfast", "ghproxy"):
+                for prefix in FALLBACK_MIRROR_PREFIXES:
+                    try:
+                        return await self._fetch_json_feed(_build_mirror_url(raw_latest_json, prefix))
+                    except Exception:
+                        continue
+            raise direct_err
+
+    async def _fetch_github_api_direct(self, repo: str, api_url: str, headers: dict[str, str], token: str) -> dict[str, Any]:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
             resp = await client.get(api_url, headers=headers)
             if resp.status_code == 404:
-                raise RuntimeError(f"仓库 {repo} 不存在或尚未发布任何 Release（私有仓库请先填写 GitHub Token）")
+                raise RuntimeError(f"仓库 {repo} 不存在或尚未发布任何 Release")
             if resp.status_code == 401:
-                raise RuntimeError("GitHub Token 无效或已过期")
+                raise RuntimeError("GitHub 认证失效")
             if resp.status_code == 403:
-                raise RuntimeError("GitHub API 访问受限（可能触发频率限制，可在设置中填入 GitHub Token）")
+                raise RuntimeError("GitHub API 暂时达到频率限制，请稍后再试")
             resp.raise_for_status()
             rel = resp.json()
 
@@ -464,13 +486,22 @@ class AutoUpdater:
         final_path = self.updates_dir / asset_name
         part_path = self.updates_dir / (asset_name + ".part")
 
-        # Build ordered candidate URLs: authenticated API (private repo) OR mirror -> direct fallback
+        # Build ordered candidate URLs:
+        # - auto: direct first, then China mainland mirror fallbacks automatically!
+        # - ghfast / ghproxy / custom: chosen mirror first, then direct fallback
         candidates: list[tuple[str, dict[str, str]]] = []
         base_headers = {"User-Agent": f"Aether-Desktop/{APP_VERSION}"}
+        mirror_mode = cfg.get("mirror_mode", "auto")
         if token and api_url:
             candidates.append(
                 (api_url, {**base_headers, "Authorization": f"Bearer {token}", "Accept": "application/octet-stream"})
             )
+        elif mirror_mode == "auto":
+            if raw_url:
+                candidates.append((raw_url, base_headers))
+                if raw_url.lower().startswith("https://github.com/"):
+                    for pfx in FALLBACK_MIRROR_PREFIXES:
+                        candidates.append((_build_mirror_url(raw_url, pfx), base_headers))
         else:
             if mirror_prefix and raw_url.lower().startswith("https://github.com/"):
                 candidates.append((_build_mirror_url(raw_url, mirror_prefix), base_headers))
