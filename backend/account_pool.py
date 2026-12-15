@@ -1169,6 +1169,33 @@ class AccountPoolManager:
         await self.wsl_mgr.cancel_oauth_login(profile_id)
         return {"ok": True}
 
+    async def follow_agy_desktop_default(self) -> dict[str, Any]:
+        """Switch the 'default' Antigravity slot back to read-only reuse of the existing Windows Desktop login.
+        NEVER launches a browser login flow and NEVER modifies Windows Credential Manager."""
+        p = self._find_profile("antigravity", "default")
+        if not p:
+            raise ValueError("未找到系统默认槽位")
+        await self.wsl_mgr.cancel_oauth_login("default")
+        gf = get_data_dir() / "profiles" / "antigravity" / "default" / "gateway.json"
+        if gf.is_file():
+            gf.unlink(missing_ok=True)
+        p["auth_type"] = "oauth"
+        p["cooldown_until"] = 0.0
+        self._save_state()
+
+        await self.probe_profile("antigravity", "default", save=True)
+        if self._state["antigravity"]["active_id"] == "default":
+            self._sync_adapter_profile_config("antigravity")
+            await self.agy.restart()
+        pool = self.get_pool_view("antigravity")
+        await self._broadcast_pool("antigravity")
+        return {
+            "ok": True,
+            "signed_in": bool(p.get("last_signed_in")),
+            "email": p.get("last_email") or "",
+            "pool": pool,
+        }
+
     async def login_agy_profile_api_key(self, profile_id: str, api_key: str) -> dict[str, Any]:
         """Configure an isolated BYOK Gemini API Key backup slot for Antigravity.
         Uses official `modelProvider: "gemini"` + `GEMINI_API_KEY` inside the isolated profile dir,

@@ -383,6 +383,8 @@ async def login_account_profile(engine: str, profile_id: str, req: ProfileLoginR
             return await account_pool.login_codex_profile_api_key(profile_id, req.api_key or "")
         if req.mode == "wsl_oauth" and engine == "antigravity":
             return await account_pool.start_agy_wsl_login(profile_id)
+        if req.mode == "follow_desktop" and engine == "antigravity" and profile_id == "default":
+            return await account_pool.follow_agy_desktop_default()
         return await account_pool.start_profile_login(engine, profile_id)
     except Exception as exc:
         raise HTTPException(400, str(exc))

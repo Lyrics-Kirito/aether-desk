@@ -2051,7 +2051,15 @@ function renderAccountPoolSlot(engine) {
           ${!p.active && p.signed_in ? `<button type="button" class="mini-btn" data-acc-act="switch" data-pid="${escapeHtml(p.id)}">⚡ 立即无缝切换</button>` : ""}
           ${!p.is_primary ? `<button type="button" class="mini-btn ghost" data-acc-act="set-primary" data-pid="${escapeHtml(p.id)}" title="设为主账号并自动置顶（余量相同时优先使用）">★ 设为主账号</button>` : ""}
           ${isAgy ? `<button type="button" class="mini-btn wsl-accent" data-acc-act="wsl-login" data-pid="${escapeHtml(p.id)}" title="在独立 WSL 2 Linux 沙盒中运行官方 agy 登录，永久常驻、绝不覆盖桌面端">🔒 独立登录 (WSL2)</button>` : ""}
-          ${!isAgyBackup ? `<button type="button" class="mini-btn ghost" data-acc-act="login" data-pid="${escapeHtml(p.id)}" title="${isAgy ? "官方 Google 登录（同步本机 Antigravity 桌面端）" : "官方 ChatGPT 独立文件隔离登录（不影响 Codex 桌面端）"}">${isAgy ? (p.auth_type === "oauth" ? "Google 登录" : "切回桌面端登录") : "ChatGPT 登录"}</button>` : ""}
+          ${!isAgy
+            ? `<button type="button" class="mini-btn ghost" data-acc-act="login" data-pid="${escapeHtml(p.id)}" title="官方 ChatGPT 独立文件隔离登录（不影响 Codex 桌面端）">ChatGPT 登录</button>`
+            : (p.is_default
+                ? (p.auth_type !== "oauth"
+                    ? `<button type="button" class="mini-btn ghost" data-acc-act="follow-desktop" data-pid="${escapeHtml(p.id)}" title="直接切回读取本机 Windows Antigravity 桌面版已有登录态（不弹浏览器、不覆写桌面端）">跟随本机桌面端</button>`
+                    : (!p.signed_in
+                        ? `<button type="button" class="mini-btn ghost" data-acc-act="login" data-pid="${escapeHtml(p.id)}" title="首次登录本机 Windows Antigravity 官方账号">本机 Google 登录</button>`
+                        : ""))
+                : "")}
           ${(!isAgy || isAgyBackup) ? `<button type="button" class="mini-btn ghost" data-acc-act="toggle-key" data-pid="${escapeHtml(p.id)}">API Key</button>` : ""}
           <button type="button" class="mini-btn ghost" data-acc-act="toggle-gw" data-pid="${escapeHtml(p.id)}">Sub2API / 中转</button>
           <button type="button" class="mini-btn ghost" data-acc-act="toggle-rename" data-pid="${escapeHtml(p.id)}">改名</button>
@@ -2167,6 +2175,7 @@ function renderAccountPoolSlot(engine) {
       }
       const loadingLabels = {
         switch: "切换中…",
+        "follow-desktop": "切回桌面端…",
         "wsl-login": "启动授权中…",
         "wsl-submit": "校验登录中…",
         "test-gw": "测速中…",
@@ -2266,6 +2275,20 @@ function renderAccountPoolSlot(engine) {
             hintEl?.classList.add("hidden");
             throw subErr;
           }
+        } else if (act === "follow-desktop") {
+          const res = await api(`/api/accounts/antigravity/profiles/${pid}/login`, {
+            method: "POST",
+            body: JSON.stringify({ mode: "follow_desktop" }),
+          });
+          if (res.pool) state.accountPools[engine] = res.pool;
+          renderAccountPoolSlot(engine);
+          renderEngineCards();
+          loadEngines(true);
+          showToast(
+            res.signed_in
+              ? `已切回跟随本机桌面端${res.email ? `（${res.email}）` : ""}`
+              : "已切回跟随本机桌面端（当前本机桌面端尚未登录，可点击「本机 Google 登录」）"
+          );
         } else if (act === "login") {
           const res = await api(`/api/accounts/${engine}/profiles/${pid}/login`, {
             method: "POST",
