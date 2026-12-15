@@ -112,6 +112,7 @@ class AccountPoolManager:
             "codex": asyncio.Lock(),
         }
         self._post_refresh_ts: dict[str, float] = {}
+        self._bg_refresh_ts: dict[str, float] = {}
         self._login_watchers: dict[str, asyncio.Task[None]] = {}
         self._state: dict[str, dict[str, Any]] = self._load_state()
         # Apply persisted active profiles to adapters right away before startup warmup
@@ -1808,12 +1809,43 @@ class AccountPoolManager:
         _, _, _, best_prof, best_health = ranked[0]
         return best_prof, best_health
 
+    def _schedule_background_refresh(
+        self, engine: str, profile_ids: list[str] | None = None, *, min_interval: float = 25.0
+    ) -> None:
+        """Fire-and-forget async quota refresh so turns NEVER block waiting on CLI probes."""
+        if engine not in SUPPORTED_ENGINES:
+            return
+        now = time.time()
+        if (now - self._bg_refresh_ts.get(engine, 0.0)) < min_interval:
+            return
+        self._bg_refresh_ts[engine] = now
+        targets = list(dict.fromkeys(profile_ids or [self._state[engine]["active_id"]]))
+
+        async def _job() -> None:
+            try:
+                await asyncio.gather(
+                    *(self.probe_profile(engine, pid, save=False) for pid in targets),
+                    return_exceptions=True,
+                )
+                self._save_state()
+                await self._broadcast_pool(engine)
+            except Exception:
+                pass
+
+        try:
+            asyncio.create_task(_job())
+        except RuntimeError:
+            pass
+
     async def ensure_healthy_before_turn(self, engine: str, model_id: str = "") -> dict[str, Any] | None:
-        """Proactively switch accounts BEFORE a turn:
-        1) If active account breaches 5h threshold, weekly threshold, API balance threshold, or is cooled down ->
-           switch to the highest-quota healthy account (preferring Primary on ties);
-        2) If currently on a backup account AND the user-designated Primary Account is healthy with quota >= active ->
-           automatically return to Primary seamlessly!"""
+        """Non-blocking pre-turn health check (<0.1ms on healthy turns!):
+        - NEVER blocks on synchronous CLI quota probes before starting a turn when active is
+          unchecked or cached-healthy; stale snapshots are refreshed asynchronously in background.
+        - If cached state ALREADY shows active breached 5h/weekly/balance threshold, offline, or
+          cooled down -> immediately switches to the highest-quota healthy backup.
+        - If currently on a backup AND cached Primary state is healthy with score >= active ->
+          automatically returns to Primary seamlessly!
+        - Real-time 429/402 mid-turn limits are always caught by `failover_on_quota_error`."""
         if engine not in SUPPORTED_ENGINES:
             return None
         st = self._state[engine]
@@ -1827,13 +1859,31 @@ class AccountPoolManager:
             return None
         now = time.time()
 
-        # Refresh active quota if stale (> 45s)
-        if (now - float(active.get("last_checked_at") or 0.0)) > 45.0:
-            await self.probe_profile(engine, active_id, save=True)
+        active_checked = float(active.get("last_checked_at") or 0.0)
+        in_cooldown = float(active.get("cooldown_until") or 0.0) > now
+
+        # Never block on the very first turn before background warmup finishes probing
+        if active_checked <= 0.0 and not in_cooldown:
+            self._schedule_background_refresh(
+                engine,
+                [active_id] + ([primary_id] if active_id != primary_id else []),
+                min_interval=15.0,
+            )
+            return None
+
+        # Refresh stale snapshots asynchronously in background — NEVER block turn startup!
+        stale_ids: list[str] = []
+        if (now - active_checked) > 45.0:
+            stale_ids.append(active_id)
+        prim = self._find_profile(engine, primary_id) if active_id != primary_id else None
+        if prim and (now - float(prim.get("last_checked_at") or 0.0)) > 45.0:
+            stale_ids.append(primary_id)
+        if stale_ids:
+            self._schedule_background_refresh(engine, stale_ids, min_interval=25.0)
 
         active_h = self._evaluate_profile_health(engine, active, model_id, strict_thresholds=True)
 
-        # Case A: Active account breached threshold / offline / cooled down -> pick highest-quota healthy account
+        # Case A: Active account ALREADY breached threshold / offline / cooled down -> pick highest-quota healthy account
         if not active_h["healthy"]:
             active_em = str(active.get("last_email") or "").strip().lower()
             best, best_h = await self._pick_best_backup(
@@ -1860,12 +1910,10 @@ class AccountPoolManager:
                 "to_summary": best_h["summary"],
             }
 
-        # Case B: Active is a backup, check if designated Primary is healthy & has >= quota (equal or more -> prefer Primary!)
-        if active_id != primary_id:
-            prim = self._find_profile(engine, primary_id)
-            if prim and float(prim.get("cooldown_until") or 0.0) <= now:
-                if (now - float(prim.get("last_checked_at") or 0.0)) > 45.0:
-                    await self.probe_profile(engine, primary_id, save=True)
+        # Case B: Active is a backup, check cached Primary snapshot (zero blocking!)
+        if active_id != primary_id and prim:
+            prim_checked = float(prim.get("last_checked_at") or 0.0)
+            if prim_checked > 0.0 and float(prim.get("cooldown_until") or 0.0) <= now:
                 prim_h = self._evaluate_profile_health(engine, prim, model_id, strict_thresholds=True)
                 if prim_h["healthy"] and prim_h["score"] >= active_h["score"]:
                     from_label = active["label"]
@@ -1934,7 +1982,7 @@ class AccountPoolManager:
         }
 
     def schedule_post_turn_refresh(self, engine: str) -> None:
-        """Quietly refresh active account quota after a turn so UI & next-turn threshold stay accurate."""
+        """Quietly refresh active account (and primary when on backup) after a turn so UI & next-turn threshold stay accurate."""
         if engine not in SUPPORTED_ENGINES:
             return
         now = time.time()
@@ -1944,8 +1992,15 @@ class AccountPoolManager:
 
         async def _job() -> None:
             try:
-                pid = self._state[engine]["active_id"]
-                await self.probe_profile(engine, pid, save=True)
+                st = self._state[engine]
+                pid = st["active_id"]
+                prim_id = st.get("primary_id") or "default"
+                ids = [pid] + ([prim_id] if prim_id != pid else [])
+                await asyncio.gather(
+                    *(self.probe_profile(engine, x, save=False) for x in ids),
+                    return_exceptions=True,
+                )
+                self._save_state()
                 await self._broadcast_pool(engine)
             except Exception:
                 pass

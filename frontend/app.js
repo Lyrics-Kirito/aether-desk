@@ -12,7 +12,10 @@ const SVG = {
   file: `<svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>`,
   folder: `<svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>`,
   copy: `<svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>`,
+  reply: `<svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>`,
   forward: `<svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 10 20 15 15 20"/><path d="M4 4v7a4 4 0 0 0 4 4h12"/></svg>`,
+  chevLeft: `<svg class="svg-12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>`,
+  chevRight: `<svg class="svg-12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>`,
   close: `<svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>`,
   refresh: `<svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>`,
 };
@@ -117,6 +120,8 @@ const state = {
     native_antigravity: localStorage.getItem("aether_nvoice_agy") || "Aoede",
   },
   pendingAttachments: [],
+  pendingReply: null,
+  relayDragIndex: -1,
   pendingApprovals: [],
   busyEngines: [],
   soundEnabled: true,
@@ -731,11 +736,133 @@ async function selectRoom(roomId, fromHistory = false) {
   const data = await api(`/api/rooms/${roomId}/messages`);
   state.activeRoom = data.room;
   state.messages = data.messages || [];
+  state.pendingReply = null;
+  renderPendingReply();
   renderRoomList();
   renderRoomHeader();
   syncBottomControls();
   renderAllMessages();
   refreshGitDiff();
+}
+
+const CIRCLED_NUMS = ["①", "②", "③", "④", "⑤", "⑥"];
+
+function getNormalizedRelayOrder(room) {
+  const members = room?.members || [];
+  const raw = Array.isArray(room?.relay_order) ? room.relay_order : [];
+  const memberSet = new Set(members);
+  const out = [];
+  for (const id of raw) {
+    if (memberSet.has(id) && !out.includes(id)) out.push(id);
+  }
+  for (const id of members) {
+    if (!out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
+async function saveRelayOrder(nextOrder) {
+  if (!state.activeRoomId || !state.activeRoom) return;
+  state.activeRoom.relay_order = [...nextOrder];
+  renderRelayOrderBar();
+  try {
+    await api(`/api/rooms/${state.activeRoomId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ relay_order: nextOrder, emit_divider: false }),
+    });
+  } catch (err) {
+    showToast("保存接力顺序失败：" + err.message);
+  }
+}
+
+function renderRelayOrderBar() {
+  const bar = $("relay-order-bar");
+  if (!bar) return;
+  const r = state.activeRoom;
+  const modeVal = r?.collab_mode === "relay" || r?.collab_mode === "pipeline" ? "relay" : "natural";
+  if (!r || r.members.length <= 1 || modeVal !== "relay") {
+    bar.classList.add("hidden");
+    bar.innerHTML = "";
+    return;
+  }
+
+  const order = getNormalizedRelayOrder(r);
+  const total = order.length;
+  const roleLabel = (idx) => (idx === 0 ? "首发" : idx === total - 1 ? "收口" : "深化");
+
+  bar.classList.remove("hidden");
+  bar.innerHTML = `
+    <div class="relay-order-inner">
+      <span class="relay-order-label" title="成员将严格按此顺序依次接力发言，可拖动卡片或点左右箭头自由调整">接力顺序</span>
+      <div class="relay-order-chain">
+        ${order.map((engId, idx) => {
+          const am = agentMeta(engId);
+          const num = CIRCLED_NUMS[idx] || `${idx + 1}.`;
+          const role = roleLabel(idx);
+          return `
+            <div class="relay-chip chip-${am.cls}" draggable="true" data-relay-idx="${idx}" title="第 ${idx + 1}/${total} 棒（${role}）· 拖动或点击箭头可调序">
+              <span class="relay-step-num">${num}</span>
+              <span class="relay-chip-icon">${am.icon}</span>
+              <span class="relay-chip-name">${escapeHtml(am.name)}</span>
+              <span class="relay-chip-role">${role}</span>
+              <span class="relay-chip-moves">
+                <button class="relay-move-btn" data-move-idx="${idx}" data-dir="-1" title="前移一位" ${idx === 0 ? "disabled" : ""}>${SVG.chevLeft}</button>
+                <button class="relay-move-btn" data-move-idx="${idx}" data-dir="1" title="后移一位" ${idx === total - 1 ? "disabled" : ""}>${SVG.chevRight}</button>
+              </span>
+            </div>
+            ${idx < total - 1 ? `<span class="relay-arrow" aria-hidden="true">→</span>` : ""}
+          `;
+        }).join("")}
+      </div>
+      <span class="relay-order-hint">拖动或点箭头调序</span>
+    </div>
+  `;
+
+  bar.querySelectorAll("[data-move-idx]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const idx = Number(btn.dataset.moveIdx);
+      const dir = Number(btn.dataset.dir);
+      const target = idx + dir;
+      if (target < 0 || target >= order.length) return;
+      const next = [...order];
+      [next[idx], next[target]] = [next[target], next[idx]];
+      saveRelayOrder(next);
+    });
+  });
+
+  bar.querySelectorAll(".relay-chip").forEach((chip) => {
+    const idx = Number(chip.dataset.relayIdx);
+    chip.addEventListener("dragstart", (e) => {
+      state.relayDragIndex = idx;
+      chip.classList.add("dragging");
+      try { e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", String(idx)); } catch {}
+    });
+    chip.addEventListener("dragover", (e) => {
+      if (state.relayDragIndex < 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (state.relayDragIndex !== idx) chip.classList.add("drag-over");
+    });
+    chip.addEventListener("dragleave", () => chip.classList.remove("drag-over"));
+    chip.addEventListener("drop", (e) => {
+      if (state.relayDragIndex < 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      chip.classList.remove("drag-over");
+      const from = state.relayDragIndex;
+      state.relayDragIndex = -1;
+      if (from < 0 || from === idx || from >= order.length) return;
+      const next = [...order];
+      const [moved] = next.splice(from, 1);
+      next.splice(idx, 0, moved);
+      saveRelayOrder(next);
+    });
+    chip.addEventListener("dragend", () => {
+      state.relayDragIndex = -1;
+      bar.querySelectorAll(".relay-chip").forEach((c) => c.classList.remove("dragging", "drag-over"));
+    });
+  });
 }
 
 function renderRoomHeader() {
@@ -752,10 +879,11 @@ function renderRoomHeader() {
     ? "邀请其他智能体加入当前对话，共享历史上下文继续协作"
     : "查看或管理当前群聊成员";
   $("active-workspace").textContent = r.workspace_dir;
-  const modeVal = ["natural", "confirm_first", "pipeline"].includes(r.collab_mode) ? r.collab_mode : "natural";
+  const modeVal = r.collab_mode === "relay" || r.collab_mode === "pipeline" ? "relay" : "natural";
   $("select-collab-mode").value = modeVal;
   $("select-collab-mode").classList.toggle("hidden", !isGroup);
   $("btn-cross-review").classList.toggle("hidden", !isGroup);
+  renderRelayOrderBar();
 }
 
 function renderBusyBar() {
@@ -801,8 +929,11 @@ function buildWelcomeEl() {
   const memberNames = r
     ? r.members.map((m) => agentMeta(m).name).join(" 与 ")
     : "Codex 与 Antigravity";
+  const isRelay = r && (r.collab_mode === "relay" || r.collab_mode === "pipeline");
   const subText = isGroup
-    ? `${memberNames} 同席共思 · 直接开聊，谁先就绪谁先应声；复杂任务由伙伴们自主商议配合。`
+    ? isRelay
+      ? `${memberNames} 接力串联 · 严格按顶部自定义顺序依次深化与收口，点击箭头或拖拽即可调整顺序。`
+      : `${memberNames} 同席并行 · 提问后全员同步思考作答，互见发言并支持随时引用任意消息或 @ 指定伙伴。`
     : `正在与 ${memberNames} 一对一对话 · 完整保留其原生工具、模型与上下文能力。`;
 
   const suggestions = getDailySuggestions();
@@ -954,18 +1085,30 @@ function buildMessageEl(m) {
 
   if (isUser) {
     const liveTag = m.meta?.live ? `<span class="msg-badge" style="margin-right:6px">语音</span>` : "";
-    row.innerHTML = `<div class="msg-col"><div class="msg-bubble"><div class="msg-content">${liveTag}${contentHtml}</div>${attHtml}</div></div>`;
+    const rt = m.meta?.reply_to;
+    let quoteChipHtml = "";
+    if (rt && rt.msg_id) {
+      const qcls = rt.sender === "user" ? "user" : agentMeta(rt.sender).cls;
+      quoteChipHtml = `
+        <button class="msg-quote-chip quote-sender-${qcls}" type="button" data-jump-msg="${escapeHtml(rt.msg_id)}" title="点击定位到原消息">
+          <span class="msg-quote-head">${SVG.reply}<span class="msg-quote-who">${escapeHtml(rt.sender_name || "历史消息")}</span>${rt.include_thinking ? `<span class="msg-quote-tag">含思考</span>` : ""}</span>
+          <span class="msg-quote-excerpt">${escapeHtml(rt.excerpt || "")}</span>
+        </button>`;
+    }
+    row.innerHTML = `
+      <div class="msg-col">
+        <div class="msg-bubble">${quoteChipHtml}<div class="msg-content">${liveTag}${contentHtml}</div>${attHtml}</div>
+        <div class="msg-actions">
+          <button class="msg-act-btn" data-copy-msg>${SVG.copy}<span>复制</span></button>
+          <button class="msg-act-btn" data-reply-msg>${SVG.reply}<span>引用</span></button>
+        </div>
+      </div>`;
   } else {
     const am = agentMeta(m.sender);
-    const otherMember = (state.activeRoom?.members || []).find((x) => x !== m.sender);
-    const peerLabel = otherMember ? agentMeta(otherMember).name : "";
     const actionsHtml = m.status !== "streaming"
       ? `<div class="msg-actions">
            <button class="msg-act-btn" data-copy-msg>${SVG.copy}<span>复制</span></button>
-           ${otherMember
-             ? `<button class="msg-act-btn" data-quote-peer="${otherMember}" data-inc-think="0">${SVG.forward}<span>转给 @${peerLabel}</span></button>
-                ${m.thinking ? `<button class="msg-act-btn" data-quote-peer="${otherMember}" data-inc-think="1">含思考转给 @${peerLabel}</button>` : ""}`
-             : ""}
+           <button class="msg-act-btn" data-reply-msg>${SVG.reply}<span>引用</span></button>
          </div>`
       : "";
     row.innerHTML = `
@@ -1007,13 +1150,88 @@ function buildMessageEl(m) {
       setTimeout(() => { if (sp) sp.textContent = "复制"; }, 1200);
     });
   }
-  row.querySelectorAll("[data-quote-peer]").forEach((b) => b.addEventListener("click", () =>
-    api(`/api/rooms/${state.activeRoomId}/quote`, {
-      method: "POST",
-      body: JSON.stringify({ msg_id: m.id, target_engine: b.dataset.quotePeer, include_thinking: b.dataset.incThink === "1" }),
-    })
-  ));
+  const replyBtn = row.querySelector("[data-reply-msg]");
+  if (replyBtn) {
+    replyBtn.addEventListener("click", () => setPendingReply(m));
+  }
+  const jumpBtn = row.querySelector("[data-jump-msg]");
+  if (jumpBtn) {
+    jumpBtn.addEventListener("click", () => jumpToMessage(jumpBtn.dataset.jumpMsg));
+  }
   return row;
+}
+
+function setPendingReply(m) {
+  if (!m || !m.id) return;
+  const senderName = m.sender === "user" ? "我" : agentMeta(m.sender).name;
+  const raw = String(m.content || m.thinking || "").replace(/\s+/g, " ").trim();
+  const excerpt = raw.length > 110 ? raw.slice(0, 110) + "…" : raw || "（无文本内容）";
+  state.pendingReply = {
+    msg_id: m.id,
+    sender: m.sender,
+    sender_name: senderName,
+    excerpt,
+    has_thinking: Boolean((m.thinking || "").trim()),
+    include_thinking: false,
+  };
+  renderPendingReply();
+  $("composer-input")?.focus();
+}
+
+function clearPendingReply() {
+  if (!state.pendingReply) return;
+  state.pendingReply = null;
+  renderPendingReply();
+}
+
+function renderPendingReply() {
+  const bar = $("quote-reply-bar");
+  if (!bar) return;
+  const r = state.pendingReply;
+  if (!r) {
+    bar.classList.add("hidden");
+    bar.innerHTML = "";
+    return;
+  }
+  const cls = r.sender === "user" ? "user" : agentMeta(r.sender).cls;
+  bar.classList.remove("hidden");
+  bar.innerHTML = `
+    <div class="quote-bar-inner quote-sender-${cls}">
+      <span class="quote-bar-icon">${SVG.reply}</span>
+      <span class="quote-bar-body" title="${escapeHtml(r.excerpt)}">
+        <span class="quote-bar-who">引用 ${escapeHtml(r.sender_name)}：</span>
+        <span class="quote-bar-excerpt">${escapeHtml(r.excerpt)}</span>
+      </span>
+      ${r.has_thinking ? `
+        <label class="quote-think-toggle" title="发送时一并附上该消息的思考过程">
+          <input type="checkbox" id="chk-quote-think" ${r.include_thinking ? "checked" : ""} />
+          <span>附带思考</span>
+        </label>` : ""}
+      <button id="btn-clear-quote" class="quote-bar-close" type="button" title="取消引用 (Esc)">${SVG.close}</button>
+    </div>
+  `;
+  const chk = $("chk-quote-think");
+  if (chk) {
+    chk.onchange = () => {
+      if (state.pendingReply) state.pendingReply.include_thinking = chk.checked;
+    };
+  }
+  const clr = $("btn-clear-quote");
+  if (clr) clr.onclick = clearPendingReply;
+}
+
+function jumpToMessage(msgId) {
+  if (!msgId) return;
+  const target = document.querySelector(`[data-msg-id="${CSS.escape(msgId)}"]`);
+  if (!target) {
+    showToast("原消息不在当前列表中");
+    return;
+  }
+  target.scrollIntoView({ behavior: "smooth", block: "center" });
+  target.classList.remove("msg-flash-highlight");
+  void target.offsetWidth;
+  target.classList.add("msg-flash-highlight");
+  setTimeout(() => target.classList.remove("msg-flash-highlight"), 1700);
 }
 
 function updateScrollBottomBtn() {
@@ -3115,14 +3333,23 @@ async function sendCurrentMessage() {
   if (!content && !state.pendingAttachments.length) return;
   if (!state.activeRoomId) return;
   const atts = [...state.pendingAttachments];
+  const replyPayload = state.pendingReply
+    ? { msg_id: state.pendingReply.msg_id, include_thinking: !!state.pendingReply.include_thinking }
+    : null;
   input.value = "";
   autoGrowInput();
   state.pendingAttachments = [];
   renderPendingAttachments();
+  clearPendingReply();
   hideMentionPopup();
   await api(`/api/rooms/${state.activeRoomId}/messages`, {
     method: "POST",
-    body: JSON.stringify({ content, attachments: atts, live_mode: state.live.active }),
+    body: JSON.stringify({
+      content,
+      attachments: atts,
+      live_mode: state.live.active,
+      reply_to: replyPayload,
+    }),
   });
 }
 
@@ -3337,8 +3564,13 @@ function wireEvents() {
       e.preventDefault();
       openQuickSearchModal();
     } else if (e.key === "Escape") {
-      closeModal();
-      hideMentionPopup();
+      if (!$("modal-backdrop").classList.contains("hidden")) {
+        closeModal();
+      } else if (!$("mention-popup").classList.contains("hidden")) {
+        hideMentionPopup();
+      } else if (state.pendingReply) {
+        clearPendingReply();
+      }
     } else if (e.code === "Space" && state.live.active && document.activeElement?.tagName !== "TEXTAREA" && document.activeElement?.tagName !== "INPUT") {
       e.preventDefault();
       liveBargeIn(true);
@@ -3389,7 +3621,12 @@ function wireEvents() {
   // Collab mode, Cross review, Sound
   $("select-collab-mode").onchange = async (e) => {
     if (!state.activeRoomId) return;
-    await api(`/api/rooms/${state.activeRoomId}`, { method: "PATCH", body: JSON.stringify({ collab_mode: e.target.value, emit_divider: false }) });
+    const val = e.target.value;
+    if (state.activeRoom) {
+      state.activeRoom.collab_mode = val;
+      renderRelayOrderBar();
+    }
+    await api(`/api/rooms/${state.activeRoomId}`, { method: "PATCH", body: JSON.stringify({ collab_mode: val, emit_divider: false }) });
   };
   $("btn-cross-review").onclick = () => {
     if (state.activeRoomId) api(`/api/rooms/${state.activeRoomId}/cross-review`, { method: "POST" });
@@ -3489,7 +3726,15 @@ function wireEvents() {
   const inp = $("composer-input");
   inp.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendCurrentMessage(); }
-    else if (e.key === "Escape") { hideMentionPopup(); if (state.busyEngines.length) doStop(); }
+    else if (e.key === "Escape") {
+      if (!$("mention-popup").classList.contains("hidden")) {
+        hideMentionPopup();
+      } else if (state.pendingReply) {
+        clearPendingReply();
+      } else if (state.busyEngines.length) {
+        doStop();
+      }
+    }
   });
   inp.addEventListener("input", handleMentionAutocomplete);
   inp.addEventListener("paste", async (e) => {
@@ -3498,11 +3743,13 @@ function wireEvents() {
     }
   });
 
-  // Drag & Drop
+  // Drag & Drop (ignore internal relay-order chip drags!)
   const dz = $("drop-zone");
-  dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("drag-over"); });
+  const isFileDrag = (e) => state.relayDragIndex < 0 && Array.from(e.dataTransfer?.types || []).includes("Files");
+  dz.addEventListener("dragover", (e) => { if (!isFileDrag(e)) return; e.preventDefault(); dz.classList.add("drag-over"); });
   dz.addEventListener("dragleave", () => dz.classList.remove("drag-over"));
   dz.addEventListener("drop", async (e) => {
+    if (!isFileDrag(e)) { dz.classList.remove("drag-over"); return; }
     e.preventDefault();
     dz.classList.remove("drag-over");
     for (const f of e.dataTransfer?.files || []) {

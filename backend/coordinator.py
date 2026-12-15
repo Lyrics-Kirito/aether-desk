@@ -14,7 +14,9 @@ from .account_pool import AccountPoolManager, is_quota_error_text
 from .agy_adapter import AntigravityAdapter
 from .codex_adapter import CodexAdapter
 from .extra_engines import EXTRA_SPECS, ExtraEngineManager
-from .store import Store
+from .store import Store, normalize_collab_mode, normalize_relay_order
+
+CIRCLED_NUMS = ("①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧")
 
 BroadcastFn = Callable[[dict[str, Any]], Awaitable[None]]
 
@@ -109,6 +111,49 @@ class Coordinator:
                 mentioned.append(m)
         return mentioned
 
+    def _build_reply_meta(
+        self, room_id: str, reply_to: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        if not isinstance(reply_to, dict):
+            return None
+        msg_id = str(reply_to.get("msg_id") or "").strip()
+        if not msg_id:
+            return None
+        src = self.store.get_message(msg_id)
+        if not src or src.get("room_id") != room_id:
+            return None
+        sender = str(src.get("sender") or "")
+        sender_name = "我" if sender == "user" else ENGINE_LABELS.get(sender, sender or "系统")
+        raw = (src.get("content") or src.get("thinking") or "").strip()
+        compact = re.sub(r"\s+", " ", raw)
+        excerpt = compact[:120] + ("…" if len(compact) > 120 else "")
+        has_thinking = bool((src.get("thinking") or "").strip())
+        inc_think = bool(reply_to.get("include_thinking")) and has_thinking
+        return {
+            "msg_id": src["id"],
+            "sender": sender,
+            "sender_name": sender_name,
+            "excerpt": excerpt or "（无文本内容）",
+            "has_thinking": has_thinking,
+            "include_thinking": inc_think,
+        }
+
+    def _format_reply_context_block(self, rt: dict[str, Any]) -> str:
+        """Render full quoted source message (and optional thinking) cleanly for ALL engines."""
+        src = self.store.get_message(str(rt.get("msg_id") or "")) if rt.get("msg_id") else None
+        qsender = str((src or {}).get("sender") or rt.get("sender") or "")
+        qwho = "用户" if qsender == "user" else ENGINE_LABELS.get(qsender, rt.get("sender_name") or "伙伴")
+        qcontent = ((src or {}).get("content") or rt.get("excerpt") or "").strip()
+        qthinking = ((src or {}).get("thinking") or "").strip() if rt.get("include_thinking") else ""
+        parts = [f"（引用了 {qwho} 的历史消息）"]
+        if qcontent:
+            q_lines = "\n".join(f"> {ln}" for ln in qcontent[:2600].splitlines())
+            parts.append(f"> [被引用内容]\n{q_lines}")
+        if qthinking:
+            t_lines = "\n".join(f"> {ln}" for ln in qthinking[:1800].splitlines())
+            parts.append(f"> [被引用思考过程]\n{t_lines}")
+        return "\n".join(parts)
+
     async def handle_user_message(
         self,
         room_id: str,
@@ -116,10 +161,18 @@ class Coordinator:
         attachments: list[dict[str, Any]],
         forced_targets: list[str] | None = None,
         live_mode: bool = False,
+        reply_to: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         room = self.store.get_room(room_id)
         if not room:
             raise ValueError("Room not found")
+
+        msg_meta: dict[str, Any] = {}
+        if live_mode:
+            msg_meta["live"] = True
+        reply_meta = self._build_reply_meta(room_id, reply_to)
+        if reply_meta:
+            msg_meta["reply_to"] = reply_meta
 
         user_msg = self.store.add_message(
             room_id=room_id,
@@ -127,7 +180,7 @@ class Coordinator:
             kind="chat",
             content=text,
             attachments=attachments,
-            meta={"live": True} if live_mode else {},
+            meta=msg_meta,
             status="done",
         )
         await self.broadcast({"type": "message_created", "message": user_msg})
@@ -136,7 +189,10 @@ class Coordinator:
         running_task = self._room_tasks.get(room_id)
         if running_task and not running_task.done():
             if not live_mode and room.get("codex_thread_id") and "codex" in self._active_engines.get(room_id, set()):
-                steered = await self.codex.steer_thread(room["codex_thread_id"], text)
+                steer_text = text
+                if reply_meta:
+                    steer_text = f"{self._format_reply_context_block(reply_meta)}\n\n{text}".strip()
+                steered = await self.codex.steer_thread(room["codex_thread_id"], steer_text)
                 if steered:
                     div = self.store.add_message(
                         room_id=room_id,
@@ -174,6 +230,15 @@ class Coordinator:
             s.add(engine)
         else:
             s.discard(engine)
+        await self.broadcast(
+            {"type": "room_busy", "room_id": room_id, "engines": sorted(s)}
+        )
+
+    async def _set_engines_busy_batch(self, room_id: str, engines: list[str]) -> None:
+        """Mark all parallel engines busy simultaneously at T=0ms so the UI reflects instant concurrent start."""
+        s = self._active_engines.setdefault(room_id, set())
+        for eng in engines:
+            s.add(eng)
         await self.broadcast(
             {"type": "room_busy", "room_id": room_id, "engines": sorted(s)}
         )
@@ -222,7 +287,8 @@ class Coordinator:
                 f"协作原则：\n"
                 f"1. **普通闲聊、问答或简单请求**：像正常群友一样自然简洁作答即可，不要刻意走流程，也不要无故 @ 对方。\n"
                 f"2. **复杂任务（开发、改文档、仿真、多文件工程等）**：请根据内容自主决定如何配合，发挥你的长处直接推进或给出清晰分工；严禁与伙伴同时覆盖同一个文件。\n"
-                f"3. **自主接力**：如果确实需要某位伙伴接棒执行、对齐方案或交叉核验，在回复中明确 `@对方名称` 即可，系统会自动把接力交给对方。"
+                f"3. **自主接力**：如果确实需要某位伙伴接棒执行、对齐方案或交叉核验，在回复中明确 `@对方名称` 即可，系统会自动把接力交给对方。\n"
+                f"4. **引用回复**：当用户消息附带 `[被引用内容]`（或 `[被引用思考过程]`）时，请优先结合该条历史发言针对性回应或开展后续工作。"
             )
 
         collected_atts: list[dict[str, Any]] = []
@@ -237,7 +303,14 @@ class Coordinator:
                 continue
             who = "用户" if m["sender"] == "user" else ENGINE_LABELS.get(m["sender"], "系统")
             body = (m.get("content") or "").strip()
-            if body:
+            rt = (m.get("meta") or {}).get("reply_to")
+            if isinstance(rt, dict) and rt.get("msg_id"):
+                qblock = self._format_reply_context_block(rt)
+                if body:
+                    transcript_lines.append(f"[{who}]{qblock}\n{body}")
+                else:
+                    transcript_lines.append(f"[{who}]{qblock}")
+            elif body:
                 transcript_lines.append(f"[{who}]: {body}")
             if m.get("attachments"):
                 collected_atts.extend(m["attachments"])
@@ -276,6 +349,9 @@ class Coordinator:
         room = self.store.get_room(room_id)
         if not room:
             raise ValueError("Room deleted")
+
+        # Mark busy immediately at T=0ms before any health check or adapter call
+        await self._set_engine_busy(room_id, engine, True)
 
         active_model = (
             room["codex_model"] if engine == "codex" else (room["agy_model"] if engine == "antigravity" else "")
@@ -350,8 +426,6 @@ class Coordinator:
                     msg_holder["msg"] = created
                     await self.broadcast({"type": "message_created", "message": created})
                 return msg_holder["msg"]
-
-        await self._set_engine_busy(room_id, engine, True)
 
         thinking_buf: list[str] = []
         text_buf: list[str] = []
@@ -585,18 +659,20 @@ class Coordinator:
         )
         return updated or msg
 
-    def _detect_peer_handoff(self, sender: str, text: str, members: list[str]) -> str | None:
-        """Check whether an agent deliberately @-mentioned its peer to hand off or align."""
-        peer = "antigravity" if sender == "codex" else "codex"
-        if peer not in members or not text:
-            return None
+    def _detect_peer_handoff(self, sender: str, text: str, members: list[str]) -> list[str]:
+        """Check whether an agent deliberately @-mentioned any peer in the room to hand off or align."""
+        if not text:
+            return []
         # Avoid matching backticked self-instructions like `@Antigravity`
         cleaned = re.sub(r"`[^`]*`", "", text)
-        if peer == "codex" and MENTION_CODEX_RE.search(cleaned):
-            return "codex"
-        if peer == "antigravity" and MENTION_AGY_RE.search(cleaned):
-            return "antigravity"
-        return None
+        targets: list[str] = []
+        for peer in members:
+            if peer == sender:
+                continue
+            pat = MENTION_PATTERNS.get(peer)
+            if pat and pat.search(cleaned) and peer not in targets:
+                targets.append(peer)
+        return targets
 
     async def _run_organic_handoffs(
         self,
@@ -605,35 +681,30 @@ class Coordinator:
         members: list[str],
         max_rounds: int = 2,
     ) -> None:
-        """Follow agent-initiated @peer handoffs naturally, bounded to avoid loops."""
+        """Follow agent-initiated @peer handoffs naturally across all room members, bounded to avoid loops."""
         frontier = list(recent_msgs)
         for _ in range(max_rounds):
             next_targets: list[str] = []
             for m in frontier:
                 if not m or m.get("status") != "done":
                     continue
-                target = self._detect_peer_handoff(
+                targets = self._detect_peer_handoff(
                     m.get("sender", ""), m.get("content", ""), members
                 )
-                if target and target not in next_targets:
-                    next_targets.append(target)
+                for target in targets:
+                    if target not in next_targets:
+                        next_targets.append(target)
             if not next_targets:
                 break
+            handoff_dir = "伙伴刚刚在群里 @ 了你，请自然承接对方的协作请求或给出核查结论；如已闭环则直接收尾，不必再 @ 对方。"
             if len(next_targets) == 1:
-                nxt = await self._run_engine_turn(
-                    room_id,
-                    next_targets[0],
-                    "伙伴刚刚在群里 @ 了你，请自然承接对方的协作请求或给出核查结论；如已闭环则直接收尾，不必再 @ 对方。",
-                )
+                nxt = await self._run_engine_turn(room_id, next_targets[0], handoff_dir)
                 frontier = [nxt]
             else:
+                await self._set_engines_busy_batch(room_id, next_targets)
                 res = await asyncio.gather(
                     *(
-                        self._run_engine_turn(
-                            room_id,
-                            t,
-                            "伙伴刚刚在群里 @ 了你，请自然承接对方的协作请求或给出核查结论；如已闭环则直接收尾，不必再 @ 对方。",
-                        )
+                        self._run_engine_turn(room_id, t, handoff_dir)
                         for t in next_targets
                     )
                 )
@@ -672,85 +743,110 @@ class Coordinator:
             await self._run_organic_handoffs(room_id, [msg], members, max_rounds=1 if live_mode else 2)
             return
 
-        # Case 3: Group chat with multiple members (no specific single @ or @全体)
-        collab = room.get("collab_mode", "natural")
+        # Case 3: Multi-member group dispatch (respect subset if user @-mentioned 2+ specific members)
+        active_targets = (
+            [m for m in members if m in mentions]
+            if len(mentions) >= 2
+            else list(members)
+        )
+        collab = normalize_collab_mode(room.get("collab_mode"))
         blind = bool(room.get("blind_proposal", False))
 
-        # Live voice mode or Natural Concurrent Collaboration
-        if live_mode or collab in ("natural", "free_chat"):
+        # Mode A: Live voice mode OR Natural Parallel Collaboration (0ms simultaneous launch!)
+        if live_mode or collab == "natural":
             directive = live_hint or (
                 "独立回复用户的消息（盲写模式，先给出你的独立观点或方案）。"
                 if blind
                 else ""
             )
+            await self._set_engines_busy_batch(room_id, active_targets)
             results = await asyncio.gather(
-                *(self._run_engine_turn(room_id, eng, directive, fast_live=live_mode) for eng in members)
+                *(self._run_engine_turn(room_id, eng, directive, fast_live=live_mode) for eng in active_targets)
             )
             if not live_mode:
                 await self._run_organic_handoffs(room_id, list(results), members, max_rounds=2)
             return
 
-        # Optional Structured Modes: confirm_first OR pipeline
-        div1 = self.store.add_message(
+        # Mode B: Ordered N-Member Relay (接力串联 — strictly follows per-room customizable relay_order!)
+        full_order = normalize_relay_order(members, room.get("relay_order"))
+        order = [e for e in full_order if e in active_targets]
+        if not order:
+            order = list(active_targets)
+
+        seq_parts = [
+            f"{CIRCLED_NUMS[i] if i < len(CIRCLED_NUMS) else f'{i + 1}.'} {ENGINE_LABELS.get(eng, eng)}"
+            for i, eng in enumerate(order)
+        ]
+        seq_str = " → ".join(seq_parts)
+        div = self.store.add_message(
             room_id=room_id,
             sender="system",
             kind="divider",
-            content="双核正在只读对齐分工方案",
+            content=f"接力串联：{seq_str}",
+            meta={"tooltip": "成员严格按当前接力顺序依次发言并承接前序产出，可在顶部接力顺序栏自由调整。"},
         )
-        await self.broadcast({"type": "message_created", "message": div1})
+        await self.broadcast({"type": "message_created", "message": div})
 
-        if blind:
-            await asyncio.gather(
-                self._run_engine_turn(
-                    room_id,
-                    "antigravity",
-                    "【分工讨论·盲写只读】请先只读调研需求，给出你建议的整体方案以及 Antigravity 与 Codex 各自最合适的分工（严禁修改文件）。",
-                    override_readonly=True,
-                    phase_label="方案对齐",
-                ),
-                self._run_engine_turn(
-                    room_id,
-                    "codex",
-                    "【分工讨论·盲写只读】请先只读调研需求，给出你建议的整体方案以及 Codex 与 Antigravity 各自最合适的分工（严禁修改文件）。",
-                    override_readonly=True,
-                    phase_label="方案对齐",
-                ),
-            )
-        else:
-            await self._run_engine_turn(
+        total = len(order)
+        completed_all = True
+        for idx, eng in enumerate(order):
+            step_num = idx + 1
+            prev_names = "、".join(ENGINE_LABELS.get(e, e) for e in order[:idx])
+            next_names = "、".join(ENGINE_LABELS.get(e, e) for e in order[idx + 1 :])
+
+            if idx == 0:
+                phase_label = f"接力 1/{total} · 首发"
+                role_dir = (
+                    f"【接力串联 · 第 1/{total} 棒（首发）】本次接力顺序为：{seq_str}。"
+                    f"请先针对用户需求给出清晰完整的首版方案、分析或核心实现；"
+                    f"后续将依次交由 {next_names} 审校深化与收口，请把关键依据、结论或改动路径写清楚，无需再额外 @ 伙伴。"
+                )
+            elif idx < total - 1:
+                phase_label = f"接力 {step_num}/{total} · 深化"
+                role_dir = (
+                    f"【接力串联 · 第 {step_num}/{total} 棒（审校深化）】本次接力顺序为：{seq_str}。"
+                    f"请仔细阅读前面 {prev_names} 的发言，不要重复已正确阐述的内容，直接在此基础上查漏补缺、深化方案、补充验证或推进实现（严禁无故覆盖前一位刚改完的正确部分）；"
+                    f"后续将交由 {next_names} 继续收口，无需再额外 @ 伙伴。"
+                )
+            else:
+                phase_label = f"接力 {total}/{total} · 收口"
+                role_dir = (
+                    f"【接力串联 · 第 {total}/{total} 棒（终审收口）】本次接力顺序为：{seq_str}。"
+                    f"请综合审阅前面 {prev_names} 的全部产出与观点，独立核验关键逻辑与细节；"
+                    f"如有明确遗漏或小问题请顺手补齐修正，最后向用户输出一份清晰简洁的最终结论或交付汇总，无需再额外 @ 伙伴。"
+                )
+
+            res_msg = await self._run_engine_turn(
                 room_id,
-                "antigravity",
-                "【分工讨论·只读】请先分析任务类型并提出最优分工建议：明确你（Antigravity）负责什么、建议 Codex 负责什么、各自产出哪些互不冲突的文件以及如何交叉验证。本轮严禁修改文件，简洁说清即可。",
-                override_readonly=True,
-                phase_label="提案分工",
+                eng,
+                role_dir,
+                phase_label=phase_label,
             )
-            await self._run_engine_turn(
-                room_id,
-                "codex",
-                "【分工确认·只读】请审阅 Antigravity 的分工建议：如有更优分工或风险直接指出并定稿最终分工（确保同一文件只有单一写入者）。本轮严禁修改文件，简洁确认即可。",
-                override_readonly=True,
-                phase_label="确认分工",
-            )
+            if res_msg and res_msg.get("status") == "stopped":
+                completed_all = False
+                break
 
-        if collab == "confirm_first":
-            card = self.store.add_message(
-                room_id=room_id,
-                sender="system",
-                kind="plan_card",
-                content="双方已完成分工对齐。点击下方「批准开工」后，两位成员将按商定分工并行执行并自动交叉验证。",
-                meta={"plan_status": "waiting"},
+        if completed_all:
+            await self.broadcast(
+                {
+                    "type": "desktop_notify",
+                    "title": f"群聊「{room['title']}」接力串联已完成",
+                    "body": f"已按 {seq_str} 顺序完成全员接力与收口。",
+                    "engine": "system",
+                    "urgent": False,
+                    "room_id": room_id,
+                }
             )
-            await self.broadcast({"type": "message_created", "message": card})
-            return
-
-        # Structured pipeline mode: auto execute & cross-verify
-        await self.execute_agreed_plan(room_id, swapped=False)
 
     async def execute_agreed_plan(self, room_id: str, swapped: bool = False) -> None:
+        """Legacy plan_card compatibility handler — gracefully runs across current room members."""
         room = self.store.get_room(room_id)
         if not room:
             return
         self.create_git_checkpoint(room["workspace_dir"])
+        order = normalize_relay_order(room["members"], room.get("relay_order"))
+        if swapped and len(order) >= 2:
+            order = list(reversed(order))
 
         swap_note = (
             "（注意：群主已点击「互换角色」，请接手原本分配给对方的那一部分任务！）"
@@ -761,78 +857,58 @@ class Coordinator:
             room_id=room_id,
             sender="system",
             kind="divider",
-            content="阶段 2/3 · 双核按商定分工并行开工（严格遵守单文件单写入者原则）",
+            content="按商定分工并行开工（严格遵守单文件单写入者原则）",
         )
         await self.broadcast({"type": "message_created", "message": div2})
 
+        await self._set_engines_busy_batch(room_id, order)
         await asyncio.gather(
-            self._run_engine_turn(
-                room_id,
-                "antigravity",
-                f"【正式开工】分工已确认{swap_note}。请立即动手完成分配给 Antigravity 的部分，完成后在群里清晰汇报产出的具体文件路径与验证结果。严禁触碰分配给 Codex 负责写入的文件。",
-                phase_label="执行任务",
-            ),
-            self._run_engine_turn(
-                room_id,
-                "codex",
-                f"【正式开工】分工已确认{swap_note}。请立即动手完成分配给 Codex 的部分，完成后在群里清晰汇报产出的具体文件路径与验证结果。严禁触碰分配给 Antigravity 负责写入的文件。",
-                phase_label="执行任务",
-            ),
+            *(
+                self._run_engine_turn(
+                    room_id,
+                    eng,
+                    f"【正式开工】分工已确认{swap_note}。请立即动手完成分配给 {ENGINE_LABELS.get(eng, eng)} 的部分，完成后在群里清晰汇报产出的具体文件路径与验证结果，严禁覆盖其他伙伴负责写入的文件。",
+                    phase_label="执行任务",
+                )
+                for eng in order
+            )
         )
+        await self.trigger_manual_cross_review(room_id)
 
-        div3 = self.store.add_message(
-            room_id=room_id,
-            sender="system",
-            kind="divider",
-            content="阶段 3/3 · 交叉验证中（双方互查产出、验证数据/代码/逻辑并收口）",
-        )
-        await self.broadcast({"type": "message_created", "message": div3})
-
-        await self._run_engine_turn(
-            room_id,
-            "codex",
-            "【交叉验证】请独立检查 Antigravity 刚才交付的文件与结论（查逻辑漏洞、公式/数值一致性、边界条件或运行测试）。若完全通过请明确给出「验证通过」；若发现具体问题请直接指出位置与修复建议。",
-            phase_label="交叉验证",
-        )
-        await self._run_engine_turn(
-            room_id,
-            "antigravity",
-            "【交叉验证与终局汇总】请独立审查 Codex 刚才的产出，同时吸收 Codex 对你的核查意见；如有明确小问题请顺手修完并复核，最后向群主输出一份简明清晰的「最终交付汇总 + 文件路径清单」。",
-            phase_label="交叉验证",
-        )
-
-        await self.broadcast(
-            {
-                "type": "desktop_notify",
-                "title": f"群聊「{room['title']}」任务已交付",
-                "body": "Codex 与 Antigravity 已完成分工执行和交叉验证，请查看最终汇总。",
-                "engine": "system",
-                "urgent": False,
-                "room_id": room_id,
-            }
-        )
+    async def start_cross_review(self, room_id: str) -> None:
+        """Launch parallel N-member cross-review tracked inside _room_tasks so Stop button works cleanly."""
+        running_task = self._room_tasks.get(room_id)
+        if running_task and not running_task.done():
+            await self.stop_room(room_id)
+        task = asyncio.create_task(self.trigger_manual_cross_review(room_id))
+        self._room_tasks[room_id] = task
 
     async def trigger_manual_cross_review(self, room_id: str) -> None:
+        room = self.store.get_room(room_id)
+        if not room:
+            return
+        members = list(room["members"])
+        names = " · ".join(ENGINE_LABELS.get(m, m) for m in members)
         div = self.store.add_message(
             room_id=room_id,
             sender="system",
             kind="divider",
-            content="已发起手动交叉评审（Codex ↔ Antigravity 互相独立审查最新成果）",
+            content=f"全员并行交叉评审（{names} 同步只读独立审查）",
+            meta={"tooltip": "所有成员同时以只读权限独立审查最新产出，互不盲从、更快定位隐患。"},
         )
         await self.broadcast({"type": "message_created", "message": div})
-        await self._run_engine_turn(
-            room_id,
-            "codex",
-            "【交叉评审】请严格独立审查本工作区及群内最新改动，重点找出逻辑缺陷、性能隐患、公式/边界错误或遗漏要求。",
-            override_readonly=True,
-            phase_label="交叉评审",
-        )
-        await self._run_engine_turn(
-            room_id,
-            "antigravity",
-            "【交叉评审】请结合最新代码/文档和 Codex 的评审意见，补充你的独立审查发现并给出最终改进清单。",
-            override_readonly=True,
-            phase_label="交叉评审",
+        await self._set_engines_busy_batch(room_id, members)
+        await asyncio.gather(
+            *(
+                self._run_engine_turn(
+                    room_id,
+                    eng,
+                    f"【并行交叉评审·只读】请作为 {ENGINE_LABELS.get(eng, eng)} 严格独立审查群内最新讨论与当前工作区改动（严禁修改文件）。重点找出逻辑缺陷、边界条件遗漏、性能或公式/实现隐患；若确认无误请明确说明依据，有隐患请直接给出位置与修复建议。",
+                    override_readonly=True,
+                    phase_label="交叉评审",
+                )
+                for eng in members
+            )
         )
 
     async def quote_to_peer(
@@ -841,7 +917,7 @@ class Coordinator:
         src = self.store.get_message(msg_id)
         if not src:
             raise ValueError("Source message not found")
-        who = "Codex" if src["sender"] == "codex" else ("Antigravity" if src["sender"] == "antigravity" else "群主")
+        who = "群主" if src["sender"] == "user" else ENGINE_LABELS.get(src["sender"], src["sender"])
         quoted = f"@{target_engine} 请重点参考 {who} 的以下内容：\n"
         if include_thinking and src.get("thinking"):
             quoted += f"\n> [引用思考过程]\n> {src['thinking'][:2000]}\n"

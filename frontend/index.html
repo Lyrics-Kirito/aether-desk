@@ -57,12 +57,11 @@
         </button>
 
         <select id="select-collab-mode" class="header-select" title="群聊协作方式">
-          <option value="natural">自然协作</option>
-          <option value="confirm_first">先确认分工</option>
-          <option value="pipeline">三段流水线</option>
+          <option value="natural">自然并行</option>
+          <option value="relay">接力串联</option>
         </select>
 
-        <button id="btn-cross-review" class="icon-btn" title="手动发起一轮交叉核验">
+        <button id="btn-cross-review" class="icon-btn" title="全员并行交叉评审（同步只读独立找漏洞）">
           <svg class="svg-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
         </button>
 
@@ -197,6 +196,9 @@
           </div>
         </div>
 
+        <!-- Dynamic Per-Room Customizable Relay Order Strip (visible in 接力串联 mode) -->
+        <div id="relay-order-bar" class="relay-order-bar hidden"></div>
+
         <!-- Live Three-Party Voice Stage Overlay -->
         <div id="live-stage" class="live-stage hidden">
           <div class="live-stage-head">
@@ -248,6 +250,7 @@
             <div id="mention-popup" class="mention-popup hidden"></div>
 
             <div class="composer-card">
+              <div id="quote-reply-bar" class="quote-reply-bar hidden"></div>
               <div id="pending-attachments" class="pending-attachments hidden"></div>
               <textarea
                 id="composer-input"

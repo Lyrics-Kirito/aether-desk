@@ -41,6 +41,7 @@ class AntigravityAdapter:
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._session_handlers: dict[str, dict[str, Any]] = {}
         self._session_cwds: dict[str, str] = {}
+        self._session_applied_cfg: dict[str, tuple[str, str, str]] = {}
         self._approval_cb: ApprovalCallback | None = None
         self._event_broadcast: Callable[[dict[str, Any]], Awaitable[None]] | None = None
         self._agy_exe: str | None = None
@@ -160,6 +161,7 @@ class AntigravityAdapter:
         self._meta_loaded = False
         self._cli_cache_ts = 0.0
         self._session_cwds.clear()
+        self._session_applied_cfg.clear()
         if self._reader_task:
             self._reader_task.cancel()
             self._reader_task = None
@@ -582,44 +584,60 @@ class AntigravityAdapter:
                 raise RuntimeError("Antigravity session/new did not return sessionId")
             self._session_cwds[session_id] = cwd
 
-        # Apply live native model, thinking effort, and permission mode
-        try:
-            await self.rpc(
-                "session/set_config_option",
-                {"sessionId": session_id, "configId": "model", "value": model},
-                timeout=10.0,
-            )
-        except Exception:
-            # Fallback to composite modelId (e.g. gemini-4-neon-high)
-            try:
-                await self.rpc(
-                    "session/set_model",
-                    {"sessionId": session_id, "modelId": f"{model}-{effort}" if effort else model},
-                    timeout=10.0,
-                )
-            except Exception:
-                pass
-
-        if effort:
-            try:
-                await self.rpc(
-                    "session/set_config_option",
-                    {"sessionId": session_id, "configId": "thought_level", "value": effort},
-                    timeout=10.0,
-                )
-            except Exception:
-                pass
-
+        # Apply live native model, thinking effort, and permission mode ONLY when changed
+        # (eliminates 3 redundant sequential RPC round-trips on every turn!)
         acp_mode = "accept-edits" if mode == "full-auto" else mode
-        if acp_mode in ("default", "accept-edits", "plan"):
-            try:
-                await self.rpc(
-                    "session/set_mode",
-                    {"sessionId": session_id, "modeId": acp_mode},
-                    timeout=10.0,
+        eff_mode = acp_mode if acp_mode in ("default", "accept-edits", "plan") else ""
+        desired_cfg = (model or "", effort or "", eff_mode)
+        prev_cfg = self._session_applied_cfg.get(session_id)
+
+        if prev_cfg != desired_cfg:
+            model_changed = prev_cfg is None or prev_cfg[0] != desired_cfg[0]
+            effort_changed = model_changed or prev_cfg[1] != desired_cfg[1]
+            mode_changed = prev_cfg is None or prev_cfg[2] != desired_cfg[2]
+
+            if model_changed and desired_cfg[0]:
+                try:
+                    await self.rpc(
+                        "session/set_config_option",
+                        {"sessionId": session_id, "configId": "model", "value": desired_cfg[0]},
+                        timeout=10.0,
+                    )
+                except Exception:
+                    # Fallback to composite modelId (e.g. gemini-4-neon-high)
+                    try:
+                        await self.rpc(
+                            "session/set_model",
+                            {
+                                "sessionId": session_id,
+                                "modelId": f"{desired_cfg[0]}-{desired_cfg[1]}" if desired_cfg[1] else desired_cfg[0],
+                            },
+                            timeout=10.0,
+                        )
+                    except Exception:
+                        pass
+
+            parallel_cfg_calls = []
+            if effort_changed and desired_cfg[1]:
+                parallel_cfg_calls.append(
+                    self.rpc(
+                        "session/set_config_option",
+                        {"sessionId": session_id, "configId": "thought_level", "value": desired_cfg[1]},
+                        timeout=10.0,
+                    )
                 )
-            except Exception:
-                pass
+            if mode_changed and desired_cfg[2]:
+                parallel_cfg_calls.append(
+                    self.rpc(
+                        "session/set_mode",
+                        {"sessionId": session_id, "modeId": desired_cfg[2]},
+                        timeout=10.0,
+                    )
+                )
+            if parallel_cfg_calls:
+                await asyncio.gather(*parallel_cfg_calls, return_exceptions=True)
+
+            self._session_applied_cfg[session_id] = desired_cfg
 
         full_text = prompt_text
         if self._wsl_user and attachments:

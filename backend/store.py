@@ -17,6 +17,29 @@ DATA_DIR = get_data_dir()
 DB_PATH = DATA_DIR / "dual_desk.db"
 
 
+def normalize_collab_mode(mode: str | None) -> str:
+    m = (mode or "").strip().lower()
+    if m in ("relay", "pipeline"):
+        return "relay"
+    return "natural"
+
+
+def normalize_relay_order(
+    members: list[str], raw_order: list[str] | None = None
+) -> list[str]:
+    """Ensure relay_order contains the exact same member set as `members`,
+    preserving custom user order, dropping removed members, and appending newly invited ones."""
+    member_set = set(members)
+    out: list[str] = []
+    for eng in raw_order or []:
+        if eng in member_set and eng not in out:
+            out.append(eng)
+    for eng in members:
+        if eng not in out:
+            out.append(eng)
+    return out
+
+
 class Store:
     def __init__(self, db_path: Path = DB_PATH) -> None:
         self.db_path = db_path
@@ -39,8 +62,9 @@ class Store:
                     title TEXT NOT NULL,
                     kind TEXT NOT NULL DEFAULT 'group', -- 'group' | 'codex' | 'antigravity'
                     members_json TEXT NOT NULL DEFAULT '["codex","antigravity"]',
+                    relay_order_json TEXT NOT NULL DEFAULT '[]',
                     workspace_dir TEXT NOT NULL DEFAULT '',
-                    collab_mode TEXT NOT NULL DEFAULT 'natural', -- 'natural' | 'confirm_first' | 'pipeline'
+                    collab_mode TEXT NOT NULL DEFAULT 'natural', -- 'natural' | 'relay'
                     blind_proposal INTEGER NOT NULL DEFAULT 0,
                     codex_thread_id TEXT DEFAULT NULL,
                     agy_session_id TEXT DEFAULT NULL,
@@ -92,6 +116,17 @@ class Store:
                 """
             )
             self._conn.commit()
+            # Safe schema migration for existing DBs: add relay_order_json if missing
+            cols = {
+                row["name"]
+                for row in cur.execute("PRAGMA table_info(rooms)").fetchall()
+            }
+            if "relay_order_json" not in cols:
+                cur.execute(
+                    "ALTER TABLE rooms ADD COLUMN relay_order_json TEXT NOT NULL DEFAULT '[]'"
+                )
+                self._conn.commit()
+
             # Ensure at least one default group room exists
             default_ws = str(get_default_workspace_dir())
             count = cur.execute("SELECT COUNT(*) FROM rooms").fetchone()[0]
@@ -114,10 +149,15 @@ class Store:
                     """
                 )
                 cur.execute(
-                    "UPDATE rooms SET collab_mode = 'natural' WHERE collab_mode IN ('free_chat', 'full_auto')"
+                    "UPDATE rooms SET collab_mode = 'natural' WHERE collab_mode IN ('free_chat', 'full_auto', 'confirm_first')"
                 )
-                # Ensure every room points to an existing workspace directory (vital on fresh PCs)
-                rows = cur.execute("SELECT id, workspace_dir FROM rooms").fetchall()
+                cur.execute(
+                    "UPDATE rooms SET collab_mode = 'relay' WHERE collab_mode = 'pipeline'"
+                )
+                # Ensure every room points to an existing workspace directory and synced relay_order_json
+                rows = cur.execute(
+                    "SELECT id, workspace_dir, members_json, relay_order_json FROM rooms"
+                ).fetchall()
                 for row in rows:
                     ws = (row["workspace_dir"] or "").strip()
                     if not ws or not Path(ws).is_dir():
@@ -125,13 +165,34 @@ class Store:
                             "UPDATE rooms SET workspace_dir = ? WHERE id = ?",
                             (default_ws, row["id"]),
                         )
+                    try:
+                        mems = json.loads(row["members_json"] or '["codex","antigravity"]')
+                    except Exception:
+                        mems = ["codex", "antigravity"]
+                    try:
+                        raw_ro = json.loads(row["relay_order_json"] or "[]")
+                    except Exception:
+                        raw_ro = []
+                    norm_ro = normalize_relay_order(mems, raw_ro)
+                    if norm_ro != raw_ro:
+                        cur.execute(
+                            "UPDATE rooms SET relay_order_json = ? WHERE id = ?",
+                            (json.dumps(norm_ro), row["id"]),
+                        )
                 self._conn.commit()
 
     def _row_to_room(self, row: sqlite3.Row | None) -> dict[str, Any] | None:
         if row is None:
             return None
         d = dict(row)
-        d["members"] = json.loads(d.pop("members_json", '["codex","antigravity"]'))
+        members = json.loads(d.pop("members_json", '["codex","antigravity"]'))
+        try:
+            raw_relay = json.loads(d.pop("relay_order_json", "[]") or "[]")
+        except Exception:
+            raw_relay = []
+        d["members"] = members
+        d["relay_order"] = normalize_relay_order(members, raw_relay)
+        d["collab_mode"] = normalize_collab_mode(d.get("collab_mode"))
         d["blind_proposal"] = bool(d.get("blind_proposal", 0))
         return d
 
@@ -163,6 +224,7 @@ class Store:
         title: str,
         kind: str = "group",
         members: list[str] | None = None,
+        relay_order: list[str] | None = None,
         workspace_dir: str = "",
         collab_mode: str = "natural",
         codex_model: str = "gpt-6.3-astra-fast",
@@ -182,24 +244,27 @@ class Store:
                 members = ["antigravity"]
             else:
                 members = ["codex", "antigravity"]
+        norm_mode = normalize_collab_mode(collab_mode)
+        norm_relay = normalize_relay_order(members, relay_order)
         if not workspace_dir:
             workspace_dir = str(get_default_workspace_dir())
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO rooms (
-                    id, title, kind, members_json, workspace_dir, collab_mode,
+                    id, title, kind, members_json, relay_order_json, workspace_dir, collab_mode,
                     codex_model, codex_effort, codex_approval, codex_sandbox,
                     agy_model, agy_effort, agy_mode, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     rid,
                     title,
                     kind,
                     json.dumps(members),
+                    json.dumps(norm_relay),
                     workspace_dir,
-                    collab_mode,
+                    norm_mode,
                     codex_model,
                     codex_effort,
                     codex_approval,
@@ -219,6 +284,7 @@ class Store:
             "title",
             "kind",
             "members",
+            "relay_order",
             "workspace_dir",
             "collab_mode",
             "blind_proposal",
@@ -235,26 +301,47 @@ class Store:
             "agy_mode",
             "unread_count",
         }
-        sets: list[str] = []
-        vals: list[Any] = []
-        for k, v in fields.items():
-            if k not in allowed:
-                continue
-            if k == "members":
-                sets.append("members_json = ?")
-                vals.append(json.dumps(v))
-            elif k == "blind_proposal":
-                sets.append("blind_proposal = ?")
-                vals.append(1 if v else 0)
-            else:
-                sets.append(f"{k} = ?")
-                vals.append(v)
-        if not sets:
-            return self.get_room(room_id)
-        sets.append("updated_at = ?")
-        vals.append(time.time())
-        vals.append(room_id)
         with self._lock:
+            current = self.get_room(room_id)
+            if not current:
+                return None
+
+            # Auto-sync relay_order whenever members or relay_order changes
+            eff_fields = dict(fields)
+            if "members" in eff_fields or "relay_order" in eff_fields:
+                eff_members = list(eff_fields.get("members", current["members"]))
+                raw_ro = (
+                    eff_fields["relay_order"]
+                    if "relay_order" in eff_fields
+                    else current.get("relay_order", [])
+                )
+                eff_fields["relay_order"] = normalize_relay_order(eff_members, raw_ro)
+
+            sets: list[str] = []
+            vals: list[Any] = []
+            for k, v in eff_fields.items():
+                if k not in allowed:
+                    continue
+                if k == "members":
+                    sets.append("members_json = ?")
+                    vals.append(json.dumps(v))
+                elif k == "relay_order":
+                    sets.append("relay_order_json = ?")
+                    vals.append(json.dumps(v))
+                elif k == "collab_mode":
+                    sets.append("collab_mode = ?")
+                    vals.append(normalize_collab_mode(v))
+                elif k == "blind_proposal":
+                    sets.append("blind_proposal = ?")
+                    vals.append(1 if v else 0)
+                else:
+                    sets.append(f"{k} = ?")
+                    vals.append(v)
+            if not sets:
+                return current
+            sets.append("updated_at = ?")
+            vals.append(time.time())
+            vals.append(room_id)
             self._conn.execute(
                 f"UPDATE rooms SET {', '.join(sets)} WHERE id = ?", vals
             )

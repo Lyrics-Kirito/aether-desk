@@ -498,6 +498,7 @@ class CreateRoomRequest(BaseModel):
     title: str
     kind: str = "group"  # 'group' | 'codex' | 'antigravity'
     members: list[str] | None = None
+    relay_order: list[str] | None = None
     workspace_dir: str = ""
     collab_mode: str = "natural"
 
@@ -524,6 +525,7 @@ async def api_create_room(req: CreateRoomRequest) -> dict[str, Any]:
         title=req.title.strip() or "新对话",
         kind=kind,
         members=valid_members,
+        relay_order=req.relay_order,
         workspace_dir=req.workspace_dir.strip(),
         collab_mode=req.collab_mode,
     )
@@ -543,6 +545,7 @@ class UpdateRoomRequest(BaseModel):
     title: str | None = None
     kind: str | None = None
     members: list[str] | None = None
+    relay_order: list[str] | None = None
     workspace_dir: str | None = None
     collab_mode: str | None = None
     blind_proposal: bool | None = None
@@ -695,6 +698,7 @@ class SendMessageRequest(BaseModel):
     attachments: list[dict[str, Any]] = []
     targets: list[str] | None = None
     live_mode: bool = False
+    reply_to: dict[str, Any] | None = None
 
 
 @app.post("/api/rooms/{room_id}/messages")
@@ -702,7 +706,12 @@ async def api_send_message(room_id: str, req: SendMessageRequest) -> dict[str, A
     if not req.content.strip() and not req.attachments:
         raise HTTPException(400, "Empty message")
     msg = await coordinator.handle_user_message(
-        room_id, req.content, req.attachments, req.targets, live_mode=req.live_mode
+        room_id,
+        req.content,
+        req.attachments,
+        req.targets,
+        live_mode=req.live_mode,
+        reply_to=req.reply_to,
     )
     return {"message": msg}
 
@@ -733,7 +742,7 @@ async def api_approve_plan(room_id: str, req: ApprovePlanRequest) -> dict[str, A
 
 @app.post("/api/rooms/{room_id}/cross-review")
 async def api_cross_review(room_id: str) -> dict[str, Any]:
-    asyncio.create_task(coordinator.trigger_manual_cross_review(room_id))
+    await coordinator.start_cross_review(room_id)
     return {"ok": True}
 
 
