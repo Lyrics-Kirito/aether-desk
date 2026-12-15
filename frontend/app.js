@@ -124,6 +124,10 @@ const state = {
   updateState: null,
   updateModalOpen: false,
   updateNotifiedVersion: "",
+  paneWidths: {
+    left: Math.max(260, Number(localStorage.getItem("aether_left_w")) || 260),
+    right: Math.max(260, Number(localStorage.getItem("aether_right_w")) || 360),
+  },
   // Composer WAV recorder
   wavRec: null,
   // Three-Party Live Voice Call state
@@ -1130,7 +1134,35 @@ function renderUpdateButton() {
 function renderUpdateDynamicSlot() {
   const slot = $("upd-dynamic-slot");
   if (!slot) return;
-  const u = state.updateState || { status: "idle", current_version: "1.0.2" };
+  const u = state.updateState || { status: "idle", current_version: "1.0.10" };
+
+  // Fast flicker-free in-place DOM update while downloading / verifying (never rebuild innerHTML!)
+  if (
+    (u.status === "downloading" || u.status === "verifying") &&
+    slot.dataset.renderedStatus === "downloading_progress" &&
+    $("upd-prog-fill")
+  ) {
+    const pct = Math.min(100, Math.max(0, Number(u.percent || 0)));
+    const isVerify = u.status === "verifying";
+    const fill = $("upd-prog-fill");
+    const indet = !isVerify && pct < 0.5 && !u.downloaded_bytes;
+    fill.classList.toggle("indeterminate", indet);
+    fill.style.width = `${isVerify ? 100 : pct}%`;
+    const badge = $("upd-prog-badge");
+    if (badge) badge.textContent = isVerify ? "SHA-256 校验中" : `下载中 ${pct.toFixed(1)}%`;
+    const desc = $("upd-prog-desc");
+    if (desc) {
+      desc.textContent = isVerify
+        ? "下载完成，正在验证更新包完整性…"
+        : `正在下载 v${u.latest_version}${u.route_label ? `（${u.route_label}）` : ""}…`;
+    }
+    const bytesEl = $("upd-prog-bytes");
+    if (bytesEl) bytesEl.textContent = `${formatBytes(u.downloaded_bytes)} / ${u.total_bytes ? formatBytes(u.total_bytes) : "计算中"}`;
+    const speedEl = $("upd-prog-speed");
+    if (speedEl) speedEl.textContent = isVerify ? "100%" : (u.speed_bps ? `${formatBytes(u.speed_bps)}/s` : `${pct.toFixed(0)}%`);
+    return;
+  }
+
   let statusBadge = `<span class="update-ver-pill">v${escapeHtml(u.current_version)}</span>`;
   let statusDesc = "点击「检查更新」获取最新版本。";
   let extraHtml = "";
@@ -1144,7 +1176,7 @@ function renderUpdateDynamicSlot() {
     statusDesc = `当前已是最新版本（v${escapeHtml(u.latest_version || u.current_version)}）。`;
   } else if (u.status === "unconfigured") {
     statusBadge += `<span class="update-ver-pill">未配置更新源</span>`;
-    statusDesc = u.error || "请展开下方「更新源设置」，填写您的 GitHub 仓库（如 用户名/仓库名）或 latest.json 地址。";
+    statusDesc = u.error || "请稍后重试检查更新。";
   } else if (u.status === "available") {
     const kindTag = u.update_kind === "hotpatch"
       ? "极速微补丁 · 秒更"
@@ -1162,16 +1194,18 @@ function renderUpdateDynamicSlot() {
     `;
   } else if (u.status === "downloading" || u.status === "verifying") {
     const pct = Math.min(100, Math.max(0, Number(u.percent || 0)));
-    statusBadge += `<span class="update-ver-pill new">${u.status === "verifying" ? "SHA-256 校验中" : `下载中 ${pct.toFixed(1)}%`}</span>`;
-    statusDesc = u.status === "verifying"
+    const isVerify = u.status === "verifying";
+    const indet = !isVerify && pct < 0.5 && !u.downloaded_bytes;
+    statusBadge += `<span id="upd-prog-badge" class="update-ver-pill new">${isVerify ? "SHA-256 校验中" : `下载中 ${pct.toFixed(1)}%`}</span>`;
+    statusDesc = isVerify
       ? "下载完成，正在验证更新包完整性…"
       : `正在下载 v${escapeHtml(u.latest_version)}${u.route_label ? `（${u.route_label}）` : ""}…`;
     extraHtml += `
       <div class="update-progress-wrap">
-        <div class="update-progress-track"><div class="update-progress-fill" style="width:${pct}%"></div></div>
+        <div class="update-progress-track"><div id="upd-prog-fill" class="update-progress-fill ${indet ? "indeterminate" : ""}" style="width:${isVerify ? 100 : pct}%"></div></div>
         <div class="update-progress-meta">
-          <span>${formatBytes(u.downloaded_bytes)} / ${u.total_bytes ? formatBytes(u.total_bytes) : "计算中"}</span>
-          <span>${u.speed_bps ? `${formatBytes(u.speed_bps)}/s` : `${pct.toFixed(0)}%`}</span>
+          <span id="upd-prog-bytes">${formatBytes(u.downloaded_bytes)} / ${u.total_bytes ? formatBytes(u.total_bytes) : "计算中"}</span>
+          <span id="upd-prog-speed">${isVerify ? "100%" : (u.speed_bps ? `${formatBytes(u.speed_bps)}/s` : `${pct.toFixed(0)}%`)}</span>
         </div>
       </div>
     `;
@@ -1192,13 +1226,14 @@ function renderUpdateDynamicSlot() {
     actionsHtml = `<button class="mini-btn" type="button" disabled>重启更新中…</button>`;
   } else if (u.status === "error") {
     statusBadge += `<span class="update-ver-pill" style="color:var(--err-dot)">检查/下载失败</span>`;
-    statusDesc = u.error || "更新过程中发生错误，请检查网络或更新源设置后重试。";
+    statusDesc = u.error || "更新过程中发生错误，请检查网络或切换下载线路后重试。";
     actionsHtml = `
       <button id="upd-btn-check" class="mini-btn ghost" type="button">重试检查</button>
       ${u.download_url ? `<button id="upd-btn-download" class="mini-btn" type="button">重试下载</button>` : ""}
     `;
   }
 
+  slot.dataset.renderedStatus = (u.status === "downloading" || u.status === "verifying") ? "downloading_progress" : u.status;
   slot.innerHTML = `
     <div class="update-hero">
       <div style="display:flex;flex-direction:column;gap:5px;min-width:0;flex:1">
@@ -1206,7 +1241,7 @@ function renderUpdateDynamicSlot() {
           <strong>星屿 · Aether</strong>
           ${statusBadge}
         </div>
-        <div class="muted-text" style="line-height:1.5">${escapeHtml(statusDesc)}</div>
+        <div id="upd-prog-desc" class="muted-text" style="line-height:1.5">${escapeHtml(statusDesc)}</div>
       </div>
     </div>
     ${extraHtml}
@@ -2401,14 +2436,103 @@ function wireEvents() {
   $("message-list").addEventListener("scroll", updateScrollBottomBtn, { passive: true });
   $("btn-scroll-bottom").onclick = () => scrollToBottom(true, true);
 
-  // Left & Right Symmetric Sidebar Toggles
+  // Left & Right Symmetric Resizable Sidebars (Unified 260px min for Left, Center & Right!)
+  const PANE_MIN = 260;
+  const SASH_W = 4;
+  const applyPaneWidths = (persist = false) => {
+    const appEl = $("app");
+    if (!appEl) return;
+    const totalW = appEl.clientWidth || window.innerWidth;
+    const leftOpen = !appEl.classList.contains("left-collapsed");
+    const rightOpen = !appEl.classList.contains("right-collapsed");
+    const sashTotal = (leftOpen ? SASH_W : 0) + (rightOpen ? SASH_W : 0);
+
+    let lw = Math.max(PANE_MIN, state.paneWidths.left);
+    let rw = Math.max(PANE_MIN, state.paneWidths.right);
+
+    if (leftOpen && rightOpen) {
+      const maxBoth = Math.max(PANE_MIN * 2, totalW - sashTotal - PANE_MIN);
+      if (lw + rw > maxBoth) {
+        const excess = lw + rw - maxBoth;
+        const shrinkR = Math.min(rw - PANE_MIN, Math.ceil(excess / 2));
+        rw -= shrinkR;
+        lw = Math.max(PANE_MIN, lw - (excess - shrinkR));
+      }
+    } else if (leftOpen) {
+      lw = Math.min(lw, Math.max(PANE_MIN, totalW - sashTotal - PANE_MIN));
+    } else if (rightOpen) {
+      rw = Math.min(rw, Math.max(PANE_MIN, totalW - sashTotal - PANE_MIN));
+    }
+
+    state.paneWidths.left = Math.round(lw);
+    state.paneWidths.right = Math.round(rw);
+    appEl.style.setProperty("--left-w", `${state.paneWidths.left}px`);
+    appEl.style.setProperty("--right-w", `${state.paneWidths.right}px`);
+    if (persist) {
+      try {
+        localStorage.setItem("aether_left_w", String(state.paneWidths.left));
+        localStorage.setItem("aether_right_w", String(state.paneWidths.right));
+      } catch {}
+    }
+  };
+
+  const wireSash = (sashId, side, defaultW) => {
+    const sash = $(sashId);
+    if (!sash) return;
+    sash.addEventListener("dblclick", () => {
+      state.paneWidths[side] = defaultW;
+      applyPaneWidths(true);
+    });
+    sash.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const appEl = $("app");
+      const rect = appEl.getBoundingClientRect();
+      appEl.classList.add("resizing");
+      sash.classList.add("dragging");
+
+      const onMove = (ev) => {
+        const leftOpen = !appEl.classList.contains("left-collapsed");
+        const rightOpen = !appEl.classList.contains("right-collapsed");
+        const sashTotal = (leftOpen ? SASH_W : 0) + (rightOpen ? SASH_W : 0);
+        if (side === "left") {
+          const otherW = rightOpen ? state.paneWidths.right : 0;
+          const maxW = Math.max(PANE_MIN, rect.width - sashTotal - otherW - PANE_MIN);
+          state.paneWidths.left = Math.max(PANE_MIN, Math.min(maxW, Math.round(ev.clientX - rect.left)));
+        } else {
+          const otherW = leftOpen ? state.paneWidths.left : 0;
+          const maxW = Math.max(PANE_MIN, rect.width - sashTotal - otherW - PANE_MIN);
+          state.paneWidths.right = Math.max(PANE_MIN, Math.min(maxW, Math.round(rect.right - ev.clientX)));
+        }
+        appEl.style.setProperty("--left-w", `${state.paneWidths.left}px`);
+        appEl.style.setProperty("--right-w", `${state.paneWidths.right}px`);
+      };
+      const onUp = () => {
+        appEl.classList.remove("resizing");
+        sash.classList.remove("dragging");
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+        applyPaneWidths(true);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    });
+  };
+
+  wireSash("sash-left", "left", 260);
+  wireSash("sash-right", "right", 360);
+  window.addEventListener("resize", () => applyPaneWidths(false));
+  applyPaneWidths(false);
+
   $("btn-toggle-left").onclick = () => {
     const collapsed = $("app").classList.toggle("left-collapsed");
     $("btn-toggle-left").classList.toggle("active", !collapsed);
+    applyPaneWidths(false);
   };
   $("btn-toggle-right").onclick = () => {
     const collapsed = $("app").classList.toggle("right-collapsed");
     $("btn-toggle-right").classList.toggle("active", !collapsed);
+    applyPaneWidths(false);
   };
 
   // Room history navigation & Quick Search

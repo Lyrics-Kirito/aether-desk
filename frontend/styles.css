@@ -289,19 +289,30 @@ button, select, input, textarea { font-family: inherit; color: inherit; }
 }
 .update-btn-label { white-space: nowrap; }
 
-/* ---------- 3-Pane Body (Symmetric Left & Right Collapsible) ---------- */
+/* ---------- 3-Pane Body (Symmetric Draggable Left & Right Sidebars, Unified 260px Min) ---------- */
 
 .app-shell {
+  --left-w: 260px;
+  --right-w: 360px;
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 244px minmax(0, 1fr) 360px;
-  transition: grid-template-columns 0.2s ease;
+  grid-template-columns: var(--left-w) 4px minmax(260px, 1fr) 4px var(--right-w);
+  transition: grid-template-columns 0.18s ease;
 }
 
-.app-shell.left-collapsed { grid-template-columns: 0px minmax(0, 1fr) 360px; }
-.app-shell.right-collapsed { grid-template-columns: 244px minmax(0, 1fr) 0px; }
-.app-shell.left-collapsed.right-collapsed { grid-template-columns: 0px minmax(0, 1fr) 0px; }
+.app-shell.resizing {
+  transition: none !important;
+  user-select: none;
+}
+
+.app-shell.resizing .browser-frame {
+  pointer-events: none;
+}
+
+.app-shell.left-collapsed { grid-template-columns: 0px 0px minmax(260px, 1fr) 4px var(--right-w); }
+.app-shell.right-collapsed { grid-template-columns: var(--left-w) 4px minmax(260px, 1fr) 0px 0px; }
+.app-shell.left-collapsed.right-collapsed { grid-template-columns: 0px 0px minmax(260px, 1fr) 0px 0px; }
 
 .app-shell.left-collapsed .sidebar,
 .app-shell.right-collapsed .right-panel {
@@ -312,13 +323,45 @@ button, select, input, textarea { font-family: inherit; color: inherit; }
   padding-right: 0;
 }
 
+.app-shell.left-collapsed #sash-left,
+.app-shell.right-collapsed #sash-right {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.pane-sash {
+  position: relative;
+  cursor: col-resize;
+  background: transparent;
+  z-index: 20;
+  user-select: none;
+}
+
+.pane-sash::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  transform: translateX(-50%);
+  background: var(--border-hairline);
+  transition: width 0.14s ease, background 0.14s ease;
+}
+
+.pane-sash:hover::before,
+.pane-sash.dragging::before {
+  width: 2px;
+  background: var(--agy-tint);
+}
+
 /* ---------- Left Sidebar ---------- */
 
 .sidebar {
   background: var(--bg-sidebar);
-  border-right: 1px solid var(--border-hairline);
   display: flex;
   flex-direction: column;
+  min-width: 0;
   min-height: 0;
   overflow: hidden;
   padding: 12px;
@@ -606,7 +649,7 @@ body.light .chat-stage.drag-over::after { background: rgba(255, 255, 255, 0.92);
   gap: 6px;
   font-size: 11.5px;
   color: var(--text-muted);
-  max-width: 1080px;
+  max-width: 960px;
   width: 100%;
 }
 
@@ -637,7 +680,7 @@ body.light .chat-stage.drag-over::after { background: rgba(255, 255, 255, 0.92);
 /* ---------- Live Three-Party Voice Stage ---------- */
 
 .live-stage {
-  max-width: 1080px;
+  max-width: 960px;
   width: calc(100% - 48px);
   margin: 12px auto 0;
   padding: 16px 20px;
@@ -813,7 +856,7 @@ body.light .chat-stage.drag-over::after { background: rgba(255, 255, 255, 0.92);
 /* ---------- Approval Dock ---------- */
 
 .approval-dock {
-  max-width: 1080px;
+  max-width: 960px;
   width: calc(100% - 48px);
   margin: 10px auto 0;
   padding: 10px 14px;
@@ -834,7 +877,7 @@ body.light .chat-stage.drag-over::after { background: rgba(255, 255, 255, 0.92);
 .message-list {
   flex: 1;
   overflow-y: auto;
-  padding: 18px 28px 16px;
+  padding: 18px 44px 16px;
   display: flex;
   flex-direction: column;
   gap: 18px;
@@ -843,7 +886,7 @@ body.light .chat-stage.drag-over::after { background: rgba(255, 255, 255, 0.92);
 
 .message-list > * {
   width: 100%;
-  max-width: 1080px;
+  max-width: 960px;
   margin-left: auto;
   margin-right: auto;
 }
@@ -1112,8 +1155,8 @@ body.light .chat-stage.drag-over::after { background: rgba(255, 255, 255, 0.92);
 
 /* ---------- Floating Composer ---------- */
 
-.composer-shell { padding: 4px 28px 16px; flex-shrink: 0; }
-.composer-inner { max-width: 1080px; margin: 0 auto; position: relative; }
+.composer-shell { padding: 4px 44px 16px; flex-shrink: 0; }
+.composer-inner { max-width: 960px; margin: 0 auto; position: relative; }
 
 .scroll-bottom-btn {
   position: absolute;
@@ -1209,7 +1252,7 @@ body.light .chat-stage.drag-over::after { background: rgba(255, 255, 255, 0.92);
 
 /* ---------- Right Inspector Panel ---------- */
 
-.right-panel { border-left: 1px solid var(--border-hairline); background: var(--bg-sidebar); display: flex; flex-direction: column; min-height: 0; overflow: hidden; transition: opacity 0.18s ease; }
+.right-panel { background: var(--bg-sidebar); display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; transition: opacity 0.18s ease; }
 .right-tabs { height: 42px; padding: 0 12px; border-bottom: 1px solid var(--border-hairline); display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
 .rtab { padding: 5px 10px; border-radius: 7px; border: none; background: transparent; color: var(--text-muted); font-size: 12.5px; font-weight: 500; cursor: pointer; }
 .rtab:hover { color: var(--text-primary); }
@@ -1427,7 +1470,16 @@ body.light .chat-stage.drag-over::after { background: rgba(255, 255, 255, 0.92);
   height: 100%;
   border-radius: 99px;
   background: linear-gradient(90deg, var(--agy-tint), var(--codex-tint));
-  transition: width 0.2s ease;
+  transition: width 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: width;
+}
+.update-progress-fill.indeterminate {
+  width: 36% !important;
+  animation: updShimmer 1.2s ease-in-out infinite;
+}
+@keyframes updShimmer {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(300%); }
 }
 .update-progress-meta {
   display: flex;
