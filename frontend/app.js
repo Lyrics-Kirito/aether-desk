@@ -120,6 +120,7 @@ const state = {
   navHistory: [],
   navIndex: -1,
   suggestionOffset: 0,
+  stickToBottom: true,
   updateState: null,
   updateModalOpen: false,
   updateNotifiedVersion: "",
@@ -357,7 +358,7 @@ function handleWsEvent(evt) {
           if (wel) wel.remove();
           state.messages.push(m);
           appendMessageEl(m);
-          scrollToBottom();
+          scrollToBottom(m.sender === "user");
         }
       } else {
         const r = state.rooms.find((x) => x.id === m.room_id);
@@ -723,10 +724,11 @@ function renderAllMessages() {
   list.innerHTML = "";
   if (!state.messages.length) {
     list.appendChild(buildWelcomeEl());
+    $("btn-scroll-bottom")?.classList.add("hidden");
     return;
   }
   for (const m of state.messages) appendMessageEl(m);
-  scrollToBottom();
+  scrollToBottom(true);
 }
 
 function buildWelcomeEl() {
@@ -950,9 +952,35 @@ function buildMessageEl(m) {
   return row;
 }
 
-function scrollToBottom() {
+function updateScrollBottomBtn() {
   const list = $("message-list");
-  list.scrollTop = list.scrollHeight;
+  const btn = $("btn-scroll-bottom");
+  if (!list || !btn) return;
+  const distFromBottom = list.scrollHeight - list.scrollTop - list.clientHeight;
+  state.stickToBottom = distFromBottom < 90;
+  const show = distFromBottom > 120;
+  btn.classList.toggle("hidden", !show);
+  if (!show) btn.classList.remove("has-new");
+}
+
+function scrollToBottom(force = false, smooth = false) {
+  const list = $("message-list");
+  const btn = $("btn-scroll-bottom");
+  if (!list) return;
+  if (!force && !state.stickToBottom) {
+    if (btn && !btn.classList.contains("hidden")) btn.classList.add("has-new");
+    return;
+  }
+  state.stickToBottom = true;
+  if (smooth) {
+    list.scrollTo({ top: list.scrollHeight, behavior: "smooth" });
+  } else {
+    list.scrollTop = list.scrollHeight;
+  }
+  if (btn) {
+    btn.classList.add("hidden");
+    btn.classList.remove("has-new");
+  }
 }
 
 // ---------- Approvals & Attachments ----------
@@ -2368,6 +2396,10 @@ function wireEvents() {
 
   // Topbar Online Update button
   $("btn-update").onclick = () => openUpdateModal();
+
+  // Floating Scroll-to-Bottom button & smart scroll lock
+  $("message-list").addEventListener("scroll", updateScrollBottomBtn, { passive: true });
+  $("btn-scroll-bottom").onclick = () => scrollToBottom(true, true);
 
   // Left & Right Symmetric Sidebar Toggles
   $("btn-toggle-left").onclick = () => {
