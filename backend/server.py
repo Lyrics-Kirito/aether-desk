@@ -340,9 +340,11 @@ async def login_account_profile(engine: str, profile_id: str, req: ProfileLoginR
     if engine not in SUPPORTED_ENGINES:
         raise HTTPException(404, f"Unsupported engine: {engine}")
     try:
-        if engine == "codex" and req.mode == "api_key":
+        if req.mode == "api_key":
             if not (req.api_key or "").strip():
                 raise ValueError("请输入有效的 API Key")
+            if engine == "antigravity":
+                return await account_pool.login_agy_profile_api_key(profile_id, req.api_key or "")
             return await account_pool.login_codex_profile_api_key(profile_id, req.api_key or "")
         return await account_pool.start_profile_login(engine, profile_id)
     except Exception as exc:

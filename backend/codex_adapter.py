@@ -156,14 +156,23 @@ class CodexAdapter:
         self._codex_exe = exe
         env = self._build_env()
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        cmd: list[str] = [exe]
+        # Non-default isolated profiles ALWAYS store credentials in CODEX_HOME/auth.json
+        # so they NEVER touch Windows Credential Manager or external Codex Desktop!
+        if self._profile_id != "default":
+            cmd.extend(["-c", 'cli_auth_credentials_store="file"'])
+        cmd.extend(
+            [
+                "app-server",
+                "--stdio",
+                "-c",
+                "mcp_servers.node_repl.enabled=false",
+                "-c",
+                "notify=[]",
+            ]
+        )
         self._proc = await asyncio.create_subprocess_exec(
-            exe,
-            "app-server",
-            "--stdio",
-            "-c",
-            "mcp_servers.node_repl.enabled=false",
-            "-c",
-            "notify=[]",
+            *cmd,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,

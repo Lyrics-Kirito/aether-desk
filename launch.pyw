@@ -27,6 +27,9 @@ _LAST_NORMAL_BOUNDS: tuple[int, int, int, int] | None = None
 _SAVE_TIMER_LOCK = threading.Lock()
 _SAVE_TIMER: threading.Timer | None = None
 _EXIT_STARTED = threading.Event()
+_SUBCLASSED_HWND: int = 0
+_OLD_WNDPROC: int = 0
+_WNDPROC_CB: Any = None
 
 
 def _enable_dpi_awareness() -> None:
@@ -490,8 +493,96 @@ def _find_free_port(preferred: int = 18765) -> int:
         return int(s.getsockname()[1])
 
 
+class _MARGINS(ctypes.Structure):
+    _fields_ = [
+        ("cxLeftWidth", ctypes.c_int),
+        ("cxRightWidth", ctypes.c_int),
+        ("cyTopHeight", ctypes.c_int),
+        ("cyBottomHeight", ctypes.c_int),
+    ]
+
+
+_WNDPROC_TYPE = ctypes.WINFUNCTYPE(
+    ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t
+)
+
+
+def _install_frameless_dwm_subclass(hwnd: int) -> None:
+    """Install Electron/Antigravity-style WM_NCCALCSIZE subclass so the window keeps
+    WS_CAPTION | WS_THICKFRAME (enabling full native Windows 11 DWM minimize/restore/maximize
+    animations and taskbar click toggle) while rendering 0px native border/titlebar."""
+    global _SUBCLASSED_HWND, _OLD_WNDPROC, _WNDPROC_CB
+    if not hwnd or _SUBCLASSED_HWND == hwnd:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        is_64 = ctypes.sizeof(ctypes.c_void_p) == 8
+        set_wl = user32.SetWindowLongPtrW if is_64 else user32.SetWindowLongW
+        set_wl.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+        set_wl.restype = ctypes.c_ssize_t
+        user32.CallWindowProcW.argtypes = [
+            ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t
+        ]
+        user32.CallWindowProcW.restype = ctypes.c_ssize_t
+
+        WM_NCDESTROY = 0x0082
+        WM_NCCALCSIZE = 0x0083
+        WM_NCACTIVATE = 0x0086
+        GWLP_WNDPROC = -4
+
+        def _proc(h: int, msg: int, wparam: int, lparam: int) -> int:
+            global _SUBCLASSED_HWND, _OLD_WNDPROC
+            if msg == WM_NCCALCSIZE and wparam:
+                # Inset maximized rect by standard Windows sizing frame so full-screen fits exact work area
+                if user32.IsZoomed(h):
+                    try:
+                        dpi = int(user32.GetDpiForWindow(h) or 96)
+                        try:
+                            fx = int(user32.GetSystemMetricsForDpi(32, dpi) + user32.GetSystemMetricsForDpi(92, dpi))
+                            fy = int(user32.GetSystemMetricsForDpi(33, dpi) + user32.GetSystemMetricsForDpi(92, dpi))
+                        except Exception:
+                            fx = int(user32.GetSystemMetrics(32) + user32.GetSystemMetrics(92))
+                            fy = int(user32.GetSystemMetrics(33) + user32.GetSystemMetrics(92))
+                        r = ctypes.cast(lparam, ctypes.POINTER(_RECT)).contents
+                        r.left += fx
+                        r.top += fy
+                        r.right -= fx
+                        r.bottom -= fy
+                    except Exception:
+                        pass
+                return 0
+            if msg == WM_NCACTIVATE and not user32.IsIconic(h):
+                return 1
+            if msg == WM_NCDESTROY:
+                old = _OLD_WNDPROC
+                _SUBCLASSED_HWND = 0
+                _OLD_WNDPROC = 0
+                if old:
+                    try:
+                        set_wl(h, GWLP_WNDPROC, old)
+                    except Exception:
+                        pass
+                    return int(user32.CallWindowProcW(old, h, msg, wparam, lparam))
+            old = _OLD_WNDPROC
+            if old:
+                return int(user32.CallWindowProcW(old, h, msg, wparam, lparam))
+            return int(user32.DefWindowProcW(h, msg, wparam, lparam))
+
+        cb = _WNDPROC_TYPE(_proc)
+        cb_addr = ctypes.cast(cb, ctypes.c_void_p).value
+        if not cb_addr:
+            return
+        prev = int(set_wl(hwnd, GWLP_WNDPROC, cb_addr))
+        if prev:
+            _WNDPROC_CB = cb
+            _OLD_WNDPROC = prev
+            _SUBCLASSED_HWND = hwnd
+    except Exception:
+        pass
+
+
 def _apply_native_window_chrome(dark: bool = False) -> None:
-    """Apply custom .ico taskbar icon, Win11 rounded corners, and theme hint."""
+    """Apply custom .ico taskbar icon, Antigravity-grade DWM animations, Win11 rounded corners, and theme hint."""
     try:
         user32 = ctypes.windll.user32
         hwnd = _get_hwnd()
@@ -509,29 +600,42 @@ def _apply_native_window_chrome(dark: bool = False) -> None:
             if hicon_small:
                 _ICON_HANDLES.append(hicon_small)
                 user32.SendMessageW(hwnd, WM_SETICON, 0, hicon_small)
-        # Restore WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU (without WS_CAPTION) so clicking
-        # the Windows taskbar icon natively toggles Minimize <-> Restore/Foreground like Antigravity!
+
+        # Install WM_NCCALCSIZE subclass FIRST so adding WS_CAPTION|WS_THICKFRAME never flashes a native bar!
+        _install_frameless_dwm_subclass(hwnd)
+
+        # Match Antigravity's native style bits (WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)
+        # so Windows 11 DWM renders smooth minimize-to-taskbar, restore-from-taskbar, and maximize zoom animations!
         GWL_STYLE = -16
+        WS_CAPTION = 0x00C00000
+        WS_THICKFRAME = 0x00040000
         WS_MINIMIZEBOX = 0x00020000
         WS_MAXIMIZEBOX = 0x00010000
         WS_SYSMENU = 0x00080000
-        WS_CAPTION = 0x00C00000
+        WS_POPUP = 0x80000000
         user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        user32.GetWindowLongW.restype = ctypes.c_long
-        user32.SetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long]
-        user32.SetWindowLongW.restype = ctypes.c_long
+        user32.GetWindowLongW.restype = ctypes.c_uint32
+        user32.SetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32]
+        user32.SetWindowLongW.restype = ctypes.c_uint32
         cur_style = int(user32.GetWindowLongW(hwnd, GWL_STYLE))
-        new_style = (cur_style | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU) & ~WS_CAPTION
+        want_bits = WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU
+        if _SUBCLASSED_HWND == hwnd:
+            want_bits |= WS_CAPTION | WS_THICKFRAME
+        new_style = (cur_style | want_bits) & (~WS_POPUP if _SUBCLASSED_HWND == hwnd else 0xFFFFFFFF)
         if new_style != cur_style:
             user32.SetWindowLongW(hwnd, GWL_STYLE, new_style)
             # SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
             user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)
 
         dwmapi = ctypes.windll.dwmapi
+        val_transitions = ctypes.c_int(0)  # DWMWA_TRANSITIONS_FORCEDISABLED = FALSE -> enable smooth DWM anim!
+        dwmapi.DwmSetWindowAttribute(hwnd, 3, ctypes.byref(val_transitions), ctypes.sizeof(val_transitions))
         val_dark = ctypes.c_int(1 if dark else 0)
         dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val_dark), ctypes.sizeof(val_dark))
         val_round = ctypes.c_int(2)
         dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(val_round), ctypes.sizeof(val_round))
+        margins = _MARGINS(0, 0, 1, 0)
+        dwmapi.DwmExtendFrameIntoClientArea(hwnd, ctypes.byref(margins))
     except Exception:
         pass
 
@@ -554,7 +658,8 @@ class DesktopBridge:
     def win_minimize(self) -> bool:
         hwnd = _get_hwnd()
         if hwnd:
-            ctypes.windll.user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+            # Post WM_SYSCOMMAND(SC_MINIMIZE) so Windows 11 DWM plays the full smooth glide-to-taskbar animation!
+            ctypes.windll.user32.PostMessageW(hwnd, 0x0112, 0xF020, 0)
             return True
         if self._main_window:
             self._main_window.minimize()
@@ -570,7 +675,8 @@ class DesktopBridge:
         if not is_max:
             # Capture normal bounds right before maximizing so un-maximize & restart preserve them cleanly
             _save_window_state(hwnd, force_maximized=False)
-        user32.ShowWindow(hwnd, 9 if is_max else 3)  # SW_RESTORE : SW_MAXIMIZE
+        # Post WM_SYSCOMMAND(SC_RESTORE / SC_MAXIMIZE) for native Win11 DWM zoom animation
+        user32.PostMessageW(hwnd, 0x0112, 0xF120 if is_max else 0xF030, 0)
         _save_window_state(hwnd, force_maximized=(not is_max))
         return not is_max
 

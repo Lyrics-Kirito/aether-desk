@@ -159,15 +159,42 @@ class AccountPoolManager:
         d.mkdir(parents=True, exist_ok=True)
         return d
 
+    def _read_agy_byok_key(self, profile_id: str) -> str:
+        if profile_id == "default":
+            return ""
+        pdir = self._profile_dir("antigravity", profile_id)
+        if not pdir:
+            return ""
+        byok_file = pdir / "byok.json"
+        if not byok_file.is_file():
+            return ""
+        try:
+            data = json.loads(byok_file.read_text(encoding="utf-8"))
+            return str(data.get("gemini_api_key") or "").strip()
+        except Exception:
+            return ""
+
     def get_profile_env_overrides(self, engine: str, profile_id: str) -> dict[str, str]:
         pdir = self._profile_dir(engine, profile_id)
         if pdir is None:
             return {}
         if engine == "antigravity":
-            return {"USERPROFILE": str(pdir), "HOME": str(pdir)}
+            ov = {"USERPROFILE": str(pdir), "HOME": str(pdir)}
+            key = self._read_agy_byok_key(profile_id)
+            if key:
+                ov["GEMINI_API_KEY"] = key
+            return ov
         if engine == "codex":
             return {"CODEX_HOME": str(pdir)}
         return {}
+
+    @staticmethod
+    def _codex_cmd_prefix(exe: str, profile_id: str) -> list[str]:
+        """Force file-backed credential storage inside CODEX_HOME for non-default profiles
+        so they are 100% isolated from Windows Credential Manager and external Codex Desktop."""
+        if profile_id != "default":
+            return [exe, "-c", 'cli_auth_credentials_store="file"']
+        return [exe]
 
     def _build_env(self, engine: str, profile_id: str) -> dict[str, str]:
         env = _get_windows_proxy_env()
@@ -268,7 +295,7 @@ class AccountPoolManager:
         st = self._state[engine]
         idx = len(st["profiles"]) + 1
         clean_label = (label or "").strip()[:40] or (
-            f"Pro 备用账号 #{idx - 1}" if engine == "antigravity" else f"Codex 账号 #{idx - 1}"
+            f"Gemini API 备用 #{idx - 1}" if engine == "antigravity" else f"Codex 独立账号 #{idx - 1}"
         )
         pid = f"p_{uuid.uuid4().hex[:8]}"
         self._profile_dir(engine, pid)  # ensure directory exists
@@ -453,15 +480,16 @@ class AccountPoolManager:
         group_pcts = {"codex": min_pct} if min_pct is not None else {}
         return rows, group_pcts, min_pct, plan
 
-    async def _probe_codex_rpc_oneshot(self, env: dict[str, str], timeout: float = 10.0) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    async def _probe_codex_rpc_oneshot(
+        self, env: dict[str, str], profile_id: str = "default", timeout: float = 10.0
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         exe = find_codex_exe()
         if not exe:
             return None, None
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        cmd = [*self._codex_cmd_prefix(exe, profile_id), "app-server", "--stdio"]
         proc = await asyncio.create_subprocess_exec(
-            exe,
-            "app-server",
-            "--stdio",
+            *cmd,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -517,6 +545,30 @@ class AccountPoolManager:
         now = time.time()
 
         if engine == "antigravity":
+            # Non-default Antigravity backup profiles use isolated BYOK Gemini API Key
+            # so they NEVER touch Windows Credential Manager or external Antigravity Desktop!
+            if profile_id != "default":
+                key = self._read_agy_byok_key(profile_id)
+                if key:
+                    masked = f"{key[:6]}...{key[-4:]}" if len(key) > 12 else "已配置"
+                    p["last_signed_in"] = True
+                    p["last_email"] = f"API Key ({masked})"
+                    p["last_plan"] = "Gemini BYOK · 零干扰隔离"
+                    p["last_usage"] = []
+                    p["last_group_pcts"] = {}
+                    p["last_min_pct"] = None
+                else:
+                    p["last_signed_in"] = False
+                    p["last_email"] = ""
+                    p["last_plan"] = "Gemini BYOK"
+                    p["last_usage"] = []
+                    p["last_group_pcts"] = {}
+                    p["last_min_pct"] = None
+                p["last_checked_at"] = now
+                if save:
+                    self._save_state()
+                return p
+
             exe = find_agy_exe()
             if not exe:
                 return p
@@ -527,7 +579,7 @@ class AccountPoolManager:
                 m = EMAIL_RE.search(out or err)
                 if m:
                     p["last_email"] = m.group(1).strip()
-                p["last_plan"] = "Google OAuth"
+                p["last_plan"] = "本机 Antigravity 登录态"
                 rc_u, out_u, _ = await self._run_cmd([exe, "usage", "--json"], env=env, timeout=14.0)
                 if rc_u == 0 and out_u:
                     rows, gpcts, min_pct = self._parse_agy_usage(out_u)
@@ -556,12 +608,14 @@ class AccountPoolManager:
                 acc_res, rl_res = await self.codex.read_account_and_limits()
             else:
                 # Lightweight check first so brand-new empty profiles don't even spawn app-server
-                rc_s, out_s, err_s = await self._run_cmd([exe, "login", "status"], env=env, timeout=8.0)
+                rc_s, out_s, err_s = await self._run_cmd(
+                    [*self._codex_cmd_prefix(exe, profile_id), "login", "status"], env=env, timeout=8.0
+                )
                 status_txt = (out_s + " " + err_s).lower()
                 pdir = self._profile_dir("codex", profile_id)
                 has_cfg = bool(pdir is None or (pdir / "auth.json").is_file() or (pdir / "config.toml").is_file())
                 if rc_s == 0 or ("logged in" in status_txt) or has_cfg:
-                    acc_res, rl_res = await self._probe_codex_rpc_oneshot(env, timeout=10.0)
+                    acc_res, rl_res = await self._probe_codex_rpc_oneshot(env, profile_id=profile_id, timeout=10.0)
                 else:
                     acc_res, rl_res = None, None
 
@@ -644,12 +698,54 @@ class AccountPoolManager:
         except Exception:
             pass
 
+    async def login_agy_profile_api_key(self, profile_id: str, api_key: str) -> dict[str, Any]:
+        """Configure an isolated BYOK Gemini API Key backup slot for Antigravity.
+        Uses official `modelProvider: "gemini"` + `GEMINI_API_KEY` inside the isolated profile dir,
+        NEVER touching Windows Credential Manager or external Antigravity Desktop."""
+        if profile_id == "default":
+            raise ValueError("主账号直接复用本机 Antigravity 登录态；请先添加一个独立备用槽再绑定 Gemini API Key")
+        p = self._find_profile("antigravity", profile_id)
+        if not p:
+            raise ValueError("未找到对应备用槽")
+        clean_key = (api_key or "").strip()
+        if not clean_key:
+            raise ValueError("请输入有效的 Gemini API Key")
+        pdir = self._profile_dir("antigravity", profile_id)
+        assert pdir is not None
+        (pdir / "byok.json").write_text(
+            json.dumps({"gemini_api_key": clean_key}, ensure_ascii=False), encoding="utf-8"
+        )
+        # Official Antigravity CLI BYOK settings file under isolated USERPROFILE
+        settings_dir = pdir / ".gemini" / "antigravity-cli"
+        settings_dir.mkdir(parents=True, exist_ok=True)
+        settings_file = settings_dir / "settings.json"
+        cur_cfg: dict[str, Any] = {}
+        if settings_file.is_file():
+            try:
+                cur_cfg = json.loads(settings_file.read_text(encoding="utf-8"))
+            except Exception:
+                cur_cfg = {}
+        cur_cfg["modelProvider"] = "gemini"
+        settings_file.write_text(json.dumps(cur_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        if self._state["antigravity"]["active_id"] == profile_id:
+            self._sync_adapter_profile_config("antigravity")
+            await self.agy.restart()
+        await self.probe_profile("antigravity", profile_id, save=True)
+        await self._broadcast_pool("antigravity")
+        return {"ok": True, "pool": self.get_pool_view("antigravity")}
+
     async def start_profile_login(self, engine: str, profile_id: str) -> dict[str, Any]:
         p = self._find_profile(engine, profile_id)
         if not p:
             raise ValueError("未找到对应账号配置")
         env = self._build_env(engine, profile_id)
         if engine == "antigravity":
+            if profile_id != "default":
+                raise ValueError(
+                    "为避免覆盖你的 Antigravity 桌面端登录状态（Windows 凭据管理器全局共享），"
+                    "Antigravity 独立备用槽请使用「绑定 Gemini API Key (BYOK)」模式，不会影响桌面端登录。"
+                )
             exe = find_agy_exe()
             if not exe:
                 raise RuntimeError("未在本机找到 agy.exe")
@@ -662,13 +758,13 @@ class AccountPoolManager:
             return {
                 "ok": True,
                 "profile_id": profile_id,
-                "message": f"已为「{p['label']}」启动 Antigravity 官方 Google 登录，请在浏览器中选择对应账号完成授权（完成后会自动识别状态与额度）。",
+                "message": "已启动本机 Antigravity 官方 Google 登录（注意：该操作与 Antigravity 桌面端共享同一系统登录态）。",
             }
         if engine == "codex":
             exe = find_codex_exe()
             if not exe:
                 raise RuntimeError("未在本机找到 codex.exe")
-            proc = subprocess.Popen([exe, "login"], env=env)
+            proc = subprocess.Popen([*self._codex_cmd_prefix(exe, profile_id), "login"], env=env)
             key = f"codex:{profile_id}"
             old = self._login_watchers.get(key)
             if old and not old.done():
@@ -677,7 +773,7 @@ class AccountPoolManager:
             return {
                 "ok": True,
                 "profile_id": profile_id,
-                "message": f"已为「{p['label']}」启动 Codex 官方 ChatGPT 登录，请在浏览器中完成授权（完成后会自动识别状态与额度）。",
+                "message": f"已为「{p['label']}」启动 Codex 独立文件隔离登录（不影响 Codex 桌面端），请在浏览器中完成授权。",
             }
         raise ValueError(f"Unsupported engine: {engine}")
 
@@ -690,7 +786,7 @@ class AccountPoolManager:
             raise RuntimeError("未在本机找到 codex.exe")
         env = self._build_env("codex", profile_id)
         rc, out, err = await self._run_cmd(
-            [exe, "login", "--with-api-key"],
+            [*self._codex_cmd_prefix(exe, profile_id), "login", "--with-api-key"],
             env=env,
             timeout=15.0,
             stdin_text=api_key.strip() + "\n",
@@ -709,13 +805,18 @@ class AccountPoolManager:
             raise ValueError("未找到对应账号配置")
         env = self._build_env(engine, profile_id)
         if engine == "antigravity":
-            exe = find_agy_exe()
-            if exe:
-                await self._run_cmd([exe, "logout"], env=env, timeout=12.0)
+            if profile_id != "default":
+                pdir = self._profile_dir("antigravity", profile_id)
+                if pdir and (pdir / "byok.json").is_file():
+                    (pdir / "byok.json").unlink(missing_ok=True)
+            else:
+                exe = find_agy_exe()
+                if exe:
+                    await self._run_cmd([exe, "logout"], env=env, timeout=12.0)
         elif engine == "codex":
             exe = find_codex_exe()
             if exe:
-                await self._run_cmd([exe, "logout"], env=env, timeout=12.0)
+                await self._run_cmd([*self._codex_cmd_prefix(exe, profile_id), "logout"], env=env, timeout=12.0)
         p["last_signed_in"] = False
         p["last_email"] = ""
         p["last_plan"] = ""

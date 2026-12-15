@@ -2,6 +2,12 @@
 
 记录「星屿 · Aether」从初始版本到当前版本的完整迭代历程。
 
+## v1.0.13 (2026-12-15)
+- **Antigravity 同款丝滑 Windows 11 缩起 / 唤起 / 最大化原生动画**：为无边框窗口接入 Win32 `WM_NCCALCSIZE` 子类化，保留 `WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX` 并保持 0px 原生边框，点击右上角「—」最小化、任务栏图标来回切换或最大化/还原均可触发与 Antigravity 一致的 Windows 11 DWM 原生流畅缩放过渡动画。
+- **彻底杜绝影响外部桌面端登录态**：
+  - **Codex 独立账号**：强制为所有新增独立账号附加 `-c cli_auth_credentials_store="file"` 与独立 `CODEX_HOME` 文件隔离，多账号登录/切换 100% 写入隔离目录内的 `auth.json`，绝不改动 Windows 凭据管理器或外部 Codex 桌面端；
+  - **Antigravity 零干扰策略**：移除会改写 Windows 共享凭据槽的备用 Google OAuth 登录入口，主账号只读复用本机 Antigravity 登录态，新增备用槽改用官方独立隔离的 **Gemini API Key (BYOK)** 模式，额度不足或限流自动切换时 0% 影响外部 Antigravity 桌面端。
+
 ## v1.0.12 (2026-12-15)
 - **Antigravity & Codex 多账号池与额度阈值自动无缝切换**：
   - 支持同时添加并长期保持多个独立官方账号登录态（Antigravity 独立 Google OAuth 配置目录、Codex 独立 `CODEX_HOME` 支持 ChatGPT OAuth 与 API Key），各账号均走原生官方授权、互不冲突且不影响外部桌面端；
