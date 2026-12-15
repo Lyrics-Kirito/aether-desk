@@ -687,6 +687,7 @@ class UpdateConfigRequest(BaseModel):
     github_token: str | None = None
     clear_token: bool = False
     auto_check: bool | None = None
+    auto_download: bool | None = None
     check_now: bool = False
 
 
@@ -704,6 +705,7 @@ async def api_update_config(req: UpdateConfigRequest) -> dict[str, Any]:
         github_token=req.github_token,
         clear_token=req.clear_token,
         auto_check=req.auto_check,
+        auto_download=req.auto_download,
     )
     if req.check_now:
         return await updater.check_for_updates(silent=False)

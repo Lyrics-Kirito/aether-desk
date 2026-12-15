@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 APP_NAME = "星屿 · Aether"
-APP_VERSION = "1.0.7"
+APP_VERSION = "1.0.8"
 
 # Official locked GitHub Releases repository
 DEFAULT_UPDATE_SOURCE = "Lyrics-Kirito/aether-desk"
@@ -24,6 +24,9 @@ FAST_MIRROR_PREFIXES = [
     "https://ghfast.top/",
     "https://gh-proxy.com/",
 ]
+
+
+
 
 
 

@@ -44,6 +44,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "source": DEFAULT_UPDATE_SOURCE,
     "mirror_mode": "auto",  # "auto" | "edgeone" | "hkproxy" | "ghfast" | "direct"
     "auto_check": True,
+    "auto_download": True,  # Silently pre-download updates in background when detected
 }
 
 SWARM_CONNS = 24            # Uncapped multi-source aggregate worker count
@@ -212,7 +213,9 @@ class AutoUpdater:
         self.broadcast = broadcast
         self._shutdown_cb: Callable[[], None] | None = None
         self._download_task: asyncio.Task[None] | None = None
+        self._check_lock = asyncio.Lock()
         self._cancel_flag = False
+        self._user_cancelled_ver: str = ""
         self.updates_dir = get_data_dir() / "updates"
         self.updates_dir.mkdir(parents=True, exist_ok=True)
         self._cleanup_old_packages()
@@ -288,6 +291,7 @@ class AutoUpdater:
         return {
             "mirror_mode": cfg.get("mirror_mode", "auto"),
             "auto_check": bool(cfg.get("auto_check", True)),
+            "auto_download": bool(cfg.get("auto_download", True)),
             "mirror_presets": MIRROR_PRESETS,
         }
 
@@ -296,6 +300,7 @@ class AutoUpdater:
         source: str | None = None,
         mirror_mode: str | None = None,
         auto_check: bool | None = None,
+        auto_download: bool | None = None,
         **_ignored: Any,
     ) -> dict[str, Any]:
         cfg = self.get_config()
@@ -308,6 +313,8 @@ class AutoUpdater:
                 cfg["migrated_swarm_v107"] = True
         if auto_check is not None:
             cfg["auto_check"] = bool(auto_check)
+        if auto_download is not None:
+            cfg["auto_download"] = bool(auto_download)
         self.store.set_setting(SETTINGS_KEY, cfg)
         return self.get_public_config()
 
@@ -350,6 +357,15 @@ class AutoUpdater:
     async def check_for_updates(self, silent: bool = False) -> dict[str, Any]:
         if self._state["status"] in ("downloading", "verifying", "installing"):
             return self.get_state()
+        if self._check_lock.locked():
+            if silent:
+                return self.get_state()
+        async with self._check_lock:
+            if self._state["status"] in ("downloading", "verifying", "installing"):
+                return self.get_state()
+            return await self._check_for_updates_locked(silent=silent)
+
+    async def _check_for_updates_locked(self, silent: bool = False) -> dict[str, Any]:
 
         cfg = self.get_config()
         kind, value = _normalize_source(cfg.get("source", ""))
@@ -474,6 +490,15 @@ class AutoUpdater:
             )
 
         await self._emit()
+
+        # Silently pre-download in background when an update is available and auto_download is ON
+        if (
+            self._state["status"] == "available"
+            and cfg.get("auto_download", True)
+            and self._state.get("latest_version") != self._user_cancelled_ver
+        ):
+            await self.start_download()
+
         return self.get_state()
 
     async def _fetch_github_release(
@@ -678,11 +703,13 @@ class AutoUpdater:
             raise RuntimeError("请先检查更新并获取到可用版本后再下载")
 
         self._cancel_flag = False
+        self._user_cancelled_ver = ""
         self._download_task = asyncio.create_task(self._download_worker())
         return self.get_state()
 
     async def cancel_download(self) -> dict[str, Any]:
         self._cancel_flag = True
+        self._user_cancelled_ver = self._state.get("latest_version") or ""
         if self._download_task and not self._download_task.done():
             self._download_task.cancel()
         if self._state["status"] == "downloading":
@@ -696,6 +723,15 @@ class AutoUpdater:
                 }
             )
             await self._emit()
+
+        # Silently pre-download in background when an update is available and auto_download is ON
+        if (
+            self._state["status"] == "available"
+            and cfg.get("auto_download", True)
+            and self._state.get("latest_version") != self._user_cancelled_ver
+        ):
+            await self.start_download()
+
         return self.get_state()
 
     async def _probe_route(
@@ -1004,6 +1040,7 @@ class AutoUpdater:
         cfg = self.get_config()
         mirror_mode = cfg.get("mirror_mode", "auto")
         raw_url = self._state.get("download_url", "")
+        expected_sha = (self._state.get("expected_sha256") or "").strip().lower()
         asset_name = Path(
             self._state.get("asset_name")
             or f"Aether-Setup-{self._state.get('latest_version', 'new')}.exe"
@@ -1075,7 +1112,6 @@ class AutoUpdater:
             await self._emit()
 
             actual_sha = self._sha256_file(part_path)
-            expected_sha = (self._state.get("expected_sha256") or "").strip().lower()
             if expected_sha and actual_sha != expected_sha:
                 part_path.unlink(missing_ok=True)
                 raise RuntimeError("更新包 SHA-256 校验失败（文件可能损坏），已自动删除，请重新下载")
@@ -1146,10 +1182,15 @@ class AutoUpdater:
         await self._emit()
 
         install_dir = get_app_dir()
-        creation_flags = (
+        # IMPORTANT: Never combine DETACHED_PROCESS with CREATE_NO_WINDOW on Windows —
+        # Win32 CreateProcess rejects/breaks console apps like powershell.exe when both are set!
+        ps_flags = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
+        gui_flags = (
             getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         )
 
         if pkg.suffix.lower() == ".zip" and is_frozen():
@@ -1167,23 +1208,27 @@ class AutoUpdater:
             new_ver = self._state.get("latest_version") or APP_VERSION
             helper_ps1 = self.updates_dir / "apply_patch.ps1"
             cur_pid = os.getpid()
+            allow_multi = "1" if os.environ.get("AETHER_ALLOW_MULTI") == "1" else ""
             helper_ps1.write_text(
                 f"""$ErrorActionPreference = 'SilentlyContinue'
 $pidToWait = {cur_pid}
-for ($i = 0; $i -lt 40; $i++) {{
+for ($i = 0; $i -lt 50; $i++) {{
   if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{ break }}
-  Start-Sleep -Milliseconds 150
+  Start-Sleep -Milliseconds 120
 }}
-Stop-Process -Name Aether -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 250
 $src = '{str(staging).replace("'", "''")}'
 $dst = '{str(install_dir).replace("'", "''")}'
 $pycache = Join-Path $dst '_internal\\app_code\\backend\\__pycache__'
 if (Test-Path $pycache) {{ Remove-Item $pycache -Recurse -Force }}
-Copy-Item -Path "$src\\*" -Destination $dst -Recurse -Force
+# Use robocopy for atomic, retry-safe directory merge without nested folder bugs
+& robocopy.exe "$src" "$dst" /E /IS /IT /R:6 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
 $reg = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{{8E92D6F4-A7B1-4C5E-9A2B-1F4D8C7E2026}}_is1'
-if (Test-Path $reg) {{
+if ((Test-Path $reg) -and ('{allow_multi}' -ne '1')) {{
   Set-ItemProperty -Path $reg -Name 'DisplayVersion' -Value '{new_ver}'
+}}
+if ('{allow_multi}' -eq '1') {{
+  $env:AETHER_ALLOW_MULTI = '1'
 }}
 Start-Process -FilePath (Join-Path $dst 'Aether.exe') -WorkingDirectory $dst
 Start-Sleep -Seconds 1
@@ -1191,7 +1236,7 @@ Remove-Item -Path $src -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item -Path '{str(pkg).replace("'", "''")}' -Force -ErrorAction SilentlyContinue
 Remove-Item -Path $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
 """,
-                encoding="utf-8",
+                encoding="utf-8-sig",
             )
             subprocess.Popen(
                 [
@@ -1204,7 +1249,10 @@ Remove-Item -Path $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyConti
                     "-File",
                     str(helper_ps1),
                 ],
-                creationflags=creation_flags,
+                creationflags=ps_flags,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 close_fds=True,
             )
         elif is_frozen():
@@ -1216,9 +1264,9 @@ Remove-Item -Path $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyConti
                 f"/DIR={install_dir}",
                 "/AETHER_AUTOUPDATE=1",
             ]
-            subprocess.Popen(cmd, creationflags=creation_flags, close_fds=True)
+            subprocess.Popen(cmd, creationflags=gui_flags, close_fds=True)
         else:
-            subprocess.Popen([str(pkg)], creationflags=creation_flags, close_fds=True)
+            subprocess.Popen([str(pkg)], creationflags=gui_flags, close_fds=True)
 
         if is_frozen():
             loop = asyncio.get_running_loop()

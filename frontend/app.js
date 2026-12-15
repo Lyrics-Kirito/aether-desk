@@ -1033,9 +1033,17 @@ function formatBytes(b) {
 function applyUpdateState(u) {
   state.updateState = u;
   renderUpdateButton();
-  if (u.status === "available" && u.latest_version && state.updateNotifiedVersion !== u.latest_version) {
+  if (u.status === "ready" && u.latest_version && state.updateNotifiedVersion !== `ready:${u.latest_version}`) {
+    state.updateNotifiedVersion = `ready:${u.latest_version}`;
+    showToast(`新版本 v${u.latest_version} 已在后台下载就绪，随时点击右上角「重启更新」即可升级`, 4800);
+  } else if (
+    u.status === "available" &&
+    u.latest_version &&
+    u.config?.auto_download === false &&
+    state.updateNotifiedVersion !== u.latest_version
+  ) {
     state.updateNotifiedVersion = u.latest_version;
-    showToast(`发现新版本 v${u.latest_version}，点击右上角按钮即可一键下载并重启更新`, 5200);
+    showToast(`发现新版本 v${u.latest_version}，点击右上角按钮即可下载更新`, 4800);
   }
   if (state.updateModalOpen) {
     renderUpdateDynamicSlot();
@@ -1242,6 +1250,10 @@ async function openUpdateModal() {
           <input id="upd-auto-check" type="checkbox" ${cfg.auto_check !== false ? "checked" : ""} />
           <span>每次打开「星屿 · Aether」时自动静默检查更新</span>
         </label>
+        <label class="update-check-row">
+          <input id="upd-auto-download" type="checkbox" ${cfg.auto_download !== false ? "checked" : ""} />
+          <span>检测到新版本后自动在后台静默下载（下完随时点一下重启升级）</span>
+        </label>
       </div>
     </details>
   `);
@@ -1255,6 +1267,7 @@ async function openUpdateModal() {
         body: JSON.stringify({
           mirror_mode: $("upd-mirror-mode").value,
           auto_check: $("upd-auto-check").checked,
+          auto_download: $("upd-auto-download").checked,
           check_now: false,
         }),
       });
@@ -1266,6 +1279,7 @@ async function openUpdateModal() {
   };
   $("upd-mirror-mode").onchange = savePrefs;
   $("upd-auto-check").onchange = savePrefs;
+  $("upd-auto-download").onchange = savePrefs;
 
   // Auto-trigger a fresh check when user opens the modal and idle/up_to_date/error
   if (["idle", "up_to_date", "error"].includes(u.status)) {
