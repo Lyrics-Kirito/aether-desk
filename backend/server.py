@@ -287,8 +287,11 @@ class RenameProfileRequest(BaseModel):
 
 
 class ProfileLoginRequest(BaseModel):
-    mode: str = "oauth"  # 'oauth' | 'api_key'
+    mode: str = "oauth"  # 'oauth' | 'api_key' | 'gateway'
     api_key: str | None = None
+    base_url: str | None = None
+    protocol: str | None = None
+    model: str | None = None
 
 
 @app.get("/api/accounts/{engine}")
@@ -340,6 +343,15 @@ async def login_account_profile(engine: str, profile_id: str, req: ProfileLoginR
     if engine not in SUPPORTED_ENGINES:
         raise HTTPException(404, f"Unsupported engine: {engine}")
     try:
+        if req.mode == "gateway":
+            return await account_pool.configure_gateway_profile(
+                engine,
+                profile_id,
+                base_url=req.base_url or "",
+                api_key=req.api_key or "",
+                protocol=req.protocol or "openai",
+                model=req.model or "",
+            )
         if req.mode == "api_key":
             if not (req.api_key or "").strip():
                 raise ValueError("请输入有效的 API Key")
@@ -349,6 +361,19 @@ async def login_account_profile(engine: str, profile_id: str, req: ProfileLoginR
         return await account_pool.start_profile_login(engine, profile_id)
     except Exception as exc:
         raise HTTPException(400, str(exc))
+
+
+@app.post("/api/accounts/{engine}/profiles/{profile_id}/test-gateway")
+async def test_account_profile_gateway(engine: str, profile_id: str, req: ProfileLoginRequest) -> dict[str, Any]:
+    if engine not in SUPPORTED_ENGINES:
+        raise HTTPException(404, f"Unsupported engine: {engine}")
+    return await account_pool.test_gateway_profile(
+        engine,
+        profile_id,
+        base_url=req.base_url or "",
+        api_key=req.api_key or "",
+        protocol=req.protocol or "openai",
+    )
 
 
 @app.post("/api/accounts/{engine}/profiles/{profile_id}/logout")

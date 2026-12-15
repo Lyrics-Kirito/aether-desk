@@ -1784,15 +1784,21 @@ function renderAccountPoolSlot(engine) {
         : p.signed_in
           ? `<span class="acc-badge ready">已登录待命</span>`
           : `<span class="acc-badge">未登录</span>`;
-    const isAgyBackup = engine === "antigravity" && !p.is_default;
+    const isAgy = engine === "antigravity";
+    const isAgyBackup = isAgy && !p.is_default;
+    const authTagMap = {
+      oauth: isAgy ? "Google 账号" : "ChatGPT 账号",
+      api_key: "API Key",
+      gateway: "Sub2API / 中转",
+    };
     const subParts = [];
     if (p.email) subParts.push(p.email);
     if (p.plan) subParts.push(p.plan);
     if (!subParts.length) {
       subParts.push(
         p.is_default
-          ? (engine === "antigravity" ? "只读复用本机 Antigravity 桌面端登录态" : "复用本机系统默认登录")
-          : (isAgyBackup ? "官方隔离 Gemini API Key (BYOK) 备用槽 · 绝不影响 Antigravity 桌面端" : "独立 CODEX_HOME 文件隔离 · 绝不影响 Codex 桌面端")
+          ? (isAgy ? "本机默认 Antigravity 账号（也可切为 Sub2API/中转）" : "本机默认 Codex 配置（支持账号 / API Key / Sub2API）")
+          : (isAgy ? "支持 Google 账号登录 / Gemini API Key / Sub2API 中转三种方式" : "支持独立 ChatGPT 账号 / OpenAI API Key / Sub2API 中转三种方式")
       );
     }
     const quotaHtml = p.signed_in && (pct != null || (p.usage && p.usage.length))
@@ -1806,11 +1812,13 @@ function renderAccountPoolSlot(engine) {
         </div>
       `
       : "";
+    const gwProto = p.gateway_protocol || "openai";
     return `
       <div class="acc-card ${p.active ? "active" : ""}" data-prof-id="${escapeHtml(p.id)}">
         <div class="acc-card-head">
           <div class="acc-card-title">
             <span>${escapeHtml(p.label)}</span>
+            ${p.signed_in && authTagMap[p.auth_type] ? `<span class="acc-badge">${authTagMap[p.auth_type]}</span>` : ""}
           </div>
           ${statusBadge}
         </div>
@@ -1818,25 +1826,42 @@ function renderAccountPoolSlot(engine) {
         ${quotaHtml}
         <div class="acc-card-actions">
           ${!p.active && p.signed_in ? `<button type="button" class="mini-btn" data-acc-act="switch" data-pid="${escapeHtml(p.id)}">⚡ 立即无缝切换</button>` : ""}
-          ${isAgyBackup
-            ? `<button type="button" class="mini-btn ghost" data-acc-act="toggle-key" data-pid="${escapeHtml(p.id)}">${p.signed_in ? "更换 Gemini Key" : "绑定 Gemini API Key"}</button>`
-            : (engine === "antigravity"
-                ? `<button type="button" class="mini-btn ghost" data-acc-act="login" data-pid="${escapeHtml(p.id)}" title="注意：与 Antigravity 桌面端共享 Windows 凭据槽">刷新/重登系统主号</button>`
-                : `<button type="button" class="mini-btn ghost" data-acc-act="login" data-pid="${escapeHtml(p.id)}">${p.signed_in ? "重新授权" : "ChatGPT 登录"}</button>
-                   <button type="button" class="mini-btn ghost" data-acc-act="toggle-key" data-pid="${escapeHtml(p.id)}">API Key</button>`)}
+          <button type="button" class="mini-btn ghost" data-acc-act="login" data-pid="${escapeHtml(p.id)}" title="${isAgy ? "官方 Google 登录（提示：会同步更新本机 Antigravity 桌面端）" : "官方 ChatGPT 独立文件隔离登录（不影响 Codex 桌面端）"}">${isAgy ? "Google 登录" : "ChatGPT 登录"}</button>
+          ${(!isAgy || isAgyBackup) ? `<button type="button" class="mini-btn ghost" data-acc-act="toggle-key" data-pid="${escapeHtml(p.id)}">API Key</button>` : ""}
+          <button type="button" class="mini-btn ghost" data-acc-act="toggle-gw" data-pid="${escapeHtml(p.id)}">Sub2API / 中转</button>
           <button type="button" class="mini-btn ghost" data-acc-act="toggle-rename" data-pid="${escapeHtml(p.id)}">改名</button>
-          ${p.signed_in && !(engine === "antigravity" && p.is_default) ? `<button type="button" class="mini-btn ghost" data-acc-act="logout" data-pid="${escapeHtml(p.id)}">${isAgyBackup ? "清除 Key" : "退出"}</button>` : ""}
+          ${p.signed_in ? `<button type="button" class="mini-btn ghost" data-acc-act="logout" data-pid="${escapeHtml(p.id)}">退出</button>` : ""}
           ${!p.is_default ? `<button type="button" class="mini-btn ghost" data-acc-act="delete" data-pid="${escapeHtml(p.id)}">删除</button>` : ""}
         </div>
         <div class="acc-inline-row hidden" data-rename-box="${escapeHtml(p.id)}">
           <input class="auth-input" type="text" value="${escapeHtml(p.label)}" data-rename-input="${escapeHtml(p.id)}" placeholder="输入账号备注名" />
           <button type="button" class="mini-btn" data-acc-act="save-rename" data-pid="${escapeHtml(p.id)}">保存</button>
         </div>
-        ${(engine === "codex" || isAgyBackup) ? `
-        <div class="acc-inline-row ${isAgyBackup && !p.signed_in ? "" : "hidden"}" data-key-box="${escapeHtml(p.id)}">
-          <input class="auth-input" type="password" data-key-input="${escapeHtml(p.id)}" placeholder="${isAgyBackup ? "粘贴 Google AI Studio 的 Gemini API Key (AIza...)" : "粘贴该账号专用 OpenAI API Key (sk-...)"}" />
+        ${(!isAgy || isAgyBackup) ? `
+        <div class="acc-inline-row hidden" data-key-box="${escapeHtml(p.id)}">
+          <input class="auth-input" type="password" data-key-input="${escapeHtml(p.id)}" placeholder="${isAgy ? "粘贴 Google AI Studio 的 Gemini API Key (AIza...)" : "粘贴 OpenAI API Key (sk-...)"}" />
           <button type="button" class="mini-btn" data-acc-act="save-key" data-pid="${escapeHtml(p.id)}">绑定 Key</button>
         </div>` : ""}
+        <div class="acc-gw-box hidden" data-gw-box="${escapeHtml(p.id)}">
+          <div class="acc-gw-row">
+            <input class="auth-input" type="text" value="${escapeHtml(p.gateway_base_url || "")}" data-gw-base="${escapeHtml(p.id)}" placeholder="Sub2API / 中转 Base URL（如 http://你的地址/v1）" />
+          </div>
+          <div class="acc-gw-row">
+            <input class="auth-input" type="password" data-gw-key="${escapeHtml(p.id)}" placeholder="${p.auth_type === "gateway" ? "留空保持原密钥，或粘贴新 API Key" : "粘贴 Sub2API / 中转 API Key"}" />
+          </div>
+          <div class="acc-gw-row">
+            <select class="header-select" data-gw-proto="${escapeHtml(p.id)}" title="中转接口协议">
+              <option value="openai" ${gwProto === "openai" ? "selected" : ""}>OpenAI 兼容 (/v1/chat/completions)</option>
+              <option value="gemini" ${gwProto === "gemini" ? "selected" : ""}>Gemini 原生 (/v1beta)</option>
+              <option value="anthropic" ${gwProto === "anthropic" ? "selected" : ""}>Anthropic 协议 (/v1/messages)</option>
+            </select>
+            <input class="auth-input" type="text" value="${escapeHtml(p.gateway_model || "")}" data-gw-model="${escapeHtml(p.id)}" placeholder="覆盖模型 ID（留空则沿用当前所选模型）" />
+          </div>
+          <div class="acc-gw-row">
+            <button type="button" class="mini-btn ghost" data-acc-act="test-gw" data-pid="${escapeHtml(p.id)}">测试连通</button>
+            <button type="button" class="mini-btn" data-acc-act="save-gw" data-pid="${escapeHtml(p.id)}">保存中转配置</button>
+          </div>
+        </div>
       </div>
     `;
   }).join("");
@@ -1845,16 +1870,12 @@ function renderAccountPoolSlot(engine) {
     btn.onclick = async () => {
       const act = btn.dataset.accAct;
       const pid = btn.dataset.pid;
-      if (act === "toggle-rename") {
-        const box = slot.querySelector(`[data-rename-box="${pid}"]`);
-        if (box) {
-          box.classList.toggle("hidden");
-          if (!box.classList.contains("hidden")) box.querySelector("input")?.focus();
+      if (act === "toggle-rename" || act === "toggle-key" || act === "toggle-gw") {
+        const targetAttr = act === "toggle-rename" ? "data-rename-box" : (act === "toggle-key" ? "data-key-box" : "data-gw-box");
+        const box = slot.querySelector(`[${targetAttr}="${pid}"]`);
+        for (const attr of ["data-rename-box", "data-key-box", "data-gw-box"]) {
+          if (attr !== targetAttr) slot.querySelector(`[${attr}="${pid}"]`)?.classList.add("hidden");
         }
-        return;
-      }
-      if (act === "toggle-key") {
-        const box = slot.querySelector(`[data-key-box="${pid}"]`);
         if (box) {
           box.classList.toggle("hidden");
           if (!box.classList.contains("hidden")) box.querySelector("input")?.focus();
@@ -1887,6 +1908,33 @@ function renderAccountPoolSlot(engine) {
           await loadEngines(true);
           renderAccountPoolSlot(engine);
           showToast("已绑定 API Key 至该账号槽位");
+        } else if (act === "test-gw") {
+          const base = (slot.querySelector(`[data-gw-base="${pid}"]`)?.value || "").trim();
+          const key = (slot.querySelector(`[data-gw-key="${pid}"]`)?.value || "").trim();
+          const proto = slot.querySelector(`[data-gw-proto="${pid}"]`)?.value || "openai";
+          const res = await api(`/api/accounts/${engine}/profiles/${pid}/test-gateway`, {
+            method: "POST",
+            body: JSON.stringify({ mode: "gateway", base_url: base, api_key: key, protocol: proto }),
+          });
+          showToast(res.detail || (res.ok ? "网关连通正常" : "连通失败"), res.ok ? "ok" : "err");
+        } else if (act === "save-gw") {
+          const base = (slot.querySelector(`[data-gw-base="${pid}"]`)?.value || "").trim();
+          const key = (slot.querySelector(`[data-gw-key="${pid}"]`)?.value || "").trim();
+          const proto = slot.querySelector(`[data-gw-proto="${pid}"]`)?.value || "openai";
+          const model = (slot.querySelector(`[data-gw-model="${pid}"]`)?.value || "").trim();
+          if (!base || !key) {
+            showToast("请填写中转网关地址与 API Key", "err");
+            btn.disabled = false;
+            return;
+          }
+          const res = await api(`/api/accounts/${engine}/profiles/${pid}/login`, {
+            method: "POST",
+            body: JSON.stringify({ mode: "gateway", base_url: base, api_key: key, protocol: proto, model }),
+          });
+          if (res.pool) state.accountPools[engine] = res.pool;
+          await loadEngines(true);
+          renderAccountPoolSlot(engine);
+          showToast("已接入 Sub2API / 中转网关（零干扰桌面端，已加入自动切换池）");
         } else if (act === "save-rename") {
           const inp = slot.querySelector(`[data-rename-input="${pid}"]`);
           const lbl = (inp?.value || "").trim();
@@ -1927,8 +1975,8 @@ async function openEngineModal(engine) {
     const info = state.engines[engine] || {};
     const title = isAgy ? "Antigravity 多账号池与无感切换" : "Codex 多账号池与无感切换";
     const summaryLine = isAgy
-      ? `运行状态：<strong>${info.ready ? "在线" : "离线"}</strong> · 共 ${(info.models || []).length} 个模型<div class="muted-text" style="margin-top:4px">说明：Antigravity 与桌面端共用同一 Windows 系统凭据槽，因此主号只读复用本机登录；新增独立备用槽采用官方 <strong>Gemini API Key (BYOK)</strong> 隔离模式，<strong>绝不影响你的 Antigravity 桌面端登录态</strong>。</div>`
-      : `运行状态：<strong>${info.ready ? "在线" : "离线"}</strong> · Provider <code>${escapeHtml(info.provider || "-")}</code> · 共 ${(info.models || []).length} 个模型<div class="muted-text" style="margin-top:4px">独立账号启用 <code>CODEX_HOME</code> + 文件凭据隔离，可同时登录多个 ChatGPT 账号或 API Key，<strong>绝不影响 Codex 桌面端</strong>。</div>`;
+      ? `运行状态：<strong>${info.ready ? "在线" : "离线"}</strong> · 共 ${(info.models || []).length} 个模型<div class="muted-text" style="margin-top:4px">主号与每个辅号均支持 <strong>Google 账号登录 / 官方 API Key / Sub2API 或第三方中转</strong>。提示：直接用 Google 账号登录受 Windows 全局凭据槽限制会同步更新 Antigravity 桌面版；若希望辅号 0 干扰桌面版，可把辅号接入 Sub2API / 中转或 API Key。</div>`
+      : `运行状态：<strong>${info.ready ? "在线" : "离线"}</strong> · Provider <code>${escapeHtml(info.provider || "-")}</code> · 共 ${(info.models || []).length} 个模型<div class="muted-text" style="margin-top:4px">主号与每个辅号均支持 <strong>ChatGPT 账号登录（独立 <code>CODEX_HOME</code> 文件隔离，不影响 Codex 桌面端）/ OpenAI API Key / Sub2API 或第三方中转</strong>。</div>`;
 
     openModal(title, `
       <div class="auth-panel">
@@ -1937,8 +1985,8 @@ async function openEngineModal(engine) {
       <div id="acc-policy-slot" class="acc-policy-card"></div>
       <div id="acc-pool-slot" class="acc-pool-list"></div>
       <div class="acc-add-bar">
-        <input id="acc-new-label" class="auth-input" type="text" placeholder="${isAgy ? "备用槽备注（如：Gemini API 备用）" : "新账号备注（如：ChatGPT Pro #2）"}" />
-        <button id="acc-btn-add" type="button" class="mini-btn">${isAgy ? "+ 添加独立 API 备用槽" : "+ 添加并登录独立账号"}</button>
+        <input id="acc-new-label" class="auth-input" type="text" placeholder="${isAgy ? "新辅号备注（如：Pro 辅号 / Sub2API 中转）" : "新辅号备注（如：ChatGPT 辅号 / Sub2API 中转）"}" />
+        <button id="acc-btn-add" type="button" class="mini-btn">+ 添加新辅号</button>
       </div>
       <div class="auth-row" style="justify-content:space-between;flex-wrap:wrap">
         <div class="auth-row">
@@ -1965,17 +2013,13 @@ async function openEngineModal(engine) {
       try {
         const res = await api(`/api/accounts/${engine}/profiles`, {
           method: "POST",
-          body: JSON.stringify({ label, start_login: !isAgy }),
+          body: JSON.stringify({ label, start_login: false }),
         });
         $("acc-new-label").value = "";
         if (res.pool) state.accountPools[engine] = res.pool;
         renderAccountPoolSlot(engine);
         renderEngineCards();
-        showToast(
-          isAgy
-            ? "已添加独立 Gemini API Key (BYOK) 备用槽，请在上方粘贴 Key 绑定（绝不影响 Antigravity 桌面端）"
-            : (res.login?.message || "已创建独立隔离账号并启动官方登录")
-        );
+        showToast("已添加新辅号槽位，请在卡片中任选「账号登录」「API Key」或「Sub2API / 中转」完成接入");
       } catch (e) {
         showToast(`添加账号失败：${e.message || e}`, "err");
       } finally {

@@ -1679,6 +1679,26 @@ body.light .chat-stage.drag-over::after { background: rgba(255, 255, 255, 0.92);
   gap: 6px;
   margin-top: 2px;
 }
+.acc-gw-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+}
+.acc-gw-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.acc-gw-row .auth-input {
+  flex: 1;
+  min-width: 140px;
+}
 .acc-add-bar {
   display: flex;
   align-items: center;

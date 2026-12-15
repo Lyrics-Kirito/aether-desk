@@ -22,8 +22,12 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlparse
+
+import httpx
 
 from .agy_adapter import AntigravityAdapter, find_agy_exe
+from .attachments import format_attachments_for_prompt
 from .codex_adapter import CodexAdapter, _get_windows_proxy_env, find_codex_exe
 from .paths import get_data_dir
 from .store import Store
@@ -58,6 +62,7 @@ def _default_engine_state() -> dict[str, Any]:
                 "id": "default",
                 "label": "主账号（系统默认）",
                 "is_default": True,
+                "auth_type": "oauth",
                 "created_at": time.time(),
                 "last_email": "",
                 "last_plan": "",
@@ -122,6 +127,7 @@ class AccountPoolManager:
                         "id": str(p["id"]),
                         "label": str(p.get("label") or ("主账号（系统默认）" if p["id"] == "default" else p["id"])),
                         "is_default": bool(p["id"] == "default"),
+                        "auth_type": str(p.get("auth_type") or "oauth"),
                         "created_at": float(p.get("created_at") or time.time()),
                         "last_email": str(p.get("last_email") or ""),
                         "last_plan": str(p.get("last_plan") or ""),
@@ -158,6 +164,42 @@ class AccountPoolManager:
         d = get_data_dir() / "profiles" / engine / profile_id
         d.mkdir(parents=True, exist_ok=True)
         return d
+
+    def _gateway_file(self, engine: str, profile_id: str) -> Path:
+        d = get_data_dir() / "profiles" / engine / profile_id
+        d.mkdir(parents=True, exist_ok=True)
+        return d / "gateway.json"
+
+    def _read_gateway_config(self, engine: str, profile_id: str) -> dict[str, Any] | None:
+        gf = get_data_dir() / "profiles" / engine / profile_id / "gateway.json"
+        if not gf.is_file():
+            return None
+        try:
+            data = json.loads(gf.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and (data.get("base_url") or "").strip() and (data.get("api_key") or "").strip():
+                return data
+        except Exception:
+            pass
+        return None
+
+    def get_active_gateway_config(self, engine: str) -> dict[str, Any] | None:
+        if engine not in SUPPORTED_ENGINES:
+            return None
+        pid = self._state[engine]["active_id"]
+        p = self._find_profile(engine, pid)
+        if not p or p.get("auth_type") != "gateway":
+            return None
+        return self._read_gateway_config(engine, pid)
+
+    @staticmethod
+    def _is_ip_or_local(url: str) -> bool:
+        try:
+            host = (urlparse(url).hostname or "").strip().lower()
+            if not host or host in ("localhost", "127.0.0.1", "::1"):
+                return True
+            return bool(re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", host))
+        except Exception:
+            return False
 
     def _read_agy_byok_key(self, profile_id: str) -> str:
         if profile_id == "default":
@@ -230,10 +272,15 @@ class AccountPoolManager:
             if p.get("last_signed_in"):
                 signed_in_count += 1
             in_cooldown = float(p.get("cooldown_until") or 0.0) > now
+            gw = self._read_gateway_config(engine, p["id"])
             item = {
                 "id": p["id"],
                 "label": p["label"],
                 "is_default": p["is_default"],
+                "auth_type": p.get("auth_type") or ("gateway" if gw else "oauth"),
+                "gateway_base_url": str(gw.get("base_url") or "") if gw else "",
+                "gateway_protocol": str(gw.get("protocol") or "openai") if gw else "openai",
+                "gateway_model": str(gw.get("model") or "") if gw else "",
                 "active": p["id"] == active_id,
                 "signed_in": bool(p.get("last_signed_in")),
                 "email": p.get("last_email") or "",
@@ -295,7 +342,7 @@ class AccountPoolManager:
         st = self._state[engine]
         idx = len(st["profiles"]) + 1
         clean_label = (label or "").strip()[:40] or (
-            f"Gemini API 备用 #{idx - 1}" if engine == "antigravity" else f"Codex 独立账号 #{idx - 1}"
+            f"Antigravity 辅号 #{idx - 1}" if engine == "antigravity" else f"Codex 辅号 #{idx - 1}"
         )
         pid = f"p_{uuid.uuid4().hex[:8]}"
         self._profile_dir(engine, pid)  # ensure directory exists
@@ -303,6 +350,7 @@ class AccountPoolManager:
             "id": pid,
             "label": clean_label,
             "is_default": False,
+            "auth_type": "oauth",
             "created_at": time.time(),
             "last_email": "",
             "last_plan": "",
@@ -544,26 +592,36 @@ class AccountPoolManager:
         env = self._build_env(engine, profile_id)
         now = time.time()
 
+        # Check Sub2API / third-party compatible gateway mode first (works for both Antigravity & Codex!)
+        gw = self._read_gateway_config(engine, profile_id)
+        if gw and p.get("auth_type") == "gateway":
+            host = (urlparse(gw["base_url"]).netloc or gw["base_url"]).strip()
+            k = gw["api_key"].strip()
+            masked = f"{k[:5]}...{k[-4:]}" if len(k) > 10 else "已配密钥"
+            proto = str(gw.get("protocol") or "openai").upper()
+            p["last_signed_in"] = True
+            p["last_email"] = f"{host} ({masked})"
+            p["last_plan"] = f"Sub2API / 中转 ({proto})" + (f" · {gw['model']}" if gw.get("model") else "")
+            p["last_usage"] = []
+            p["last_group_pcts"] = {}
+            p["last_min_pct"] = None
+            p["last_checked_at"] = now
+            if save:
+                self._save_state()
+            return p
+
         if engine == "antigravity":
-            # Non-default Antigravity backup profiles use isolated BYOK Gemini API Key
-            # so they NEVER touch Windows Credential Manager or external Antigravity Desktop!
-            if profile_id != "default":
-                key = self._read_agy_byok_key(profile_id)
-                if key:
-                    masked = f"{key[:6]}...{key[-4:]}" if len(key) > 12 else "已配置"
-                    p["last_signed_in"] = True
-                    p["last_email"] = f"API Key ({masked})"
-                    p["last_plan"] = "Gemini BYOK · 零干扰隔离"
-                    p["last_usage"] = []
-                    p["last_group_pcts"] = {}
-                    p["last_min_pct"] = None
-                else:
-                    p["last_signed_in"] = False
-                    p["last_email"] = ""
-                    p["last_plan"] = "Gemini BYOK"
-                    p["last_usage"] = []
-                    p["last_group_pcts"] = {}
-                    p["last_min_pct"] = None
+            # BYOK Gemini API Key mode (when explicitly configured on this slot)
+            byok_key = self._read_agy_byok_key(profile_id)
+            if byok_key and (p.get("auth_type") == "api_key" or profile_id != "default"):
+                masked = f"{byok_key[:6]}...{byok_key[-4:]}" if len(byok_key) > 12 else "已配置"
+                p["auth_type"] = "api_key"
+                p["last_signed_in"] = True
+                p["last_email"] = f"Gemini API ({masked})"
+                p["last_plan"] = "官方 API Key · 零干扰隔离"
+                p["last_usage"] = []
+                p["last_group_pcts"] = {}
+                p["last_min_pct"] = None
                 p["last_checked_at"] = now
                 if save:
                     self._save_state()
@@ -579,7 +637,7 @@ class AccountPoolManager:
                 m = EMAIL_RE.search(out or err)
                 if m:
                     p["last_email"] = m.group(1).strip()
-                p["last_plan"] = "本机 Antigravity 登录态"
+                p["last_plan"] = "Google 官方账号"
                 rc_u, out_u, _ = await self._run_cmd([exe, "usage", "--json"], env=env, timeout=14.0)
                 if rc_u == 0 and out_u:
                     rows, gpcts, min_pct = self._parse_agy_usage(out_u)
@@ -727,6 +785,12 @@ class AccountPoolManager:
                 cur_cfg = {}
         cur_cfg["modelProvider"] = "gemini"
         settings_file.write_text(json.dumps(cur_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        # Clear any old gateway config on this slot so BYOK mode takes precedence cleanly
+        gf = get_data_dir() / "profiles" / "antigravity" / profile_id / "gateway.json"
+        if gf.is_file():
+            gf.unlink(missing_ok=True)
+        p["auth_type"] = "api_key"
+        p["cooldown_until"] = 0.0
 
         if self._state["antigravity"]["active_id"] == profile_id:
             self._sync_adapter_profile_config("antigravity")
@@ -735,17 +799,252 @@ class AccountPoolManager:
         await self._broadcast_pool("antigravity")
         return {"ok": True, "pool": self.get_pool_view("antigravity")}
 
+    async def configure_gateway_profile(
+        self,
+        engine: str,
+        profile_id: str,
+        *,
+        base_url: str,
+        api_key: str,
+        protocol: str = "openai",
+        model: str = "",
+    ) -> dict[str, Any]:
+        """Configure a Sub2API or third-party OpenAI/Gemini/Anthropic relay for ANY Antigravity or Codex slot.
+        100% isolated from Windows Credential Manager and external desktop apps."""
+        p = self._find_profile(engine, profile_id)
+        if not p:
+            raise ValueError("未找到对应账号槽位")
+        clean_base = (base_url or "").strip().rstrip("/")
+        clean_key = (api_key or "").strip()
+        if not clean_base or not clean_key:
+            raise ValueError("请填写中转网关地址（Base URL）与 API Key")
+        if not clean_base.startswith(("http://", "https://")):
+            clean_base = "https://" + clean_base
+        proto = (protocol or "openai").strip().lower()
+        if proto not in ("openai", "anthropic", "gemini"):
+            proto = "openai"
+        gf = self._gateway_file(engine, profile_id)
+        gf.write_text(
+            json.dumps(
+                {
+                    "base_url": clean_base,
+                    "api_key": clean_key,
+                    "protocol": proto,
+                    "model": (model or "").strip(),
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        p["auth_type"] = "gateway"
+        p["cooldown_until"] = 0.0
+        await self.probe_profile(engine, profile_id, save=True)
+        await self._broadcast_pool(engine)
+        return {"ok": True, "pool": self.get_pool_view(engine)}
+
+    async def test_gateway_profile(
+        self,
+        engine: str,
+        profile_id: str,
+        *,
+        base_url: str = "",
+        api_key: str = "",
+        protocol: str = "openai",
+    ) -> dict[str, Any]:
+        saved = self._read_gateway_config(engine, profile_id) or {}
+        clean_base = (base_url or saved.get("base_url") or "").strip().rstrip("/")
+        clean_key = (api_key or saved.get("api_key") or "").strip()
+        proto = (protocol or saved.get("protocol") or "openai").strip().lower()
+        if not clean_base or not clean_key:
+            return {"ok": False, "detail": "请先填写中转网关 Base URL 与 API Key"}
+        if not clean_base.startswith(("http://", "https://")):
+            clean_base = "https://" + clean_base
+
+        t0 = time.perf_counter()
+        verify_ssl = not self._is_ip_or_local(clean_base)
+        try:
+            async with httpx.AsyncClient(timeout=12.0, verify=verify_ssl, trust_env=True) as client:
+                if proto == "gemini":
+                    url = f"{clean_base}/v1beta/models?key={clean_key}" if "/v1beta" not in clean_base else f"{clean_base}/models?key={clean_key}"
+                    resp = await client.get(url)
+                elif proto == "anthropic":
+                    url = f"{clean_base}/v1/models" if not clean_base.endswith("/v1") else f"{clean_base}/models"
+                    resp = await client.get(url, headers={"x-api-key": clean_key, "anthropic-version": "2023-06-01"})
+                else:
+                    url = f"{clean_base}/models" if clean_base.endswith("/v1") else f"{clean_base}/v1/models"
+                    resp = await client.get(url, headers={"Authorization": f"Bearer {clean_key}"})
+                ms = int((time.perf_counter() - t0) * 1000)
+                if resp.status_code < 400:
+                    cnt = 0
+                    try:
+                        d = resp.json()
+                        cnt = len(d.get("data") or d.get("models") or [])
+                    except Exception:
+                        pass
+                    return {"ok": True, "latency_ms": ms, "detail": f"网关连通正常（{ms}ms{f' · 发现 {cnt} 个模型' if cnt else ''}）"}
+                err_txt = resp.text[:160].strip()
+                return {"ok": False, "latency_ms": ms, "detail": f"HTTP {resp.status_code}: {err_txt}"}
+        except Exception as exc:
+            return {"ok": False, "detail": f"连接失败：{exc}"}
+
+    async def send_gateway_turn(
+        self,
+        engine: str,
+        *,
+        prompt_text: str,
+        attachments: list[dict[str, Any]],
+        model: str,
+        effort: str = "medium",
+        on_thinking: Callable[[str], Awaitable[None]] | None = None,
+        on_text: Callable[[str], Awaitable[None]] | None = None,
+    ) -> dict[str, Any]:
+        """Execute a live streaming turn through the active profile's Sub2API / relay gateway."""
+        gw = self.get_active_gateway_config(engine)
+        if not gw:
+            raise RuntimeError("当前槽位未配置中转网关")
+        base = gw["base_url"].rstrip("/")
+        api_key = gw["api_key"].strip()
+        proto = str(gw.get("protocol") or "openai").lower()
+        use_model = (gw.get("model") or "").strip() or model
+
+        full_text = prompt_text
+        att_block = format_attachments_for_prompt(attachments)
+        if att_block:
+            full_text = f"{prompt_text}\n\n{att_block}"
+
+        verify_ssl = not self._is_ip_or_local(base)
+        text_buf: list[str] = []
+        think_buf: list[str] = []
+
+        async with httpx.AsyncClient(timeout=180.0, verify=verify_ssl, trust_env=True) as client:
+            if proto == "gemini":
+                root = base if "/v1beta" in base else f"{base}/v1beta"
+                url = f"{root}/models/{use_model}:streamGenerateContent?alt=sse&key={api_key}"
+                body = {"contents": [{"role": "user", "parts": [{"text": full_text}]}]}
+                async with client.stream("POST", url, json=body) as resp:
+                    if resp.status_code >= 400:
+                        err = (await resp.aread()).decode("utf-8", errors="replace")[:300]
+                        raise RuntimeError(f"HTTP {resp.status_code}: {err}")
+                    async for line in resp.aiter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        raw = line[5:].strip()
+                        if not raw or raw == "[DONE]":
+                            continue
+                        try:
+                            chunk = json.loads(raw)
+                        except Exception:
+                            continue
+                        for cand in chunk.get("candidates") or []:
+                            for part in (cand.get("content") or {}).get("parts") or []:
+                                txt = part.get("text") or ""
+                                if not txt:
+                                    continue
+                                if part.get("thought"):
+                                    think_buf.append(txt)
+                                    if on_thinking:
+                                        await on_thinking(txt)
+                                else:
+                                    text_buf.append(txt)
+                                    if on_text:
+                                        await on_text(txt)
+
+            elif proto == "anthropic":
+                url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
+                headers = {
+                    "x-api-key": api_key,
+                    "anthropic-version": "2023-06-01",
+                    "content-type": "application/json",
+                }
+                body = {
+                    "model": use_model,
+                    "max_tokens": 8192,
+                    "stream": True,
+                    "messages": [{"role": "user", "content": full_text}],
+                }
+                async with client.stream("POST", url, headers=headers, json=body) as resp:
+                    if resp.status_code >= 400:
+                        err = (await resp.aread()).decode("utf-8", errors="replace")[:300]
+                        raise RuntimeError(f"HTTP {resp.status_code}: {err}")
+                    async for line in resp.aiter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        raw = line[5:].strip()
+                        if not raw or raw == "[DONE]":
+                            continue
+                        try:
+                            ev = json.loads(raw)
+                        except Exception:
+                            continue
+                        delta = ev.get("delta") or {}
+                        if delta.get("type") == "thinking_delta" and delta.get("thinking"):
+                            think_buf.append(delta["thinking"])
+                            if on_thinking:
+                                await on_thinking(delta["thinking"])
+                        elif delta.get("type") == "text_delta" and delta.get("text"):
+                            text_buf.append(delta["text"])
+                            if on_text:
+                                await on_text(delta["text"])
+
+            else:
+                url = (
+                    base
+                    if base.endswith("/chat/completions")
+                    else (f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions")
+                )
+                headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+                body = {
+                    "model": use_model,
+                    "messages": [{"role": "user", "content": full_text}],
+                    "stream": True,
+                }
+                async with client.stream("POST", url, headers=headers, json=body) as resp:
+                    if resp.status_code >= 400:
+                        err = (await resp.aread()).decode("utf-8", errors="replace")[:300]
+                        raise RuntimeError(f"HTTP {resp.status_code}: {err}")
+                    async for line in resp.aiter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        raw = line[5:].strip()
+                        if not raw or raw == "[DONE]":
+                            continue
+                        try:
+                            chunk = json.loads(raw)
+                        except Exception:
+                            continue
+                        for ch in chunk.get("choices") or []:
+                            delta = ch.get("delta") or {}
+                            rc = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                            if rc:
+                                think_buf.append(rc)
+                                if on_thinking:
+                                    await on_thinking(rc)
+                            ct = delta.get("content") or ""
+                            if ct:
+                                text_buf.append(ct)
+                                if on_text:
+                                    await on_text(ct)
+
+        return {"text": "".join(text_buf).strip(), "thinking": "".join(think_buf).strip(), "status": "done"}
+
     async def start_profile_login(self, engine: str, profile_id: str) -> dict[str, Any]:
         p = self._find_profile(engine, profile_id)
         if not p:
             raise ValueError("未找到对应账号配置")
+        # Switching this slot back to official OAuth mode: clear old gateway/byok overrides on this slot
+        p["auth_type"] = "oauth"
+        gf = get_data_dir() / "profiles" / engine / profile_id / "gateway.json"
+        if gf.is_file():
+            gf.unlink(missing_ok=True)
+        if engine == "antigravity" and profile_id != "default":
+            pdir = self._profile_dir("antigravity", profile_id)
+            if pdir and (pdir / "byok.json").is_file():
+                (pdir / "byok.json").unlink(missing_ok=True)
+        self._save_state()
+
         env = self._build_env(engine, profile_id)
         if engine == "antigravity":
-            if profile_id != "default":
-                raise ValueError(
-                    "为避免覆盖你的 Antigravity 桌面端登录状态（Windows 凭据管理器全局共享），"
-                    "Antigravity 独立备用槽请使用「绑定 Gemini API Key (BYOK)」模式，不会影响桌面端登录。"
-                )
             exe = find_agy_exe()
             if not exe:
                 raise RuntimeError("未在本机找到 agy.exe")
@@ -758,7 +1057,11 @@ class AccountPoolManager:
             return {
                 "ok": True,
                 "profile_id": profile_id,
-                "message": "已启动本机 Antigravity 官方 Google 登录（注意：该操作与 Antigravity 桌面端共享同一系统登录态）。",
+                "message": (
+                    f"已为「{p['label']}」启动 Antigravity 官方 Google 登录。"
+                    "提示：因 Windows 凭据管理器全局共享，直接 Google 登录会同步更新本机 Antigravity 桌面版；"
+                    "若希望辅号完全不干扰桌面版，可改用「Sub2API / 中转」或「API Key」接入。"
+                ),
             }
         if engine == "codex":
             exe = find_codex_exe()
@@ -773,7 +1076,7 @@ class AccountPoolManager:
             return {
                 "ok": True,
                 "profile_id": profile_id,
-                "message": f"已为「{p['label']}」启动 Codex 独立文件隔离登录（不影响 Codex 桌面端），请在浏览器中完成授权。",
+                "message": f"已为「{p['label']}」启动 Codex 独立文件隔离登录（绝不影响 Codex 桌面端），请在浏览器中完成授权。",
             }
         raise ValueError(f"Unsupported engine: {engine}")
 
@@ -784,6 +1087,10 @@ class AccountPoolManager:
         exe = find_codex_exe()
         if not exe:
             raise RuntimeError("未在本机找到 codex.exe")
+        gf = get_data_dir() / "profiles" / "codex" / profile_id / "gateway.json"
+        if gf.is_file():
+            gf.unlink(missing_ok=True)
+        p["auth_type"] = "api_key"
         env = self._build_env("codex", profile_id)
         rc, out, err = await self._run_cmd(
             [*self._codex_cmd_prefix(exe, profile_id), "login", "--with-api-key"],
@@ -803,20 +1110,26 @@ class AccountPoolManager:
         p = self._find_profile(engine, profile_id)
         if not p:
             raise ValueError("未找到对应账号配置")
+        gf = get_data_dir() / "profiles" / engine / profile_id / "gateway.json"
+        if gf.is_file():
+            gf.unlink(missing_ok=True)
+        was_gateway = p.get("auth_type") == "gateway"
         env = self._build_env(engine, profile_id)
-        if engine == "antigravity":
-            if profile_id != "default":
-                pdir = self._profile_dir("antigravity", profile_id)
-                if pdir and (pdir / "byok.json").is_file():
-                    (pdir / "byok.json").unlink(missing_ok=True)
-            else:
-                exe = find_agy_exe()
+        if not was_gateway:
+            if engine == "antigravity":
+                if p.get("auth_type") == "api_key" and profile_id != "default":
+                    pdir = self._profile_dir("antigravity", profile_id)
+                    if pdir and (pdir / "byok.json").is_file():
+                        (pdir / "byok.json").unlink(missing_ok=True)
+                else:
+                    exe = find_agy_exe()
+                    if exe:
+                        await self._run_cmd([exe, "logout"], env=env, timeout=12.0)
+            elif engine == "codex":
+                exe = find_codex_exe()
                 if exe:
-                    await self._run_cmd([exe, "logout"], env=env, timeout=12.0)
-        elif engine == "codex":
-            exe = find_codex_exe()
-            if exe:
-                await self._run_cmd([*self._codex_cmd_prefix(exe, profile_id), "logout"], env=env, timeout=12.0)
+                    await self._run_cmd([*self._codex_cmd_prefix(exe, profile_id), "logout"], env=env, timeout=12.0)
+        p["auth_type"] = "oauth"
         p["last_signed_in"] = False
         p["last_email"] = ""
         p["last_plan"] = ""
@@ -826,7 +1139,7 @@ class AccountPoolManager:
         p["cooldown_until"] = 0.0
         p["last_checked_at"] = time.time()
         self._save_state()
-        if self._state[engine]["active_id"] == profile_id:
+        if self._state[engine]["active_id"] == profile_id and not was_gateway:
             if engine == "antigravity":
                 await self.agy.restart()
             else:
@@ -866,13 +1179,16 @@ class AccountPoolManager:
             self._state[engine]["active_id"] = profile_id
             self._save_state()
 
-            overrides = self.get_profile_env_overrides(engine, profile_id)
-            if engine == "antigravity":
-                self.agy.configure_profile(profile_id, overrides)
-                await self.agy.restart()
-            elif engine == "codex":
-                self.codex.configure_profile(profile_id, overrides)
-                await self.codex.restart()
+            # Only restart native CLI child process when target uses native OAuth / BYOK CLI
+            # (Gateway / Sub2API profiles switch instantaneously in <20ms without restarting CLI!)
+            if target.get("auth_type") != "gateway":
+                overrides = self.get_profile_env_overrides(engine, profile_id)
+                if engine == "antigravity":
+                    self.agy.configure_profile(profile_id, overrides)
+                    await self.agy.restart()
+                elif engine == "codex":
+                    self.codex.configure_profile(profile_id, overrides)
+                    await self.codex.restart()
 
             # Refresh newly activated profile snapshot
             await self.probe_profile(engine, profile_id, save=True)

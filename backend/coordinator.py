@@ -190,13 +190,15 @@ class Coordinator:
         if engine == "codex":
             last_seq = int(room["codex_last_seen_seq"])
             need_full_intro = last_seq == 0
-            if not self.codex.is_thread_loaded(room.get("codex_thread_id")):
+            using_gw = bool(self.account_pool and self.account_pool.get_active_gateway_config("codex"))
+            if using_gw or not self.codex.is_thread_loaded(room.get("codex_thread_id")):
                 last_seq = 0
                 need_full_intro = True
         elif engine == "antigravity":
             last_seq = int(room["agy_last_seen_seq"])
             need_full_intro = last_seq == 0
-            if not self.agy.is_session_loaded(room.get("agy_session_id")):
+            using_gw = bool(self.account_pool and self.account_pool.get_active_gateway_config("antigravity"))
+            if using_gw or not self.agy.is_session_loaded(room.get("agy_session_id")):
                 last_seq = 0
                 need_full_intro = True
         else:
@@ -412,7 +414,28 @@ class Coordinator:
         try:
             for _attempt in range(4):
                 try:
-                    if engine == "codex":
+                    gw_active = (
+                        self.account_pool.get_active_gateway_config(engine)
+                        if (self.account_pool and engine in ("codex", "antigravity"))
+                        else None
+                    )
+                    if gw_active is not None:
+                        res = await self.account_pool.send_gateway_turn(
+                            engine,
+                            prompt_text=prompt_text,
+                            attachments=attachments,
+                            model=active_model,
+                            effort="low" if fast_live else (room["codex_effort"] if engine == "codex" else room["agy_effort"]),
+                            on_thinking=on_thinking,
+                            on_text=on_text,
+                        )
+                        final_text = "".join(text_buf).strip() or res.get("text", "")
+                        final_thinking = "".join(thinking_buf).strip() or res.get("thinking", "")
+                        if engine == "codex":
+                            self.store.update_room(room_id, codex_last_seen_seq=latest_seq)
+                        else:
+                            self.store.update_room(room_id, agy_last_seen_seq=latest_seq)
+                    elif engine == "codex":
                         res = await self.codex.send_turn(
                             room_id=room_id,
                             thread_id=room.get("codex_thread_id"),
