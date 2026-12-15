@@ -104,6 +104,8 @@ const state = {
   engines: { codex: null, antigravity: null, claude: null, deepseek: null, doubao: null },
   accountPools: { antigravity: null, codex: null },
   engineModalOpen: null,
+  wslStatus: null,
+  wslPendingLogins: {},
   voiceConfig: { neural_voices: [], default_voices: {}, realtime: null },
   selectedVoices: {
     codex: localStorage.getItem("aether_voice_codex") || "zh-CN-YunxiNeural",
@@ -449,6 +451,21 @@ function handleWsEvent(evt) {
       const pctStr = evt.min_pct != null ? ` · 余 ${evt.min_pct}%` : "";
       showToast(`✅ ${name} 账号「${evt.label || evt.profile_id}」登录成功${pctStr}`);
       loadEngines(true);
+      break;
+    }
+    case "wsl_sandbox_progress": {
+      const prevStage = state.wslStatus?.init?.stage || "";
+      state.wslStatus = { ...(state.wslStatus || {}), ...(evt.status || {}) };
+      if (state.engineModalOpen === "antigravity") {
+        renderWslSandboxBanner();
+      }
+      const st = state.wslStatus?.init?.stage || "";
+      if (st === "ready" && prevStage !== "ready") {
+        showToast("✅ WSL 2 独立原生隔离环境已就绪，现在可为辅号点击「独立登录 (WSL2)」！", 4200);
+        if (state.engineModalOpen === "antigravity") renderAccountPoolSlot("antigravity");
+      } else if (st === "error" && state.wslStatus?.init?.error) {
+        showToast(`WSL 2 初始化失败：${state.wslStatus.init.error}`, 4500);
+      }
       break;
     }
     case "workspace_diff":
@@ -1730,6 +1747,102 @@ function _formatUsageSummary(engine, prof) {
   return rows.map((r) => `<span>${escapeHtml(r.window || r.group)}: ${escapeHtml(r.remaining)}</span>`).join("");
 }
 
+function renderWslSandboxBanner() {
+  const box = $("acc-wsl-slot");
+  if (!box) return;
+  const st = state.wslStatus;
+  if (!st) {
+    box.innerHTML = `<div class="acc-wsl-head"><div class="acc-wsl-title"><span>🔒 WSL 2 原生多号隔离沙盒</span><span class="acc-badge">检测中…</span></div></div>`;
+    return;
+  }
+  const init = st.init || {};
+  const isRunning = !!init.running;
+  const isReady = !!st.sandbox_ready && !isRunning;
+  const wslOk = !!st.wsl_available;
+
+  let badgeHtml = `<span class="acc-badge">未初始化</span>`;
+  if (isRunning) badgeHtml = `<span class="acc-badge ready">初始化中 ${Number(init.pct || 0)}%</span>`;
+  else if (isReady) badgeHtml = `<span class="acc-badge active">已就绪 · Linux agy ${escapeHtml(st.agy_version || "")}</span>`;
+  else if (!wslOk) badgeHtml = `<span class="acc-badge warn">未启用 WSL 2</span>`;
+
+  let descHtml = "";
+  if (isRunning) {
+    descHtml = `<div class="muted-text">${escapeHtml(init.detail || "正在自动部署轻量 WSL 2 沙盒与官方 Linux agy…")}</div>
+      <div class="acc-wsl-prog-track"><div class="acc-wsl-prog-fill" style="width:${Math.max(4, Math.min(100, Number(init.pct || 5)))}%"></div></div>`;
+  } else if (isReady) {
+    const mbTxt = st.disk_mb ? ` · 占用 ${st.disk_mb} MB` : "";
+    const proxyTxt = st.proxy_detected ? " · 已自动桥接本机代理" : "";
+    descHtml = `<div class="muted-text">支持无限个官方 Pro 账号在独立 Linux 密钥环中永久常驻、互不串号、绝不影响本机 Windows 桌面版${mbTxt}${proxyTxt}。在下方任意辅号点「🔒 独立登录 (WSL2)」即可绑定。</div>`;
+  } else if (wslOk) {
+    descHtml = `<div class="muted-text">${init.error ? `<span style="color:#ef4444">${escapeHtml(init.error)}</span> · ` : ""}已检测到本机已开启 WSL 2！点击右侧按钮全自动部署精简沙盒与官方 Linux agy（保存在星屿数据目录，不占 C 盘）。</div>`;
+  } else {
+    descHtml = `<div class="muted-text">${escapeHtml(st.hint || "本机尚未启用 WSL 2。点击右侧「一键启用 WSL 2」，按系统提示重启电脑一次后即可一键部署多号原生隔离。")}</div>`;
+  }
+
+  let actionsHtml = "";
+  if (isRunning) {
+    actionsHtml = `<button type="button" class="mini-btn ghost" disabled>自动部署中…</button>`;
+  } else if (isReady) {
+    actionsHtml = `<button type="button" id="wsl-btn-recheck" class="mini-btn ghost">重新检测</button>`;
+  } else if (wslOk) {
+    actionsHtml = `<button type="button" id="wsl-btn-init" class="mini-btn">一键初始化隔离环境</button>`;
+  } else {
+    actionsHtml = `<button type="button" id="wsl-btn-enable" class="mini-btn">一键启用 WSL 2</button>
+      <button type="button" id="wsl-btn-recheck" class="mini-btn ghost">重新检测</button>`;
+  }
+
+  box.innerHTML = `
+    <div class="acc-wsl-head">
+      <div class="acc-wsl-title"><span>🔒 WSL 2 原生多号隔离沙盒</span>${badgeHtml}</div>
+      <div class="acc-wsl-actions">${actionsHtml}</div>
+    </div>
+    ${descHtml}
+  `;
+
+  const btnInit = $("wsl-btn-init");
+  if (btnInit) {
+    btnInit.onclick = async () => {
+      btnInit.disabled = true;
+      try {
+        state.wslStatus = await api("/api/wsl/init", { method: "POST" });
+        renderWslSandboxBanner();
+        showToast("已开始一键部署 WSL 2 隔离沙盒与官方 Linux agy，请稍候…");
+      } catch (e) {
+        showToast(`启动初始化失败：${e.message || e}`, 4200);
+        btnInit.disabled = false;
+      }
+    };
+  }
+  const btnEnable = $("wsl-btn-enable");
+  if (btnEnable) {
+    btnEnable.onclick = async () => {
+      btnEnable.disabled = true;
+      try {
+        const res = await api("/api/wsl/enable", { method: "POST" });
+        showToast(res.message || "已调起 Windows 官方 WSL 2 启用程序", 5500);
+      } catch (e) {
+        showToast(`启用失败：${e.message || e}`, 4500);
+      } finally {
+        btnEnable.disabled = false;
+      }
+    };
+  }
+  const btnRecheck = $("wsl-btn-recheck");
+  if (btnRecheck) {
+    btnRecheck.onclick = async () => {
+      btnRecheck.disabled = true;
+      try {
+        state.wslStatus = await api("/api/wsl/status?force=true");
+        renderWslSandboxBanner();
+      } catch (e) {
+        showToast(`检测失败：${e.message || e}`);
+      } finally {
+        btnRecheck.disabled = false;
+      }
+    };
+  }
+}
+
 function renderAccountPoolSlot(engine) {
   const slot = $("acc-pool-slot");
   if (!slot) return;
@@ -1841,6 +1954,7 @@ function renderAccountPoolSlot(engine) {
     const isAgyBackup = isAgy && !p.is_default;
     const authTagMap = {
       oauth: isAgy ? "Google 账号" : "ChatGPT 账号",
+      wsl_oauth: "WSL2 独立隔离",
       api_key: "API Key",
       gateway: "Sub2API / 中转",
     };
@@ -1851,7 +1965,7 @@ function renderAccountPoolSlot(engine) {
       subParts.push(
         p.is_default
           ? (isAgy ? "本机默认 Antigravity 账号（也可切为 Sub2API/中转）" : "本机默认 Codex 配置（支持账号 / API Key / Sub2API）")
-          : (isAgy ? "支持 Google 账号登录 / Gemini API Key / Sub2API 中转三种方式" : "支持独立 ChatGPT 账号 / OpenAI API Key / Sub2API 中转三种方式")
+          : (isAgy ? "推荐点击「🔒 独立登录 (WSL2)」零干扰常驻 Pro 账号；也支持 Google / API Key / Sub2API 中转" : "支持独立 ChatGPT 账号 / OpenAI API Key / Sub2API 中转三种方式")
       );
     }
     const balBadge = p.balance != null
@@ -1872,9 +1986,12 @@ function renderAccountPoolSlot(engine) {
       `
       : "";
     const gwProto = p.gateway_protocol || "openai";
-    const logoutWarn = isAgy && p.is_default && p.auth_type === "oauth"
-      ? "注意：该槽位与本机 Antigravity 桌面版共享 Windows 凭据，退出会同步登出桌面版！"
-      : "退出后将清除该槽位已保存的登录态（不影响其他账号槽位）。";
+    const pendingWsl = isAgyBackup ? state.wslPendingLogins[p.id] : null;
+    const logoutWarn = p.auth_type === "wsl_oauth"
+      ? "该槽位运行在独立 WSL 2 沙盒中，退出仅清除该槽位登录态，绝不影响 Windows 桌面版或其他槽位。"
+      : (isAgy && p.is_default && p.auth_type === "oauth"
+        ? "注意：该槽位与本机 Antigravity 桌面版共享 Windows 凭据，退出会同步登出桌面版！"
+        : "退出后将清除该槽位已保存的登录态（不影响其他账号槽位）。");
     return `
       <div class="acc-card ${p.active ? "active" : ""}" data-prof-id="${escapeHtml(p.id)}">
         <div class="acc-card-head">
@@ -1890,6 +2007,7 @@ function renderAccountPoolSlot(engine) {
         <div class="acc-card-actions">
           ${!p.active && p.signed_in ? `<button type="button" class="mini-btn" data-acc-act="switch" data-pid="${escapeHtml(p.id)}">⚡ 立即无缝切换</button>` : ""}
           ${!p.is_primary ? `<button type="button" class="mini-btn ghost" data-acc-act="set-primary" data-pid="${escapeHtml(p.id)}" title="设为默认主账号（自动切换时余量相同优先使用）">★ 设为主账号</button>` : ""}
+          ${isAgyBackup ? `<button type="button" class="mini-btn wsl-accent" data-acc-act="wsl-login" data-pid="${escapeHtml(p.id)}" title="在独立 WSL 2 Linux 沙盒中运行官方 agy 登录，永久常驻、绝不覆盖桌面端">🔒 独立登录 (WSL2)</button>` : ""}
           <button type="button" class="mini-btn ghost" data-acc-act="login" data-pid="${escapeHtml(p.id)}" title="${isAgy ? "官方 Google 登录（提示：会同步更新本机 Antigravity 桌面端）" : "官方 ChatGPT 独立文件隔离登录（不影响 Codex 桌面端）"}">${isAgy ? "Google 登录" : "ChatGPT 登录"}</button>
           ${(!isAgy || isAgyBackup) ? `<button type="button" class="mini-btn ghost" data-acc-act="toggle-key" data-pid="${escapeHtml(p.id)}">API Key</button>` : ""}
           <button type="button" class="mini-btn ghost" data-acc-act="toggle-gw" data-pid="${escapeHtml(p.id)}">Sub2API / 中转</button>
@@ -1897,6 +2015,18 @@ function renderAccountPoolSlot(engine) {
           ${p.signed_in ? `<button type="button" class="mini-btn ghost" data-acc-act="confirm-logout" data-pid="${escapeHtml(p.id)}">退出</button>` : ""}
           ${!p.is_default ? `<button type="button" class="mini-btn ghost" data-acc-act="confirm-delete" data-pid="${escapeHtml(p.id)}">删除</button>` : ""}
         </div>
+        ${isAgyBackup ? `
+        <div class="acc-wsl-login-box ${pendingWsl ? "" : "hidden"}" data-wsl-login-box="${escapeHtml(p.id)}">
+          <div class="muted-text" style="color:var(--text-primary)">🔒 已在浏览器打开官方 Google 授权页。完成授权后，请将页面给出的<strong>授权码</strong>（或完整回调链接）粘贴至下方：</div>
+          <div class="acc-inline-row">
+            <input class="auth-input" type="text" data-wsl-code="${escapeHtml(p.id)}" placeholder="粘贴 Google 授权码或回调链接 (https://antigravity.google/oauth-callback?...)" />
+            <button type="button" class="mini-btn" data-acc-act="wsl-submit" data-pid="${escapeHtml(p.id)}">确认完成登录</button>
+          </div>
+          <div class="acc-gw-row">
+            <button type="button" class="mini-btn ghost" data-acc-act="wsl-reopen" data-pid="${escapeHtml(p.id)}">重新打开授权页</button>
+            <button type="button" class="mini-btn ghost" data-acc-act="wsl-cancel" data-pid="${escapeHtml(p.id)}">取消</button>
+          </div>
+        </div>` : ""}
         <div class="acc-confirm-box hidden" data-confirm-logout-box="${escapeHtml(p.id)}">
           <div class="acc-confirm-text">⚠️ 确认退出账号「<strong>${escapeHtml(p.label)}</strong>」？${logoutWarn}</div>
           <div class="acc-confirm-btns">
@@ -1999,6 +2129,62 @@ function renderAccountPoolSlot(engine) {
           renderAccountPoolSlot(engine);
           renderEngineCards();
           showToast("已设为主账号（自动择优时余量相同将优先使用）");
+        } else if (act === "wsl-login") {
+          let wst = state.wslStatus;
+          if (!wst || !wst.sandbox_ready) {
+            wst = await api("/api/wsl/status?force=true");
+            state.wslStatus = wst;
+            renderWslSandboxBanner();
+          }
+          if (!wst.wsl_available) {
+            showToast("本机尚未启用 WSL 2，请先点击上方「一键启用 WSL 2」并在系统提示后重启电脑", 4500);
+            $("acc-wsl-slot")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+            return;
+          }
+          if (!wst.sandbox_ready) {
+            if (!wst.init?.running) {
+              state.wslStatus = await api("/api/wsl/init", { method: "POST" });
+              renderWslSandboxBanner();
+            }
+            showToast("正在自动初始化 WSL 2 隔离沙盒，待上方进度条达到 100% 后再次点击「独立登录 (WSL2)」即可", 4800);
+            $("acc-wsl-slot")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+            return;
+          }
+          showToast("正在独立 WSL 2 沙盒中启动官方 Google 登录…");
+          const res = await api(`/api/accounts/antigravity/profiles/${pid}/wsl-login/start`, { method: "POST" });
+          state.wslPendingLogins[pid] = { auth_url: res.auth_url };
+          renderAccountPoolSlot(engine);
+          slot.querySelector(`[data-wsl-code="${pid}"]`)?.focus();
+          showToast(res.message || "请在浏览器授权后将授权码粘贴到卡片输入框", 5000);
+        } else if (act === "wsl-reopen") {
+          const pend = state.wslPendingLogins[pid];
+          if (pend?.auth_url) {
+            await api(`/api/accounts/antigravity/profiles/${pid}/wsl-login/reopen`, { method: "POST" });
+            showToast("已在系统浏览器中重新打开 Google 官方授权页");
+          } else {
+            showToast("请重新点击「🔒 独立登录 (WSL2)」获取新授权链接");
+          }
+        } else if (act === "wsl-cancel") {
+          delete state.wslPendingLogins[pid];
+          await api(`/api/accounts/antigravity/profiles/${pid}/wsl-login/cancel`, { method: "POST" }).catch(() => {});
+          renderAccountPoolSlot(engine);
+        } else if (act === "wsl-submit") {
+          const inp = slot.querySelector(`[data-wsl-code="${pid}"]`);
+          const code = (inp?.value || "").trim();
+          if (!code) {
+            showToast("请先粘贴浏览器回调页的授权码或完整回调 URL");
+            return;
+          }
+          showToast("正在校验 Google OAuth 授权并写入独立密钥环…");
+          const res = await api(`/api/accounts/antigravity/profiles/${pid}/wsl-login/submit`, {
+            method: "POST",
+            body: JSON.stringify({ code }),
+          });
+          delete state.wslPendingLogins[pid];
+          if (res.pool) state.accountPools[engine] = res.pool;
+          await loadEngines(true);
+          renderAccountPoolSlot(engine);
+          showToast(`✅ WSL 2 独立账号${res.email ? `（${res.email}）` : ""}登录成功并已永久保存！`, 4200);
         } else if (act === "login") {
           const res = await api(`/api/accounts/${engine}/profiles/${pid}/login`, {
             method: "POST",
@@ -2084,17 +2270,18 @@ async function openEngineModal(engine) {
     const info = state.engines[engine] || {};
     const title = isAgy ? "Antigravity 多账号池与无感切换" : "Codex 多账号池与无感切换";
     const summaryLine = isAgy
-      ? `运行状态：<strong>${info.ready ? "在线" : "离线"}</strong> · 共 ${(info.models || []).length} 个模型<div class="muted-text" style="margin-top:4px">主号与每个辅号均支持 <strong>Google 账号登录 / 官方 API Key / Sub2API 或第三方中转</strong>。提示：直接用 Google 账号登录受 Windows 全局凭据槽限制会同步更新 Antigravity 桌面版；若希望辅号 0 干扰桌面版，可把辅号接入 Sub2API / 中转或 API Key。</div>`
+      ? `运行状态：<strong>${info.ready ? "在线" : "离线"}</strong> · 共 ${(info.models || []).length} 个模型<div class="muted-text" style="margin-top:4px">主号复用本机官方登录；每个辅号支持 <strong>WSL 2 官方原生独立隔离（无限多 Pro 号永久常驻、零干扰桌面版）/ Google 账号登录 / 官方 API Key / Sub2API 或第三方中转</strong>。</div>`
       : `运行状态：<strong>${info.ready ? "在线" : "离线"}</strong> · Provider <code>${escapeHtml(info.provider || "-")}</code> · 共 ${(info.models || []).length} 个模型<div class="muted-text" style="margin-top:4px">主号与每个辅号均支持 <strong>ChatGPT 账号登录（独立 <code>CODEX_HOME</code> 文件隔离，不影响 Codex 桌面端）/ OpenAI API Key / Sub2API 或第三方中转</strong>。</div>`;
 
     openModal(title, `
       <div class="auth-panel">
         <div>${summaryLine}</div>
       </div>
+      ${isAgy ? `<div id="acc-wsl-slot" class="acc-wsl-card"></div>` : ""}
       <div id="acc-policy-slot" class="acc-policy-card"></div>
       <div id="acc-pool-slot" class="acc-pool-list"></div>
       <div class="acc-add-bar">
-        <input id="acc-new-label" class="auth-input" type="text" placeholder="${isAgy ? "新辅号备注（如：Pro 辅号 / Sub2API 中转）" : "新辅号备注（如：ChatGPT 辅号 / Sub2API 中转）"}" />
+        <input id="acc-new-label" class="auth-input" type="text" placeholder="${isAgy ? "新辅号备注（如：Pro 辅号 2 / WSL2 独立号 / Sub2API）" : "新辅号备注（如：ChatGPT 辅号 / Sub2API 中转）"}" />
         <button id="acc-btn-add" type="button" class="mini-btn">+ 添加新辅号</button>
       </div>
       <div class="auth-row" style="justify-content:space-between;flex-wrap:wrap">
@@ -2107,6 +2294,16 @@ async function openEngineModal(engine) {
         </div>
       </div>
     `);
+
+    if (isAgy) {
+      renderWslSandboxBanner();
+      api("/api/wsl/status")
+        .then((st) => {
+          state.wslStatus = st;
+          if (state.engineModalOpen === "antigravity") renderWslSandboxBanner();
+        })
+        .catch(() => {});
+    }
 
     if (!state.accountPools[engine]) {
       try {

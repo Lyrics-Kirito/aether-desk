@@ -132,7 +132,12 @@ async def _warmup() -> None:
 
 @app.on_event("shutdown")
 async def on_shutdown() -> None:
-    await asyncio.gather(codex.stop(), agy.stop(), return_exceptions=True)
+    await asyncio.gather(
+        codex.stop(),
+        agy.stop(),
+        account_pool.wsl_mgr.shutdown(),
+        return_exceptions=True,
+    )
 
 
 # ---------- WebSocket ----------
@@ -376,6 +381,8 @@ async def login_account_profile(engine: str, profile_id: str, req: ProfileLoginR
             if engine == "antigravity":
                 return await account_pool.login_agy_profile_api_key(profile_id, req.api_key or "")
             return await account_pool.login_codex_profile_api_key(profile_id, req.api_key or "")
+        if req.mode == "wsl_oauth" and engine == "antigravity":
+            return await account_pool.start_agy_wsl_login(profile_id)
         return await account_pool.start_profile_login(engine, profile_id)
     except Exception as exc:
         raise HTTPException(400, str(exc))
@@ -420,6 +427,65 @@ async def delete_account_profile(engine: str, profile_id: str) -> dict[str, Any]
         raise HTTPException(404, f"Unsupported engine: {engine}")
     try:
         return await account_pool.delete_profile(engine, profile_id)
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+
+
+# ---------- WSL 2 Isolated Native Antigravity Sandbox ----------
+
+class WslCodeSubmitRequest(BaseModel):
+    code: str
+
+
+@app.get("/api/wsl/status")
+async def get_wsl_sandbox_status(force: bool = False) -> dict[str, Any]:
+    return await account_pool.wsl_mgr.get_status(force=force)
+
+
+@app.post("/api/wsl/enable")
+async def enable_wsl_feature() -> dict[str, Any]:
+    try:
+        return account_pool.wsl_mgr.trigger_enable_wsl()
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/wsl/init")
+async def init_wsl_sandbox() -> dict[str, Any]:
+    try:
+        return await account_pool.wsl_mgr.start_init_sandbox()
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/accounts/antigravity/profiles/{profile_id}/wsl-login/start")
+async def start_agy_wsl_login(profile_id: str) -> dict[str, Any]:
+    try:
+        return await account_pool.start_agy_wsl_login(profile_id)
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/accounts/antigravity/profiles/{profile_id}/wsl-login/submit")
+async def submit_agy_wsl_login(profile_id: str, req: WslCodeSubmitRequest) -> dict[str, Any]:
+    try:
+        return await account_pool.submit_agy_wsl_login(profile_id, req.code)
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/accounts/antigravity/profiles/{profile_id}/wsl-login/reopen")
+async def reopen_agy_wsl_login(profile_id: str) -> dict[str, Any]:
+    try:
+        return account_pool.wsl_mgr.reopen_oauth_url(profile_id)
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/accounts/antigravity/profiles/{profile_id}/wsl-login/cancel")
+async def cancel_agy_wsl_login(profile_id: str) -> dict[str, Any]:
+    try:
+        return await account_pool.cancel_agy_wsl_login(profile_id)
     except Exception as exc:
         raise HTTPException(400, str(exc))
 

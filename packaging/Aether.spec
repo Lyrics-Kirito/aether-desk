@@ -42,6 +42,7 @@ hiddenimports = [
     "backend.version",
     "backend.updater",
     "backend.account_pool",
+    "backend.wsl_agy",
     "backend.attachments",
     "backend.codex_adapter",
     "backend.agy_adapter",

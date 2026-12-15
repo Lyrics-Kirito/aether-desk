@@ -6,7 +6,7 @@
 ; - Full Chinese install & uninstall wizard (Windows Apps & Features + Start Menu uninstall entry)
 
 #define MyAppName "星屿 · Aether"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.1.1"
 #define MyAppPublisher "Aether StarIsle"
 #define MyAppExeName "Aether.exe"
 #define MyAppGuid "{8E92D6F4-A7B1-4C5E-9A2B-1F4D8C7E2026}"
@@ -292,7 +292,8 @@ begin
       Exit;
     end;
 
-    // Step 1: Safely migrate user data & workspace before uninstalling old copy
+    // Step 1: Safely terminate WSL sandbox (if any) & migrate user data before uninstalling old copy
+    Exec(ExpandConstant('{sys}\wsl.exe'), '--terminate Aether-Sandbox', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     ForceDirectories(TargetDir);
     if DirExists(AddBackslash(OldDir) + 'data') then
       CopyDirRecursive(AddBackslash(OldDir) + 'data', AddBackslash(TargetDir) + 'data');
@@ -336,6 +337,7 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   AppDir, DataDir, WsDir, LegacyDir: String;
   RemoveData: Boolean;
+  WslRc: Integer;
 begin
   if CurUninstallStep = usPostUninstall then
   begin
@@ -374,6 +376,7 @@ begin
 
       if RemoveData then
       begin
+        Exec(ExpandConstant('{sys}\wsl.exe'), '--unregister Aether-Sandbox', '', SW_HIDE, ewWaitUntilTerminated, WslRc);
         if DirExists(DataDir) then
           DelTree(DataDir, True, True, True);
         if DirExists(WsDir) then
@@ -391,6 +394,7 @@ begin
     end;
   end;
 end;
+
 
 
 

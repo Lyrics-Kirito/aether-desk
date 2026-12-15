@@ -31,6 +31,7 @@ from .attachments import format_attachments_for_prompt
 from .codex_adapter import CodexAdapter, _get_windows_proxy_env, find_codex_exe
 from .paths import get_data_dir
 from .store import Store
+from .wsl_agy import WslAgyManager
 
 BroadcastFn = Callable[[dict[str, Any]], Awaitable[None]]
 
@@ -69,6 +70,7 @@ def _default_engine_state() -> dict[str, Any]:
                 "label": "主账号（系统默认）",
                 "is_default": True,
                 "auth_type": "oauth",
+                "wsl_user": "",
                 "created_at": time.time(),
                 "last_email": "",
                 "last_plan": "",
@@ -97,11 +99,14 @@ class AccountPoolManager:
         agy: AntigravityAdapter,
         codex: CodexAdapter,
         broadcast: BroadcastFn,
+        wsl_mgr: WslAgyManager | None = None,
     ) -> None:
         self.store = store
         self.agy = agy
         self.codex = codex
         self.broadcast = broadcast
+        self.wsl_mgr = wsl_mgr or WslAgyManager(broadcast)
+        self.agy.set_wsl_manager(self.wsl_mgr)
         self._locks: dict[str, asyncio.Lock] = {
             "antigravity": asyncio.Lock(),
             "codex": asyncio.Lock(),
@@ -139,6 +144,7 @@ class AccountPoolManager:
                         "label": str(p.get("label") or ("主账号（系统默认）" if p["id"] == "default" else p["id"])),
                         "is_default": bool(p["id"] == "default"),
                         "auth_type": str(p.get("auth_type") or "oauth"),
+                        "wsl_user": str(p.get("wsl_user") or ""),
                         "created_at": float(p.get("created_at") or time.time()),
                         "last_email": str(p.get("last_email") or ""),
                         "last_plan": str(p.get("last_plan") or ""),
@@ -282,7 +288,13 @@ class AccountPoolManager:
         active_id = self._state[engine]["active_id"]
         overrides = self.get_profile_env_overrides(engine, active_id)
         if engine == "antigravity":
-            self.agy.configure_profile(active_id, overrides)
+            p = self._find_profile("antigravity", active_id)
+            wsl_user = (
+                str(p.get("wsl_user") or "").strip()
+                if (p and p.get("auth_type") == "wsl_oauth")
+                else ""
+            ) or None
+            self.agy.configure_profile(active_id, overrides, wsl_user=wsl_user)
         elif engine == "codex":
             self.codex.configure_profile(active_id, overrides)
 
@@ -324,6 +336,7 @@ class AccountPoolManager:
                 "is_default": p["is_default"],
                 "is_primary": p["id"] == primary_id,
                 "auth_type": p.get("auth_type") or ("gateway" if gw else "oauth"),
+                "wsl_user": str(p.get("wsl_user") or ""),
                 "gateway_base_url": str(gw.get("base_url") or "") if gw else "",
                 "gateway_protocol": str(gw.get("protocol") or "openai") if gw else "openai",
                 "gateway_model": str(gw.get("model") or "") if gw else "",
@@ -440,6 +453,7 @@ class AccountPoolManager:
             "label": clean_label,
             "is_default": False,
             "auth_type": "oauth",
+            "wsl_user": "",
             "created_at": time.time(),
             "last_email": "",
             "last_plan": "",
@@ -485,10 +499,18 @@ class AccountPoolManager:
             if fallback_id == profile_id:
                 fallback_id = "default"
             await self.switch_profile(engine, fallback_id, reason="deleted_active")
+        wsl_user_to_del = str(p.get("wsl_user") or "").strip()
         self._state[engine]["profiles"] = [
             x for x in self._state[engine]["profiles"] if x["id"] != profile_id
         ]
         self._save_state()
+        if engine == "antigravity":
+            await self.wsl_mgr.cancel_oauth_login(profile_id)
+            if wsl_user_to_del:
+                try:
+                    await self.wsl_mgr.delete_user(wsl_user_to_del)
+                except Exception:
+                    pass
         pdir = get_data_dir() / "profiles" / engine / profile_id
         if pdir.exists():
             try:
@@ -855,6 +877,52 @@ class AccountPoolManager:
             return p
 
         if engine == "antigravity":
+            # WSL 2 isolated official Google OAuth slot (100% isolated from Windows Credential Manager & Desktop!)
+            if p.get("auth_type") == "wsl_oauth" and p.get("wsl_user"):
+                wsl_user = str(p["wsl_user"]).strip()
+                wsl_st = await self.wsl_mgr.get_status(force=False)
+                if not wsl_st.get("sandbox_ready"):
+                    p["last_signed_in"] = False
+                    p["last_plan"] = "WSL 2 沙盒未就绪"
+                    p["last_checked_at"] = now
+                    if save:
+                        self._save_state()
+                    return p
+                rc, out, err = await self.wsl_mgr.run_agy_cli(wsl_user, ["login", "--status"], timeout=14.0)
+                signed_in = rc == 0 and "signed in" in (out + " " + err).lower()
+                p["last_signed_in"] = signed_in
+                if signed_in:
+                    m = EMAIL_RE.search(out or err)
+                    if m:
+                        p["last_email"] = m.group(1).strip()
+                    p["last_plan"] = "Google 官方账号 · WSL 2 独立隔离"
+                    rc_u, out_u, _ = await self.wsl_mgr.run_agy_cli(wsl_user, ["usage", "--json"], timeout=18.0)
+                    if rc_u == 0 and out_u:
+                        rows, gpcts, gbuckets, min_pct, short_pct, weekly_pct = self._parse_agy_usage(out_u)
+                        p["last_usage"] = rows
+                        p["last_group_pcts"] = gpcts
+                        p["last_group_buckets"] = gbuckets
+                        p["last_min_pct"] = min_pct
+                        p["last_short_pct"] = short_pct
+                        p["last_weekly_pct"] = weekly_pct
+                        p["last_balance"] = None
+                        if self._evaluate_profile_health(engine, p)["healthy"]:
+                            p["cooldown_until"] = 0.0
+                else:
+                    p["last_email"] = ""
+                    p["last_plan"] = "WSL 2 独立隔离（未登录）"
+                    p["last_usage"] = []
+                    p["last_group_pcts"] = {}
+                    p["last_group_buckets"] = {}
+                    p["last_min_pct"] = None
+                    p["last_short_pct"] = None
+                    p["last_weekly_pct"] = None
+                    p["last_balance"] = None
+                p["last_checked_at"] = now
+                if save:
+                    self._save_state()
+                return p
+
             # BYOK Gemini API Key mode (when explicitly configured on this slot)
             byok_key = self._read_agy_byok_key(profile_id)
             if byok_key and (p.get("auth_type") == "api_key" or profile_id != "default"):
@@ -1020,6 +1088,64 @@ class AccountPoolManager:
             pass
         except Exception:
             pass
+
+    async def start_agy_wsl_login(self, profile_id: str) -> dict[str, Any]:
+        """Start official Google OAuth login inside an isolated WSL 2 Linux user for this Antigravity slot.
+        NEVER touches Windows Credential Manager or external Antigravity Desktop."""
+        if profile_id == "default":
+            raise ValueError("默认主槽位直接复用本机 Windows 桌面版；请先点击「+ 添加新辅号」创建独立槽位后再用 WSL 2 独立登录。")
+        p = self._find_profile("antigravity", profile_id)
+        if not p:
+            raise ValueError("未找到对应账号槽位")
+        return await self.wsl_mgr.start_oauth_login(profile_id)
+
+    async def submit_agy_wsl_login(self, profile_id: str, code: str) -> dict[str, Any]:
+        """Finish official WSL 2 Google OAuth login by submitting the pasted authorization code/URL."""
+        p = self._find_profile("antigravity", profile_id)
+        if not p:
+            raise ValueError("未找到对应账号槽位")
+        res = await self.wsl_mgr.submit_oauth_code(profile_id, code)
+        # Clear any old gateway / BYOK overrides on this slot
+        gf = get_data_dir() / "profiles" / "antigravity" / profile_id / "gateway.json"
+        if gf.is_file():
+            gf.unlink(missing_ok=True)
+        pdir = self._profile_dir("antigravity", profile_id)
+        if pdir and (pdir / "byok.json").is_file():
+            (pdir / "byok.json").unlink(missing_ok=True)
+
+        p["auth_type"] = "wsl_oauth"
+        p["wsl_user"] = res["wsl_user"]
+        p["cooldown_until"] = 0.0
+        self._save_state()
+
+        await self.probe_profile("antigravity", profile_id, save=True)
+        if self._state["antigravity"]["active_id"] == profile_id:
+            self._sync_adapter_profile_config("antigravity")
+            await self.agy.restart()
+        pool = self.get_pool_view("antigravity")
+        await self._broadcast_pool("antigravity")
+        if p.get("last_signed_in"):
+            await self.broadcast(
+                {
+                    "type": "account_login_completed",
+                    "engine": "antigravity",
+                    "profile_id": profile_id,
+                    "label": p["label"],
+                    "email": p.get("last_email") or "",
+                    "min_pct": p.get("last_min_pct"),
+                }
+            )
+        return {
+            "ok": True,
+            "profile_id": profile_id,
+            "email": p.get("last_email") or "",
+            "min_pct": p.get("last_min_pct"),
+            "pool": pool,
+        }
+
+    async def cancel_agy_wsl_login(self, profile_id: str) -> dict[str, Any]:
+        await self.wsl_mgr.cancel_oauth_login(profile_id)
+        return {"ok": True}
 
     async def login_agy_profile_api_key(self, profile_id: str, api_key: str) -> dict[str, Any]:
         """Configure an isolated BYOK Gemini API Key backup slot for Antigravity.
@@ -1379,10 +1505,17 @@ class AccountPoolManager:
         if gf.is_file():
             gf.unlink(missing_ok=True)
         was_gateway = p.get("auth_type") == "gateway"
+        was_wsl = p.get("auth_type") == "wsl_oauth"
         env = self._build_env(engine, profile_id)
         if not was_gateway:
             if engine == "antigravity":
-                if p.get("auth_type") == "api_key" and profile_id != "default":
+                if was_wsl and p.get("wsl_user"):
+                    await self.wsl_mgr.cancel_oauth_login(profile_id)
+                    try:
+                        await self.wsl_mgr.run_agy_cli(str(p["wsl_user"]), ["logout"], timeout=14.0)
+                    except Exception:
+                        pass
+                elif p.get("auth_type") == "api_key" and profile_id != "default":
                     pdir = self._profile_dir("antigravity", profile_id)
                     if pdir and (pdir / "byok.json").is_file():
                         (pdir / "byok.json").unlink(missing_ok=True)
@@ -1394,17 +1527,22 @@ class AccountPoolManager:
                 exe = find_codex_exe()
                 if exe:
                     await self._run_cmd([*self._codex_cmd_prefix(exe, profile_id), "logout"], env=env, timeout=12.0)
-        p["auth_type"] = "oauth"
+        p["auth_type"] = "wsl_oauth" if was_wsl else "oauth"
         p["last_signed_in"] = False
         p["last_email"] = ""
         p["last_plan"] = ""
         p["last_usage"] = []
         p["last_group_pcts"] = {}
+        p["last_group_buckets"] = {}
         p["last_min_pct"] = None
+        p["last_short_pct"] = None
+        p["last_weekly_pct"] = None
+        p["last_balance"] = None
         p["cooldown_until"] = 0.0
         p["last_checked_at"] = time.time()
         self._save_state()
         if self._state[engine]["active_id"] == profile_id and not was_gateway:
+            self._sync_adapter_profile_config(engine)
             if engine == "antigravity":
                 await self.agy.restart()
             else:
@@ -1444,15 +1582,13 @@ class AccountPoolManager:
             self._state[engine]["active_id"] = profile_id
             self._save_state()
 
-            # Only restart native CLI child process when target uses native OAuth / BYOK CLI
+            # Only restart native CLI child process when target uses native OAuth / WSL OAuth / BYOK CLI
             # (Gateway / Sub2API profiles switch instantaneously in <20ms without restarting CLI!)
             if target.get("auth_type") != "gateway":
-                overrides = self.get_profile_env_overrides(engine, profile_id)
+                self._sync_adapter_profile_config(engine)
                 if engine == "antigravity":
-                    self.agy.configure_profile(profile_id, overrides)
                     await self.agy.restart()
                 elif engine == "codex":
-                    self.codex.configure_profile(profile_id, overrides)
                     await self.codex.restart()
 
             # Refresh newly activated profile snapshot

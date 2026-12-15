@@ -16,6 +16,7 @@ from .paths import get_default_workspace_dir
 
 from .attachments import format_attachments_for_prompt, read_image_base64
 from .codex_adapter import ApprovalCallback, _get_windows_proxy_env
+from .wsl_agy import WslAgyManager, win_to_wsl_path, wsl_to_win_path
 
 
 def find_agy_exe() -> str | None:
@@ -59,10 +60,22 @@ class AntigravityAdapter:
         ]
         self._profile_id: str = "default"
         self._profile_env: dict[str, str] = {}
+        self._wsl_user: str | None = None
+        self._wsl_mgr: WslAgyManager | None = None
 
-    def configure_profile(self, profile_id: str, env_overrides: dict[str, str]) -> None:
+    def set_wsl_manager(self, mgr: WslAgyManager) -> None:
+        self._wsl_mgr = mgr
+
+    def configure_profile(
+        self,
+        profile_id: str,
+        env_overrides: dict[str, str],
+        *,
+        wsl_user: str | None = None,
+    ) -> None:
         self._profile_id = profile_id or "default"
         self._profile_env = dict(env_overrides or {})
+        self._wsl_user = (wsl_user or "").strip() or None
 
     def is_session_loaded(self, session_id: str | None) -> bool:
         return bool(session_id and session_id in self._session_cwds)
@@ -93,25 +106,39 @@ class AntigravityAdapter:
 
     async def _start_unlocked(self) -> None:
         await self.stop()
-        exe = find_agy_exe()
-        if not exe:
-            raise RuntimeError(
-                "未在本机找到 agy.exe，请先安装官方 Antigravity CLI。"
-            )
-        self._agy_exe = exe
-        env = self._build_env()
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        self._proc = await asyncio.create_subprocess_exec(
-            exe,
-            "acp",
-            "--stdio",
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-            creationflags=creationflags,
-            limit=16 * 1024 * 1024,
-        )
+        if self._wsl_user:
+            if not self._wsl_mgr:
+                raise RuntimeError("WSL 2 隔离管理器未初始化")
+            cmd = await self._wsl_mgr.build_agy_cmd(self._wsl_user, ["acp", "--stdio"])
+            self._agy_exe = f"wsl:{self._wsl_user}:/usr/local/bin/agy"
+            self._proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                creationflags=creationflags,
+                limit=16 * 1024 * 1024,
+            )
+        else:
+            exe = find_agy_exe()
+            if not exe:
+                raise RuntimeError(
+                    "未在本机找到 agy.exe，请先安装官方 Antigravity CLI。"
+                )
+            self._agy_exe = exe
+            env = self._build_env()
+            self._proc = await asyncio.create_subprocess_exec(
+                exe,
+                "acp",
+                "--stdio",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+                creationflags=creationflags,
+                limit=16 * 1024 * 1024,
+            )
         self._reader_task = asyncio.create_task(self._read_loop())
         self._stderr_task = asyncio.create_task(self._stderr_loop())
         self._init_result = await self.rpc(
@@ -298,14 +325,16 @@ class AntigravityAdapter:
             )
             await self._send_raw({"jsonrpc": "2.0", "id": req_id, "result": {"outcome": outcome}})
         elif method == "fs/read_text_file":
-            p = Path(params.get("path", ""))
+            raw_path = params.get("path", "")
+            p = Path(wsl_to_win_path(raw_path) if self._wsl_user else raw_path)
             try:
                 content = p.read_text(encoding="utf-8", errors="replace")
                 await self._send_raw({"jsonrpc": "2.0", "id": req_id, "result": {"content": content}})
             except Exception as exc:
                 await self._send_raw({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}})
         elif method == "fs/write_text_file":
-            p = Path(params.get("path", ""))
+            raw_path = params.get("path", "")
+            p = Path(wsl_to_win_path(raw_path) if self._wsl_user else raw_path)
             try:
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(params.get("content", ""), encoding="utf-8")
@@ -367,6 +396,9 @@ class AntigravityAdapter:
                 await handler["on_usage"](update)
 
     async def _run_agy_cli(self, *args: str, timeout: float = 15.0) -> str:
+        if self._wsl_user and self._wsl_mgr:
+            rc, out, _ = await self._wsl_mgr.run_agy_cli(self._wsl_user, list(args), timeout=timeout)
+            return out if rc == 0 else out
         exe = find_agy_exe()
         if not exe:
             return ""
@@ -393,6 +425,8 @@ class AntigravityAdapter:
             if force_refresh or not self._meta_loaded or not self._cached_models:
                 # Probe a single temporary session to fetch live configOptions/models/modes, then close it
                 probe_cwd = str(get_default_workspace_dir())
+                if self._wsl_user:
+                    probe_cwd = win_to_wsl_path(probe_cwd)
                 res = await self.rpc("session/new", {"cwd": probe_cwd, "mcpServers": []}, timeout=25.0)
                 probe_sid = res.get("sessionId")
                 cfg_opts = res.get("configOptions") or []
@@ -530,18 +564,19 @@ class AntigravityAdapter:
         on_usage: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         await self.ensure_started()
+        acp_cwd = win_to_wsl_path(cwd) if self._wsl_user else cwd
         if session_id and session_id not in self._session_cwds:
             try:
                 await self.rpc(
                     "session/load",
-                    {"sessionId": session_id, "cwd": cwd, "mcpServers": []},
+                    {"sessionId": session_id, "cwd": acp_cwd, "mcpServers": []},
                     timeout=20.0,
                 )
                 self._session_cwds[session_id] = cwd
             except Exception:
                 session_id = None
         if not session_id or session_id not in self._session_cwds:
-            res = await self.rpc("session/new", {"cwd": cwd, "mcpServers": []}, timeout=30.0)
+            res = await self.rpc("session/new", {"cwd": acp_cwd, "mcpServers": []}, timeout=30.0)
             session_id = res.get("sessionId")
             if not session_id:
                 raise RuntimeError("Antigravity session/new did not return sessionId")
@@ -587,7 +622,14 @@ class AntigravityAdapter:
                 pass
 
         full_text = prompt_text
-        att_block = format_attachments_for_prompt(attachments)
+        if self._wsl_user and attachments:
+            wsl_atts = [
+                {**a, "path": win_to_wsl_path(a["path"]) if a.get("path") else a.get("path", "")}
+                for a in attachments
+            ]
+            att_block = format_attachments_for_prompt(wsl_atts)
+        else:
+            att_block = format_attachments_for_prompt(attachments)
         if att_block:
             full_text = f"{prompt_text}\n\n{att_block}"
 

@@ -1772,3 +1772,64 @@ body:not(.light) .acc-badge.primary {
 .acc-add-bar .auth-input {
   flex: 1;
 }
+.acc-wsl-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(99, 135, 255, 0.34);
+  background: color-mix(in srgb, var(--agy-soft) 42%, var(--bg-surface));
+}
+.acc-wsl-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.acc-wsl-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.acc-wsl-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.acc-wsl-prog-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 99px;
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+.acc-wsl-prog-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--agy-tint);
+  transition: width 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.acc-wsl-login-box {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 4px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(99, 135, 255, 0.42);
+  background: color-mix(in srgb, var(--agy-soft) 28%, var(--bg-surface));
+}
+.mini-btn.wsl-accent {
+  border-color: rgba(99, 135, 255, 0.48);
+  color: var(--agy-tint);
+  background: color-mix(in srgb, var(--agy-soft) 55%, transparent);
+}
+.mini-btn.wsl-accent:hover {
+  border-color: var(--agy-tint);
+  background: var(--agy-soft);
+}
