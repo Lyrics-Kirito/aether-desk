@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 340" width="1200" height="340" role="img" aria-label="星屿 · Aether Banner">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0d1017"/>
+      <stop offset="52%" stop-color="#141925"/>
+      <stop offset="100%" stop-color="#0f1520"/>
+    </linearGradient>
+    <radialGradient id="glowA" cx="22%" cy="48%" r="42%">
+      <stop offset="0%" stop-color="#8ea8ff" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#8ea8ff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowB" cx="78%" cy="40%" r="45%">
+      <stop offset="0%" stop-color="#7bc7a4" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#7bc7a4" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="orbit" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8ea8ff" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#7bc7a4" stop-opacity="0.85"/>
+    </linearGradient>
+    <linearGradient id="emblemBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1b2234"/>
+      <stop offset="100%" stop-color="#111520"/>
+    </linearGradient>
+    <linearGradient id="titleGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f6f7fb"/>
+      <stop offset="65%" stop-color="#dce4ff"/>
+      <stop offset="100%" stop-color="#b9edd6"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Main Rounded Card -->
+  <rect x="2" y="2" width="1196" height="336" rx="24" fill="url(#bg)" stroke="#ffffff" stroke-opacity="0.10" stroke-width="1.5"/>
+  <rect x="2" y="2" width="1196" height="336" rx="24" fill="url(#glowA)"/>
+  <rect x="2" y="2" width="1196" height="336" rx="24" fill="url(#glowB)"/>
+
+  <!-- Subtle Starfield -->
+  <g fill="#ffffff" fill-opacity="0.35">
+    <circle cx="96" cy="54" r="1.4"/>
+    <circle cx="242" cy="38" r="1.1"/>
+    <circle cx="388" cy="64" r="1.3"/>
+    <circle cx="580" cy="42" r="1.1"/>
+    <circle cx="820" cy="58" r="1.5"/>
+    <circle cx="964" cy="40" r="1.2"/>
+    <circle cx="1118" cy="74" r="1.4"/>
+    <circle cx="1062" cy="272" r="1.2"/>
+    <circle cx="912" cy="296" r="1.0"/>
+    <circle cx="136" cy="288" r="1.3"/>
+    <circle cx="308" cy="304" r="1.0"/>
+  </g>
+
+  <!-- Decorative Constellation Arcs on Right -->
+  <g fill="none" stroke="url(#orbit)" stroke-opacity="0.22">
+    <ellipse cx="995" cy="172" rx="145" ry="54" transform="rotate(-18 995 172)" stroke-width="1.4"/>
+    <ellipse cx="995" cy="172" rx="110" ry="38" transform="rotate(22 995 172)" stroke-width="1.2"/>
+    <circle cx="995" cy="172" r="68" stroke-dasharray="3 6" stroke-width="1.1"/>
+  </g>
+  <!-- 5 Agent Nodes on Constellation -->
+  <g>
+    <circle cx="995" cy="172" r="7" fill="#f2ede4"/>
+    <circle cx="888" cy="144" r="5.5" fill="#7bc7a4"/>
+    <circle cx="1096" cy="126" r="5.5" fill="#8ea8ff"/>
+    <circle cx="1078" cy="224" r="5" fill="#d98b4e"/>
+    <circle cx="922" cy="236" r="5" fill="#4a90e2"/>
+    <circle cx="998" cy="104" r="5" fill="#e06c88"/>
+  </g>
+
+  <!-- Left Twin-Star App Emblem -->
+  <g transform="translate(88, 96)">
+    <rect x="0" y="0" width="142" height="142" rx="34" fill="url(#emblemBg)" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1.5"/>
+    <ellipse cx="71" cy="71" rx="50" ry="22" transform="rotate(-24 71 71)" fill="none" stroke="url(#orbit)" stroke-width="2.4" stroke-opacity="0.9"/>
+    <ellipse cx="71" cy="71" rx="44" ry="18" transform="rotate(28 71 71)" fill="none" stroke="#8ea8ff" stroke-width="1.6" stroke-opacity="0.5"/>
+    <!-- Twin Stars -->
+    <path d="M51 39 L55 51 L67 55 L55 59 L51 71 L47 59 L35 55 L47 51 Z" fill="#f6f7fb"/>
+    <path d="M93 74 L96 83 L105 86 L96 89 L93 98 L90 89 L81 86 L90 83 Z" fill="#7bc7a4"/>
+    <circle cx="96" cy="50" r="3" fill="#8ea8ff"/>
+  </g>
+
+  <!-- Main Typography -->
+  <text x="268" y="148" font-family="Segoe UI, PingFang SC, Microsoft YaHei UI, system-ui, sans-serif" font-size="50" font-weight="700" letter-spacing="3" fill="url(#titleGrad)">星屿 · Aether</text>
+  <text x="270" y="188" font-family="Segoe UI, PingFang SC, Microsoft YaHei UI, system-ui, sans-serif" font-size="19.5" font-weight="400" fill="#a8b2c5">多智能体同席协作与实时语音 Windows 桌面工作台</text>
+  <text x="270" y="216" font-family="JetBrains Mono, Cascadia Code, Consolas, monospace" font-size="13.5" fill="#7c879b">Codex × Antigravity × Claude Code × DeepSeek Harness × 豆包  ·  One Room, Shared Context</text>
+
+  <!-- Feature Pills -->
+  <g transform="translate(268, 242)" font-family="Segoe UI, Microsoft YaHei UI, sans-serif" font-size="12.5" font-weight="500">
+    <rect x="0" y="0" width="136" height="32" rx="16" fill="#7bc7a4" fill-opacity="0.13" stroke="#7bc7a4" stroke-opacity="0.35"/>
+    <text x="68" y="20.5" text-anchor="middle" fill="#8fd6b5">原生引擎无损桥接</text>
+
+    <rect x="148" y="0" width="132" height="32" rx="16" fill="#8ea8ff" fill-opacity="0.14" stroke="#8ea8ff" stroke-opacity="0.38"/>
+    <text x="214" y="20.5" text-anchor="middle" fill="#a6bcff">随时邀请共享上下文</text>
+
+    <rect x="292" y="0" width="132" height="32" rx="16" fill="#e06c88" fill-opacity="0.13" stroke="#e06c88" stroke-opacity="0.35"/>
+    <text x="358" y="20.5" text-anchor="middle" fill="#f092a8">动态多人实时语音</text>
+
+    <rect x="436" y="0" width="144" height="32" rx="16" fill="#d98b4e" fill-opacity="0.13" stroke="#d98b4e" stroke-opacity="0.35"/>
+    <text x="508" y="20.5" text-anchor="middle" fill="#ebb07e">100KB 微补丁秒更</text>
+  </g>
+</svg>

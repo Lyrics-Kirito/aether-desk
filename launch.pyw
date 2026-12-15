@@ -55,6 +55,41 @@ def _acquire_single_instance() -> bool:
 if __name__ == "__main__" and not _acquire_single_instance():
     sys.exit(0)
 
+
+def _install_hotpatch_loader() -> None:
+    """In frozen builds, load `backend.*` from `_internal/app_code/backend` first
+    so ~100KB micro hot-patches update all Python backend code without replacing Aether.exe!
+    """
+    if not getattr(sys, "frozen", False):
+        return
+    meipass = getattr(sys, "_MEIPASS", None)
+    app_code_dir = (Path(meipass) if meipass else Path(sys.executable).resolve().parent / "_internal") / "app_code"
+    if not (app_code_dir / "backend").is_dir():
+        return
+
+    import importlib.abc
+    import importlib.machinery
+
+    class _AppCodeFinder(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname: str, path=None, target=None):
+            if fullname != "backend" and not fullname.startswith("backend."):
+                return None
+            parts = fullname.split(".")
+            rel = Path(*parts)
+            pkg_init = app_code_dir / rel / "__init__.py"
+            if pkg_init.is_file():
+                return importlib.machinery.PathFinder.find_spec(fullname, [str(app_code_dir)])
+            mod_file = app_code_dir / (str(rel) + ".py")
+            if mod_file.is_file():
+                parent_dir = app_code_dir.joinpath(*parts[:-1])
+                return importlib.machinery.PathFinder.find_spec(fullname, [str(parent_dir)])
+            return None
+
+    sys.meta_path.insert(0, _AppCodeFinder())
+
+
+_install_hotpatch_loader()
+
 import uvicorn  # noqa: E402
 import webview  # noqa: E402
 

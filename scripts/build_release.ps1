@@ -1,9 +1,10 @@
 ﻿<#
 .SYNOPSIS
-  One-click release builder for 星屿 · Aether.
-  Rebuilds Aether.exe + deps_fingerprint + Inno Setup full installer + ~4MB hot-patch zip + SHA256SUMS.txt + latest.json.
-.EXAMPLE
-  powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1 -Version 1.0.5 -GithubRepo "Lyrics-Kirito/aether-desk" -Notes "更新说明"
+  One-click 3-tier release builder for 星屿 · Aether:
+  - Tier 1: Aether-HotPatch-<ver>.zip (~100 KB, backend/*.py + frontend/*, ~0.2s update!)
+  - Tier 2: Aether-Patch-<ver>.zip (~9.4 MB, Aether.exe + app_code + frontend)
+  - Tier 3: Aether-Setup-<ver>.exe (~48.5 MB, full standalone Windows installer)
+  Plus SHA256SUMS.txt & latest.json with deps_fingerprint + core_fingerprint.
 #>
 param(
     [string]$Version = "",
@@ -49,50 +50,84 @@ if (Test-Path "$Root\build") { Remove-Item "$Root\build" -Recurse -Force }
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
 if (Test-Path "$Root\build") { Remove-Item "$Root\build" -Recurse -Force }
 
-# Compute stable dependency fingerprint of `_internal` excluding `frontend/`
-$FpScript = @"
+# Remove any __pycache__ inside app_code/backend so builds & hot-patches stay clean and reproducible
+$appPyCache = "$Root\dist\Aether\_internal\app_code\backend\__pycache__"
+if (Test-Path $appPyCache) { Remove-Item $appPyCache -Recurse -Force }
+
+# Compute BOTH deps_fingerprint (_internal deps) AND core_fingerprint (Aether.exe + _internal deps)
+$FpPy = "$env:TEMP\aether_fp_gen.py"
+@"
 import hashlib
 from pathlib import Path
-internal = Path(r'$Root\dist\Aether\_internal')
+app_dir = Path(r'$Root\dist\Aether')
+internal = app_dir / '_internal'
 entries = []
 for p in sorted(internal.rglob('*')):
     if not p.is_file():
         continue
     rel = p.relative_to(internal).as_posix()
-    if rel.startswith('frontend/') or rel == 'deps_fingerprint.txt':
+    if rel.startswith('frontend/') or rel.startswith('app_code/') or rel in ('deps_fingerprint.txt', 'core_fingerprint.txt'):
         continue
     entries.append(f'{rel}:{p.stat().st_size}')
-fp = hashlib.sha256('\n'.join(entries).encode('utf-8')).hexdigest().lower()
-(internal / 'deps_fingerprint.txt').write_text(fp, encoding='utf-8')
-print(fp)
-"@
-$DepsFingerprint = (& $PyExe -c $FpScript).Trim()
-if (-not $DepsFingerprint -or $DepsFingerprint.Length -ne 64) { throw "Failed to compute deps_fingerprint" }
+deps_fp = hashlib.sha256('\n'.join(entries).encode('utf-8')).hexdigest().lower()
+(internal / 'deps_fingerprint.txt').write_text(deps_fp, encoding='utf-8')
 
-# Build lightweight ~4MB Hot-Patch ZIP (Aether.exe + _internal/frontend + deps_fingerprint)
+h = hashlib.sha256()
+h.update(deps_fp.encode('utf-8'))
+with open(app_dir / 'Aether.exe', 'rb') as fh:
+    for chunk in iter(lambda: fh.read(512 * 1024), b''):
+        h.update(chunk)
+core_fp = h.hexdigest().lower()
+(internal / 'core_fingerprint.txt').write_text(core_fp, encoding='utf-8')
+print(deps_fp)
+print(core_fp)
+"@ | Set-Content -Path $FpPy -Encoding UTF8
+$fpLines = (& $PyExe $FpPy)
+Remove-Item $FpPy -Force -ErrorAction SilentlyContinue
+$DepsFingerprint = $fpLines[0].Trim()
+$CoreFingerprint = $fpLines[1].Trim()
+if ($DepsFingerprint.Length -ne 64 -or $CoreFingerprint.Length -ne 64) { throw "Fingerprint generation failed" }
+
+# Build Tier 1 (~100 KB HotPatch) & Tier 2 (~9.4 MB Patch)
 New-Item -ItemType Directory -Force -Path "$Root\release" | Out-Null
+$HotPatchName = "Aether-HotPatch-$Version.zip"
+$HotPatchPath = Join-Path $Root "release\$HotPatchName"
 $PatchName = "Aether-Patch-$Version.zip"
 $PatchPath = Join-Path $Root "release\$PatchName"
-$PatchScript = @"
+
+$ZipPy = "$env:TEMP\aether_zip_gen.py"
+@"
 import zipfile
 from pathlib import Path
 dist_dir = Path(r'$Root\dist\Aether')
-out_zip = Path(r'$PatchPath')
-if out_zip.exists():
-    out_zip.unlink()
-with zipfile.ZipFile(out_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-    zf.write(dist_dir / 'Aether.exe', 'Aether.exe')
-    zf.write(dist_dir / '_internal' / 'deps_fingerprint.txt', '_internal/deps_fingerprint.txt')
-    fe_dir = dist_dir / '_internal' / 'frontend'
-    for p in sorted(fe_dir.rglob('*')):
-        if p.is_file():
-            rel = p.relative_to(dist_dir).as_posix()
-            zf.write(p, rel)
-"@
-& $PyExe -c $PatchScript
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path $PatchPath)) { throw "Hot-patch zip creation failed" }
+hot_zip = Path(r'$HotPatchPath')
+patch_zip = Path(r'$PatchPath')
+for z in (hot_zip, patch_zip):
+    if z.exists():
+        z.unlink()
 
-# Compile full Inno Setup installer
+def add_tree(zf, sub_rel):
+    base = dist_dir / sub_rel
+    for p in sorted(base.rglob('*')):
+        if p.is_file() and '__pycache__' not in p.parts and p.suffix.lower() != '.pyc':
+            zf.write(p, p.relative_to(dist_dir).as_posix())
+
+with zipfile.ZipFile(hot_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    add_tree(zf, '_internal/frontend')
+    add_tree(zf, '_internal/app_code/backend')
+
+with zipfile.ZipFile(patch_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    zf.write(dist_dir / 'Aether.exe', 'Aether.exe')
+    zf.write(dist_dir / '_internal/deps_fingerprint.txt', '_internal/deps_fingerprint.txt')
+    zf.write(dist_dir / '_internal/core_fingerprint.txt', '_internal/core_fingerprint.txt')
+    add_tree(zf, '_internal/frontend')
+    add_tree(zf, '_internal/app_code/backend')
+"@ | Set-Content -Path $ZipPy -Encoding UTF8
+& $PyExe $ZipPy
+Remove-Item $ZipPy -Force -ErrorAction SilentlyContinue
+if ($LASTEXITCODE -ne 0) { throw "Patch zip creation failed" }
+
+# Compile Tier 3 full Inno Setup installer
 & $IsccExe "$IssFile"
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup compile failed" }
 
@@ -104,32 +139,41 @@ $SetupHash = (Get-FileHash -Path $SetupPath -Algorithm SHA256).Hash.ToLower()
 $SetupSize = (Get-Item $SetupPath).Length
 $PatchHash = (Get-FileHash -Path $PatchPath -Algorithm SHA256).Hash.ToLower()
 $PatchSize = (Get-Item $PatchPath).Length
+$HotHash = (Get-FileHash -Path $HotPatchPath -Algorithm SHA256).Hash.ToLower()
+$HotSize = (Get-Item $HotPatchPath).Length
 
 @(
     "$SetupHash  $SetupName",
-    "$PatchHash  $PatchName"
+    "$PatchHash  $PatchName",
+    "$HotHash  $HotPatchName"
 ) | Set-Content -Path (Join-Path $Root "release\SHA256SUMS.txt") -Encoding UTF8
 
 $BaseDl = if ($GithubRepo) { "https://github.com/$GithubRepo/releases/download/v$Version" } else { "" }
 $LatestObj = [ordered]@{
-    version          = $Version
-    filename         = $SetupName
-    url              = if ($BaseDl) { "$BaseDl/$SetupName" } else { $SetupName }
-    sha256           = $SetupHash
-    size             = $SetupSize
-    patch_filename   = $PatchName
-    patch_url        = if ($BaseDl) { "$BaseDl/$PatchName" } else { $PatchName }
-    patch_sha256     = $PatchHash
-    patch_size       = $PatchSize
-    deps_fingerprint = $DepsFingerprint
-    published_at     = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-    notes            = if ($Notes) { $Notes } else { "星屿 · Aether v$Version 更新" }
+    version           = $Version
+    filename          = $SetupName
+    url               = if ($BaseDl) { "$BaseDl/$SetupName" } else { $SetupName }
+    sha256            = $SetupHash
+    size              = $SetupSize
+    patch_filename    = $PatchName
+    patch_url         = if ($BaseDl) { "$BaseDl/$PatchName" } else { $PatchName }
+    patch_sha256      = $PatchHash
+    patch_size        = $PatchSize
+    deps_fingerprint  = $DepsFingerprint
+    hotpatch_filename = $HotPatchName
+    hotpatch_url      = if ($BaseDl) { "$BaseDl/$HotPatchName" } else { $HotPatchName }
+    hotpatch_sha256   = $HotHash
+    hotpatch_size     = $HotSize
+    core_fingerprint  = $CoreFingerprint
+    published_at      = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    notes             = if ($Notes) { $Notes } else { "星屿 · Aether v$Version 更新" }
 }
 $LatestObj | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $Root "release\latest.json") -Encoding UTF8
 
 Write-Host ""
 Write-Host "BUILD SUCCESSFUL:" -ForegroundColor Green
-Write-Host "  Full Setup : $SetupPath ($([math]::Round($SetupSize/1MB, 2)) MB)"
-Write-Host "  Hot Patch  : $PatchPath ($([math]::Round($PatchSize/1MB, 2)) MB)"
-Write-Host "  Deps FP    : $DepsFingerprint"
-Write-Host "  Manifest   : $(Join-Path $Root 'release\latest.json')"
+Write-Host "  Tier 1 HotPatch : $HotPatchPath ($([math]::Round($HotSize/1KB, 1)) KB)"
+Write-Host "  Tier 2 AppPatch : $PatchPath ($([math]::Round($PatchSize/1MB, 2)) MB)"
+Write-Host "  Tier 3 FullExe  : $SetupPath ($([math]::Round($SetupSize/1MB, 2)) MB)"
+Write-Host "  Core FP         : $CoreFingerprint"
+Write-Host "  Deps FP         : $DepsFingerprint"

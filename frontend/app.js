@@ -1110,9 +1110,13 @@ function renderUpdateDynamicSlot() {
     statusBadge += `<span class="update-ver-pill">未配置更新源</span>`;
     statusDesc = u.error || "请展开下方「更新源设置」，填写您的 GitHub 仓库（如 用户名/仓库名）或 latest.json 地址。";
   } else if (u.status === "available") {
-    const kindTag = u.update_kind === "patch" ? "极速增量补丁" : "完整升级包";
+    const kindTag = u.update_kind === "hotpatch"
+      ? "极速微补丁 · 秒更"
+      : u.update_kind === "patch"
+      ? "增量补丁"
+      : "完整升级包";
     statusBadge += `<span class="update-ver-pill new">新版本 v${escapeHtml(u.latest_version)} · ${kindTag}</span>`;
-    statusDesc = `检测到新版本 v${escapeHtml(u.latest_version)}${u.total_bytes ? `（约 ${formatBytes(u.total_bytes)}）` : ""}，点击下方按钮极速多线程下载。`;
+    statusDesc = `检测到新版本 v${escapeHtml(u.latest_version)}${u.total_bytes ? `（约 ${formatBytes(u.total_bytes)}）` : ""}，点击下方按钮不限速满载下载。`;
     if (u.release_notes) {
       extraHtml += `<div class="update-notes-box">${escapeHtml(u.release_notes)}</div>`;
     }

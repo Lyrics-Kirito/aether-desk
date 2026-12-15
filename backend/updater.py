@@ -1,13 +1,17 @@
-"""High-Speed In-App Online Auto-Updater for 星屿 · Aether.
+"""Uncapped Multi-Source Swarm & Micro Hot-Patch Auto-Updater for 星屿 · Aether.
 
-Key features:
-- Smart fastest-route racing across domestic CDN mirrors (`edgeone.gh-proxy.org`,
-  `hk.gh-proxy.com`, `ghfast.top`) AND direct GitHub via Windows Registry system proxy
-- 12-connection parallel HTTP Range chunked downloader (~50-80x faster than single raw stream!)
-- ~4 MB Differential Hot-Patch updates (`Aether-Patch-x.y.z.zip`) whenever `_internal`
-  dependency fingerprint matches (~2s download + ~2s atomic swap & relaunch!), with automatic
-  fallback to full Inno Setup silent installer (`Aether-Setup-x.y.z.exe`) when deps change
-- Strict SHA-256 verification before extracting or executing any update package
+Key capabilities:
+- **Zero artificial speed cap**: aggregates bandwidth across ALL healthy fast routes simultaneously
+  (24-worker work-stealing swarm over 512 KB HTTP Range slices across domestic mirrors + direct
+  GitHub via Windows Registry system proxy) so every device saturates its real maximum line rate.
+- **3-Tier Differential Update Hierarchy**:
+  1. `hotpatch` (`Aether-HotPatch-x.y.z.zip`, ~100 KB): replaces `_internal/app_code/backend/*`
+     and `_internal/frontend/*` whenever `core_fingerprint` matches (~0.2s download, ~2s restart!).
+  2. `patch` (`Aether-Patch-x.y.z.zip`, ~9 MB): replaces `Aether.exe` + app code whenever
+     `deps_fingerprint` matches (e.g. launcher changes).
+  3. `full` (`Aether-Setup-x.y.z.exe`, ~48.5 MB): full Inno Setup silent upgrade when Python/DLL
+     dependencies change.
+- Strict SHA-256 verification before extracting or launching any update package.
 """
 
 from __future__ import annotations
@@ -42,9 +46,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "auto_check": True,
 }
 
-PARALLEL_CONNS = 12
-CHUNK_SIZE_BYTES = 1024 * 1024  # 1 MB work slices for smooth progress + load balancing
-MIN_PARALLEL_BYTES = 1536 * 1024  # Only split files >= 1.5 MB
+SWARM_CONNS = 24            # Uncapped multi-source aggregate worker count
+SINGLE_ROUTE_CONNS = 20     # Workers when user explicitly locks a single route
+CHUNK_SIZE_BYTES = 512 * 1024  # 512 KB slices for nimble work-stealing across heterogeneous routes
+MIN_PARALLEL_BYTES = 1024 * 1024  # Split files >= 1 MB; smaller (~100KB hotpatch) finishes in 1 RTT!
 
 
 def parse_semver(raw: str) -> tuple[int, ...]:
@@ -134,20 +139,25 @@ def _build_mirror_url(raw_url: str, mirror_prefix: str) -> str:
     return prefix + raw_url
 
 
-def compute_local_deps_fingerprint() -> str:
-    """Compute stable SHA-256 fingerprint of frozen `_internal/` excluding `frontend/`."""
-    if not is_frozen():
-        return ""
-    app_dir = get_app_dir()
-    fp_file = app_dir / "_internal" / "deps_fingerprint.txt"
-    if fp_file.is_file():
+def _read_fp_file(path: Path) -> str:
+    if path.is_file():
         try:
-            txt = fp_file.read_text(encoding="utf-8").strip().lower()
+            txt = path.read_text(encoding="utf-8").strip().lower()
             if re.fullmatch(r"[a-f0-9]{64}", txt):
                 return txt
         except OSError:
             pass
-    internal_dir = app_dir / "_internal"
+    return ""
+
+
+def compute_local_deps_fingerprint() -> str:
+    """Stable SHA-256 fingerprint of frozen `_internal/` excluding `frontend/` & `app_code/`."""
+    if not is_frozen():
+        return ""
+    internal_dir = get_app_dir() / "_internal"
+    cached = _read_fp_file(internal_dir / "deps_fingerprint.txt")
+    if cached:
+        return cached
     if not internal_dir.is_dir():
         return ""
     entries: list[str] = []
@@ -155,13 +165,41 @@ def compute_local_deps_fingerprint() -> str:
         if not p.is_file():
             continue
         rel = p.relative_to(internal_dir).as_posix()
-        if rel.startswith("frontend/") or rel == "deps_fingerprint.txt":
+        if (
+            rel.startswith("frontend/")
+            or rel.startswith("app_code/")
+            or rel in ("deps_fingerprint.txt", "core_fingerprint.txt")
+        ):
             continue
         try:
             entries.append(f"{rel}:{p.stat().st_size}")
         except OSError:
             pass
     return hashlib.sha256("\n".join(entries).encode("utf-8")).hexdigest().lower()
+
+
+def compute_local_core_fingerprint() -> str:
+    """Stable SHA-256 fingerprint of `Aether.exe` + `_internal` deps (for ~100KB micro hot-patches)."""
+    if not is_frozen():
+        return ""
+    app_dir = get_app_dir()
+    internal_dir = app_dir / "_internal"
+    # Micro hot-patch requires `_internal/app_code/backend` loader to exist in this build
+    if not (internal_dir / "app_code" / "backend").is_dir():
+        return ""
+    cached = _read_fp_file(internal_dir / "core_fingerprint.txt")
+    if cached:
+        return cached
+    deps_fp = compute_local_deps_fingerprint()
+    exe_path = app_dir / "Aether.exe"
+    if not deps_fp or not exe_path.is_file():
+        return ""
+    h = hashlib.sha256()
+    h.update(deps_fp.encode("utf-8"))
+    with open(exe_path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(512 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest().lower()
 
 
 class AutoUpdater:
@@ -190,7 +228,7 @@ class AutoUpdater:
             "release_url": "",
             "download_url": "",
             "asset_name": "",
-            "update_kind": "full",  # "patch" (~4MB hot patch) | "full" (~48MB installer)
+            "update_kind": "full",  # "hotpatch" (~100KB) | "patch" (~9MB) | "full" (~48MB)
             "route_label": "",
             "expected_sha256": "",
             "actual_sha256": "",
@@ -208,7 +246,6 @@ class AutoUpdater:
         self._shutdown_cb = cb
 
     def _cleanup_old_packages(self) -> None:
-        """Delete previously downloaded installers/patches <= current APP_VERSION."""
         try:
             for item in self.updates_dir.iterdir():
                 if item.is_dir() and item.name.startswith("staging_"):
@@ -257,7 +294,6 @@ class AutoUpdater:
         **_ignored: Any,
     ) -> dict[str, Any]:
         cfg = self.get_config()
-        # Only allow source override for local automated tests
         if source is not None and source.strip().startswith("http://127.0.0.1"):
             cfg["source"] = source.strip()
         if mirror_mode is not None:
@@ -292,7 +328,7 @@ class AutoUpdater:
         *,
         use_proxy: bool,
         timeout: httpx.Timeout | float = 15.0,
-        max_conns: int = 16,
+        max_conns: int = 32,
     ) -> httpx.AsyncClient:
         proxy = _get_windows_system_proxy() if use_proxy else None
         return httpx.AsyncClient(
@@ -336,31 +372,50 @@ class AutoUpdater:
             latest_ver = info["version"]
             newer = is_newer_version(latest_ver, APP_VERSION)
 
-            # Decide between ~4MB fast hot-patch vs ~48MB full installer
+            # 3-Tier smart package selection:
+            # Tier 1: ~100KB micro hot-patch (core_fingerprint matches)
+            # Tier 2: ~9MB app patch (deps_fingerprint matches)
+            # Tier 3: ~48.5MB full Inno Setup installer
             chosen_kind = "full"
             chosen_url = info.get("download_url", "")
             chosen_name = info.get("asset_name") or f"Aether-Setup-{latest_ver}.exe"
             chosen_sha = info.get("sha256", "")
             chosen_size = int(info.get("size") or 0)
 
-            patch_url = info.get("patch_url", "")
-            patch_sha = info.get("patch_sha256", "")
-            remote_fp = (info.get("deps_fingerprint") or "").strip().lower()
-            local_fp = compute_local_deps_fingerprint()
+            local_core_fp = compute_local_core_fingerprint()
+            local_deps_fp = compute_local_deps_fingerprint()
+            remote_core_fp = (info.get("core_fingerprint") or "").strip().lower()
+            remote_deps_fp = (info.get("deps_fingerprint") or "").strip().lower()
+
             if (
                 is_frozen()
-                and patch_url
-                and patch_sha
-                and remote_fp
-                and local_fp
-                and remote_fp == local_fp
+                and info.get("hotpatch_url")
+                and info.get("hotpatch_sha256")
+                and remote_core_fp
+                and local_core_fp
+                and remote_core_fp == local_core_fp
+            ):
+                chosen_kind = "hotpatch"
+                chosen_url = info["hotpatch_url"]
+                chosen_name = (
+                    info.get("hotpatch_filename") or f"Aether-HotPatch-{latest_ver}.zip"
+                )
+                chosen_sha = info["hotpatch_sha256"]
+                chosen_size = int(info.get("hotpatch_size") or 0)
+            elif (
+                is_frozen()
+                and info.get("patch_url")
+                and info.get("patch_sha256")
+                and remote_deps_fp
+                and local_deps_fp
+                and remote_deps_fp == local_deps_fp
             ):
                 chosen_kind = "patch"
-                chosen_url = patch_url
+                chosen_url = info["patch_url"]
                 chosen_name = (
                     info.get("patch_filename") or f"Aether-Patch-{latest_ver}.zip"
                 )
-                chosen_sha = patch_sha
+                chosen_sha = info["patch_sha256"]
                 chosen_size = int(info.get("patch_size") or 0)
 
             existing_file = self.updates_dir / Path(chosen_name).name
@@ -418,16 +473,11 @@ class AutoUpdater:
     async def _fetch_github_release(
         self, repo: str, mirror_mode: str = "auto"
     ) -> dict[str, Any]:
-        """Fetch latest release metadata cleanly.
-        Racing `latest.json` via fast domestic mirrors + direct GitHub API makes checking instant (<1s)
-        AND gives us both full installer + 4MB hot-patch metadata (`patch_url`, `deps_fingerprint`).
-        """
         raw_latest_json = (
             f"https://github.com/{repo}/releases/latest/download/latest.json"
         )
         api_url = f"https://api.github.com/repos/{repo}/releases/latest"
 
-        # 1) Explicit mirror mode -> try chosen mirror's latest.json first
         if mirror_mode in ("edgeone", "hkproxy", "ghfast"):
             pfx = self._resolve_mirror_prefix(mirror_mode)
             if pfx:
@@ -438,7 +488,6 @@ class AutoUpdater:
                 except Exception:
                     pass
 
-        # 2) Auto mode: race fastest domestic mirrors' latest.json + direct GitHub API in parallel!
         if mirror_mode == "auto":
             tasks = [
                 asyncio.create_task(
@@ -469,7 +518,6 @@ class AutoUpdater:
             if last_err:
                 raise last_err
 
-        # 3) Direct mode (using Windows system proxy if configured)
         try:
             return await self._fetch_json_feed(raw_latest_json, use_proxy=True)
         except Exception:
@@ -496,7 +544,6 @@ class AutoUpdater:
 
             assets = rel.get("assets") or []
             exe_asset: dict[str, Any] | None = None
-            patch_asset: dict[str, Any] | None = None
             latest_json_asset: dict[str, Any] | None = None
             checksum_asset: dict[str, Any] | None = None
             for a in assets:
@@ -507,12 +554,9 @@ class AutoUpdater:
                 elif low.endswith(".exe"):
                     if exe_asset is None or "setup" in low:
                         exe_asset = a
-                elif low.endswith(".zip") and "patch" in low:
-                    patch_asset = a
                 elif low in ("sha256sums.txt", "sha256.txt", "checksums.txt"):
                     checksum_asset = a
 
-            # Prefer latest.json from the release if present (contains full + patch + deps_fingerprint)
             if latest_json_asset and latest_json_asset.get("browser_download_url"):
                 try:
                     return await self._fetch_json_feed(
@@ -546,14 +590,6 @@ class AutoUpdater:
                 except Exception:
                     pass
 
-            patch_sha = ""
-            if patch_asset:
-                pd = str(patch_asset.get("digest") or "")
-                if pd.lower().startswith("sha256:"):
-                    cand = pd.split(":", 1)[1].strip().lower()
-                    if re.fullmatch(r"[a-f0-9]{64}", cand):
-                        patch_sha = cand
-
             return {
                 "version": version,
                 "notes": (rel.get("body") or "").strip(),
@@ -564,13 +600,6 @@ class AutoUpdater:
                 "asset_name": exe_asset.get("name") or f"Aether-Setup-{version}.exe",
                 "size": int(exe_asset.get("size") or 0),
                 "sha256": expected_sha,
-                "patch_url": (
-                    patch_asset.get("browser_download_url", "") if patch_asset else ""
-                ),
-                "patch_filename": patch_asset.get("name", "") if patch_asset else "",
-                "patch_size": int(patch_asset.get("size") or 0) if patch_asset else 0,
-                "patch_sha256": patch_sha,
-                "deps_fingerprint": "",
             }
 
     async def _fetch_json_feed(
@@ -592,18 +621,15 @@ class AutoUpdater:
         if not version or not download_url:
             raise RuntimeError("latest.json 缺少 version 或 url 字段")
 
+        def _clean_sha(k: str) -> str:
+            v = str(data.get(k) or "").strip().lower()
+            return v if re.fullmatch(r"[a-f0-9]{64}", v) else ""
+
         asset_name = str(
             data.get("filename")
             or Path(urlparse(download_url).path).name
             or f"Aether-Setup-{version}.exe"
         )
-        sha = str(data.get("sha256") or "").strip().lower()
-        if sha and not re.fullmatch(r"[a-f0-9]{64}", sha):
-            sha = ""
-        patch_sha = str(data.get("patch_sha256") or "").strip().lower()
-        if patch_sha and not re.fullmatch(r"[a-f0-9]{64}", patch_sha):
-            patch_sha = ""
-
         return {
             "version": version,
             "notes": str(data.get("notes") or data.get("changelog") or "").strip(),
@@ -612,12 +638,17 @@ class AutoUpdater:
             "download_url": download_url,
             "asset_name": asset_name,
             "size": int(data.get("size") or 0),
-            "sha256": sha,
+            "sha256": _clean_sha("sha256"),
             "patch_url": str(data.get("patch_url") or "").strip(),
             "patch_filename": str(data.get("patch_filename") or "").strip(),
             "patch_size": int(data.get("patch_size") or 0),
-            "patch_sha256": patch_sha,
-            "deps_fingerprint": str(data.get("deps_fingerprint") or "").strip().lower(),
+            "patch_sha256": _clean_sha("patch_sha256"),
+            "deps_fingerprint": _clean_sha("deps_fingerprint"),
+            "hotpatch_url": str(data.get("hotpatch_url") or "").strip(),
+            "hotpatch_filename": str(data.get("hotpatch_filename") or "").strip(),
+            "hotpatch_size": int(data.get("hotpatch_size") or 0),
+            "hotpatch_sha256": _clean_sha("hotpatch_sha256"),
+            "core_fingerprint": _clean_sha("core_fingerprint"),
         }
 
     @staticmethod
@@ -664,26 +695,28 @@ class AutoUpdater:
     async def _probe_route(
         self, label: str, url: str, use_proxy: bool
     ) -> dict[str, Any] | None:
-        """Probe a single download route with a 256 KB Range request to measure real speed & range support."""
-        t0 = time.monotonic()
+        """Fast 128KB Range probe (measures pure transfer rate after headers arrive!)."""
         try:
-            async with self._make_client(use_proxy=use_proxy, timeout=6.0) as client:
+            async with self._make_client(use_proxy=use_proxy, timeout=6.0, max_conns=4) as client:
+                t_req = time.monotonic()
                 async with client.stream(
                     "GET",
                     url,
                     headers={
-                        "Range": "bytes=0-262143",
+                        "Range": "bytes=0-131071",
                         "User-Agent": f"Aether-Desktop/{APP_VERSION}",
                     },
                 ) as resp:
                     if resp.status_code not in (200, 206):
                         return None
+                    t_body = time.monotonic()
                     got = 0
                     async for ch in resp.aiter_bytes(65536):
                         got += len(ch)
-                        if got >= 262144:
+                        if got >= 131072:
                             break
-                    dt = max(time.monotonic() - t0, 0.02)
+                    dt_total = max(time.monotonic() - t_req, 0.02)
+                    dt_body = max(time.monotonic() - t_body, 0.01)
                     total = 0
                     cr = resp.headers.get("content-range") or ""
                     m = re.search(r"/(\d+)$", cr)
@@ -699,7 +732,8 @@ class AutoUpdater:
                         "url": str(resp.url),
                         "orig_url": url,
                         "use_proxy": use_proxy,
-                        "bps": got / dt,
+                        "bps": got / dt_total,
+                        "body_bps": got / dt_body,
                         "total": total,
                         "supports_range": supports_range,
                     }
@@ -729,9 +763,8 @@ class AutoUpdater:
         if mirror_mode == "auto":
             for pfx in FAST_MIRROR_PREFIXES:
                 name = urlparse(pfx).hostname or pfx
-                candidates.append((f"国内加速 ({name})", _build_mirror_url(raw_url, pfx), False))
+                candidates.append((name, _build_mirror_url(raw_url, pfx), False))
             candidates.append(("GitHub 直连", raw_url, True))
-            # Race all candidates simultaneously and sort fastest-first!
             probed = await asyncio.gather(
                 *[self._probe_route(lbl, u, prx) for lbl, u, prx in candidates]
             )
@@ -742,13 +775,13 @@ class AutoUpdater:
         elif mirror_mode in ("edgeone", "hkproxy", "ghfast"):
             pfx = self._resolve_mirror_prefix(mirror_mode)
             name = urlparse(pfx).hostname or mirror_mode
-            candidates.append((f"国内加速 ({name})", _build_mirror_url(raw_url, pfx), False))
+            candidates.append((name, _build_mirror_url(raw_url, pfx), False))
             candidates.append(("GitHub 直连", raw_url, True))
         else:
             candidates.append(("GitHub 直连", raw_url, True))
             candidates.append(
                 (
-                    "国内加速 (edgeone.gh-proxy.org)",
+                    "edgeone.gh-proxy.org",
                     _build_mirror_url(raw_url, FAST_MIRROR_PREFIXES[0]),
                     False,
                 )
@@ -773,15 +806,15 @@ class AutoUpdater:
             )
         return out
 
-    async def _download_parallel(
-        self, route: dict[str, Any], part_path: Path, total: int
+    async def _download_swarm(
+        self, routes: list[dict[str, Any]], part_path: Path, total: int, total_conns: int
     ) -> int:
-        """Download file using 12 concurrent HTTP Range streams with dynamic chunk queue."""
-        # Pre-allocate target file size once
+        """Uncapped multi-source work-stealing parallel Range downloader.
+        Aggregates bandwidth across ALL healthy routes simultaneously with zero artificial throttle!
+        """
         with open(part_path, "wb") as fh:
             fh.truncate(total)
 
-        # Build 1 MB slices so fast workers stay saturated until the very last byte
         slices: list[tuple[int, int]] = []
         pos = 0
         while pos < total:
@@ -793,35 +826,61 @@ class AutoUpdater:
         for sl in slices:
             queue.put_nowait(sl)
 
-        url = route["url"]
-        fallback_url = route["orig_url"]
-        use_proxy = route["use_proxy"]
+        # Prune slow straggler routes: ONLY keep routes >= 45% of fastest route's speed
+        # so one slow mirror never causes a 50-second tail stall!
+        best_bps = max((r.get("bps", 0.0) for r in routes), default=0.0)
+        fast_routes = [r for r in routes if r.get("bps", 0.0) >= best_bps * 0.45] or [routes[0]]
+        active = fast_routes[:3]
+        conns = min(total_conns, max(1, len(slices)))
+        if len(active) == 1:
+            alloc = [(active[0], conns)]
+        else:
+            weights = [max(r.get("bps", 1.0), 1.0) for r in active]
+            w_sum = sum(weights)
+            alloc = []
+            used = 0
+            for idx, r in enumerate(active):
+                if idx == len(active) - 1:
+                    n = max(1, conns - used)
+                else:
+                    n = max(2, min(conns - used - (len(active) - idx - 1), int(round(conns * weights[idx] / w_sum))))
+                used += n
+                alloc.append((r, n))
+
         started = time.monotonic()
         last_emit = started
         downloaded = 0
-        progress_lock = asyncio.Lock()
 
-        async def _report(delta: int) -> None:
-            nonlocal downloaded, last_emit
-            async with progress_lock:
-                downloaded += delta
-                now = time.monotonic()
-                if now - last_emit >= 0.2:
-                    elapsed = max(now - started, 0.05)
-                    pct = min(downloaded * 100.0 / total, 99.9)
-                    self._state.update(
-                        {
-                            "downloaded_bytes": downloaded,
-                            "percent": round(pct, 1),
-                            "speed_bps": round(downloaded / elapsed, 1),
-                        }
-                    )
-                    last_emit = now
-                    await self._emit()
+        # Open 1 client per route with tight 10s read timeout so stalled slices fail over immediately!
+        clients: list[httpx.AsyncClient] = []
+        timeout = httpx.Timeout(connect=8.0, read=10.0, write=15.0, pool=15.0)
+        for r, n_workers in alloc:
+            clients.append(
+                self._make_client(use_proxy=r["use_proxy"], timeout=timeout, max_conns=n_workers + 4)
+            )
 
-        file_lock = asyncio.Lock()
+        # Open file once for random-access writes (zero repeated open/close overhead!)
+        fh = open(part_path, "r+b")
 
-        async def worker(client: httpx.AsyncClient) -> None:
+        async def maybe_emit() -> None:
+            nonlocal last_emit
+            now = time.monotonic()
+            if now - last_emit >= 0.18:
+                elapsed = max(now - started, 0.05)
+                pct = min(downloaded * 100.0 / total, 99.9)
+                self._state.update(
+                    {
+                        "downloaded_bytes": downloaded,
+                        "percent": round(pct, 1),
+                        "speed_bps": round(downloaded / elapsed, 1),
+                    }
+                )
+                last_emit = now
+                await self._emit()
+
+        async def worker(route_idx: int) -> None:
+            nonlocal downloaded
+            cur_idx = route_idx
             while not queue.empty():
                 if self._cancel_flag:
                     raise asyncio.CancelledError()
@@ -831,9 +890,11 @@ class AutoUpdater:
                     return
                 expected_len = end - start + 1
                 last_exc: Exception | None = None
-                for attempt in range(3):
-                    target = url if attempt < 2 else fallback_url
-                    written_this_attempt = 0
+                for attempt in range(4):
+                    r = alloc[cur_idx][0]
+                    client = clients[cur_idx]
+                    target = r["url"] if attempt == 0 else r["orig_url"]
+                    got_this = 0
                     try:
                         buf = bytearray()
                         async with client.stream(
@@ -846,52 +907,56 @@ class AutoUpdater:
                         ) as resp:
                             if resp.status_code not in (200, 206):
                                 resp.raise_for_status()
-                            async for chunk in resp.aiter_bytes(65536):
+                            async for chunk in resp.aiter_bytes(256 * 1024):
                                 if self._cancel_flag:
                                     raise asyncio.CancelledError()
                                 buf.extend(chunk)
-                                written_this_attempt += len(chunk)
-                                await _report(len(chunk))
+                                n = len(chunk)
+                                got_this += n
+                                downloaded += n
+                                await maybe_emit()
                         if len(buf) != expected_len:
-                            raise RuntimeError(
-                                f"分片长度不匹配: {len(buf)} != {expected_len}"
-                            )
-                        async with file_lock:
-                            with open(part_path, "r+b") as fh:
-                                fh.seek(start)
-                                fh.write(buf)
+                            raise RuntimeError(f"分片长度异常: {len(buf)} != {expected_len}")
+                        fh.seek(start)
+                        fh.write(buf)
                         last_exc = None
                         break
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
-                        if written_this_attempt:
-                            await _report(-written_this_attempt)
+                        if got_this:
+                            downloaded = max(0, downloaded - got_this)
                         last_exc = exc
-                        await asyncio.sleep(0.3 * (attempt + 1))
+                        # Fail over immediately to the fastest route (idx 0) or next healthy route!
+                        if len(alloc) > 1:
+                            cur_idx = 0 if cur_idx != 0 else 1
+                        await asyncio.sleep(0.15 * (attempt + 1))
                 if last_exc is not None:
                     raise last_exc
 
-        conns = min(PARALLEL_CONNS, max(1, len(slices)))
-        timeout = httpx.Timeout(connect=15.0, read=45.0, write=30.0, pool=20.0)
-        async with self._make_client(
-            use_proxy=use_proxy, timeout=timeout, max_conns=conns + 4
-        ) as client:
-            workers = [asyncio.create_task(worker(client)) for _ in range(conns)]
-            try:
-                await asyncio.gather(*workers)
-            except Exception:
-                for w in workers:
-                    if not w.done():
-                        w.cancel()
-                raise
+        workers: list[asyncio.Task[None]] = []
+        try:
+            for r_idx, (_, n_workers) in enumerate(alloc):
+                for _ in range(n_workers):
+                    workers.append(asyncio.create_task(worker(r_idx)))
+            await asyncio.gather(*workers)
+            fh.flush()
+        except Exception:
+            for w in workers:
+                if not w.done():
+                    w.cancel()
+            raise
+        finally:
+            fh.close()
+            for c in clients:
+                await c.aclose()
         return total
 
     async def _download_single(self, route: dict[str, Any], part_path: Path) -> int:
         started = time.monotonic()
         last_emit = started
         downloaded = 0
-        timeout = httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=20.0)
+        timeout = httpx.Timeout(connect=12.0, read=60.0, write=30.0, pool=20.0)
         async with self._make_client(
             use_proxy=route["use_proxy"], timeout=timeout, max_conns=4
         ) as client:
@@ -909,13 +974,13 @@ class AutoUpdater:
                 if total > 0:
                     self._state["total_bytes"] = total
                 with open(part_path, "wb") as fh:
-                    async for chunk in resp.aiter_bytes(128 * 1024):
+                    async for chunk in resp.aiter_bytes(256 * 1024):
                         if self._cancel_flag:
                             raise asyncio.CancelledError()
                         fh.write(chunk)
                         downloaded += len(chunk)
                         now = time.monotonic()
-                        if now - last_emit >= 0.2:
+                        if now - last_emit >= 0.18:
                             elapsed = max(now - started, 0.05)
                             pct = (downloaded * 100.0 / total) if total > 0 else 0.0
                             self._state.update(
@@ -943,7 +1008,7 @@ class AutoUpdater:
         self._state.update(
             {
                 "status": "downloading",
-                "route_label": "正在测速优选最快节点…",
+                "route_label": "正在测速聚合最快节点…",
                 "downloaded_bytes": 0,
                 "percent": 0.0,
                 "speed_bps": 0.0,
@@ -953,86 +1018,102 @@ class AutoUpdater:
         await self._emit()
 
         routes = await self._select_ordered_routes(raw_url, mirror_mode)
-        last_err: Exception | None = None
-
-        for route in routes:
-            try:
-                total = int(route.get("total") or self._state.get("total_bytes") or 0)
-                if total > 0:
-                    self._state["total_bytes"] = total
-                use_parallel = bool(route.get("supports_range")) and total >= MIN_PARALLEL_BYTES
-                mode_tag = f"{PARALLEL_CONNS}线程并发" if use_parallel else "单流下载"
-                self._state["route_label"] = f"{route['label']} · {mode_tag}"
-                await self._emit()
-
-                if use_parallel:
-                    downloaded = await self._download_parallel(route, part_path, total)
-                else:
-                    downloaded = await self._download_single(route, part_path)
-
-                self._state.update(
-                    {
-                        "status": "verifying",
-                        "downloaded_bytes": downloaded,
-                        "percent": 100.0,
-                        "speed_bps": 0.0,
-                    }
-                )
-                await self._emit()
-
-                actual_sha = self._sha256_file(part_path)
-                expected_sha = (self._state.get("expected_sha256") or "").strip().lower()
-                if expected_sha and actual_sha != expected_sha:
-                    part_path.unlink(missing_ok=True)
-                    raise RuntimeError(
-                        "更新包 SHA-256 校验失败（文件可能损坏），已自动删除，请重新下载"
-                    )
-
-                if final_path.exists():
-                    final_path.unlink(missing_ok=True)
-                part_path.replace(final_path)
-
-                self._state.update(
-                    {
-                        "status": "ready",
-                        "downloaded_path": str(final_path),
-                        "actual_sha256": actual_sha,
-                        "sha256_verified": bool(expected_sha),
-                        "total_bytes": downloaded,
-                        "downloaded_bytes": downloaded,
-                        "percent": 100.0,
-                        "speed_bps": 0.0,
-                        "error": "",
-                    }
-                )
-                await self._emit()
-                return
-            except asyncio.CancelledError:
-                part_path.unlink(missing_ok=True)
-                self._state.update(
-                    {
-                        "status": "available",
-                        "downloaded_bytes": 0,
-                        "percent": 0.0,
-                        "speed_bps": 0.0,
-                        "error": "",
-                    }
-                )
-                await self._emit()
-                return
-            except Exception as exc:
-                part_path.unlink(missing_ok=True)
-                last_err = exc
-                continue
-
-        self._state.update(
-            {
-                "status": "error",
-                "speed_bps": 0.0,
-                "error": f"下载更新失败：{last_err}",
-            }
+        range_routes = [r for r in routes if r.get("supports_range")]
+        total = max((int(r.get("total") or 0) for r in routes), default=0) or int(
+            self._state.get("total_bytes") or 0
         )
-        await self._emit()
+        if total > 0:
+            self._state["total_bytes"] = total
+
+        try:
+            # Tiny micro hot-patches (<1 MB) download in 1 fast RTT via the single fastest route!
+            if range_routes and total >= MIN_PARALLEL_BYTES:
+                best_bps = max((r.get("bps", 0.0) for r in range_routes), default=0.0)
+                fast_range = [r for r in range_routes if r.get("bps", 0.0) >= best_bps * 0.45] or [range_routes[0]]
+                use_swarm = mirror_mode == "auto" and len(fast_range) > 1
+                chosen_routes = fast_range[:3] if use_swarm else [fast_range[0]]
+                n_conns = SWARM_CONNS if use_swarm else SINGLE_ROUTE_CONNS
+                self._state["route_label"] = (
+                    f"{len(chosen_routes)}源极速聚合 · {n_conns}线程不限速"
+                    if use_swarm
+                    else f"{chosen_routes[0]['label']} · {n_conns}线程不限速"
+                )
+                await self._emit()
+                downloaded = await self._download_swarm(chosen_routes, part_path, total, n_conns)
+            else:
+                last_err: Exception | None = None
+                downloaded = 0
+                for r in routes:
+                    try:
+                        self._state["route_label"] = f"{r['label']} · 极速直下"
+                        await self._emit()
+                        downloaded = await self._download_single(r, part_path)
+                        last_err = None
+                        break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        part_path.unlink(missing_ok=True)
+                        last_err = exc
+                if last_err is not None:
+                    raise last_err
+
+            self._state.update(
+                {
+                    "status": "verifying",
+                    "downloaded_bytes": downloaded,
+                    "percent": 100.0,
+                    "speed_bps": 0.0,
+                }
+            )
+            await self._emit()
+
+            actual_sha = self._sha256_file(part_path)
+            expected_sha = (self._state.get("expected_sha256") or "").strip().lower()
+            if expected_sha and actual_sha != expected_sha:
+                part_path.unlink(missing_ok=True)
+                raise RuntimeError("更新包 SHA-256 校验失败（文件可能损坏），已自动删除，请重新下载")
+
+            if final_path.exists():
+                final_path.unlink(missing_ok=True)
+            part_path.replace(final_path)
+
+            self._state.update(
+                {
+                    "status": "ready",
+                    "downloaded_path": str(final_path),
+                    "actual_sha256": actual_sha,
+                    "sha256_verified": bool(expected_sha),
+                    "total_bytes": downloaded,
+                    "downloaded_bytes": downloaded,
+                    "percent": 100.0,
+                    "speed_bps": 0.0,
+                    "error": "",
+                }
+            )
+            await self._emit()
+        except asyncio.CancelledError:
+            part_path.unlink(missing_ok=True)
+            self._state.update(
+                {
+                    "status": "available",
+                    "downloaded_bytes": 0,
+                    "percent": 0.0,
+                    "speed_bps": 0.0,
+                    "error": "",
+                }
+            )
+            await self._emit()
+        except Exception as exc:
+            part_path.unlink(missing_ok=True)
+            self._state.update(
+                {
+                    "status": "error",
+                    "speed_bps": 0.0,
+                    "error": f"下载更新失败：{exc}",
+                }
+            )
+            await self._emit()
 
     async def apply_update_and_restart(self) -> dict[str, Any]:
         pkg_str = self._state.get("downloaded_path") or ""
@@ -1066,7 +1147,6 @@ class AutoUpdater:
         )
 
         if pkg.suffix.lower() == ".zip" and is_frozen():
-            # Fast ~2s atomic hot-patch replacement + relaunch!
             staging = self.updates_dir / f"staging_{int(time.time())}"
             if staging.exists():
                 shutil.rmtree(staging, ignore_errors=True)
@@ -1092,6 +1172,8 @@ Stop-Process -Name Aether -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 250
 $src = '{str(staging).replace("'", "''")}'
 $dst = '{str(install_dir).replace("'", "''")}'
+$pycache = Join-Path $dst '_internal\\app_code\\backend\\__pycache__'
+if (Test-Path $pycache) {{ Remove-Item $pycache -Recurse -Force }}
 Copy-Item -Path "$src\\*" -Destination $dst -Recurse -Force
 $reg = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{{8E92D6F4-A7B1-4C5E-9A2B-1F4D8C7E2026}}_is1'
 if (Test-Path $reg) {{
@@ -1120,7 +1202,6 @@ Remove-Item -Path $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyConti
                 close_fds=True,
             )
         elif is_frozen():
-            # Full Inno Setup silent in-place upgrade + auto-relaunch
             cmd = [
                 str(pkg),
                 "/VERYSILENT",

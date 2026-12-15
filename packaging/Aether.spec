@@ -8,6 +8,7 @@ ROOT = Path(SPECPATH).resolve().parent
 
 datas = [
     (str(ROOT / "frontend"), "frontend"),
+    (str(ROOT / "backend"), "app_code/backend"),
 ]
 binaries = []
 hiddenimports = [
