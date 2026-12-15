@@ -1,0 +1,2626 @@
+/* 星屿 · Aether — Frameless Native Desktop + Multi-Agent Modals + Three-Party Live Voice */
+
+const SVG = {
+  codex: `<svg class="svg-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7.5 4.33v8.66L12 20.33 4.5 16V7.33L12 3z"/><circle cx="12" cy="11.66" r="2.5"/></svg>`,
+  agy: `<svg class="svg-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.6 6.4L21 12l-6.4 2.6L12 21l-2.6-6.4L3 12l6.4-2.6L12 3z"/></svg>`,
+  claude: `<svg class="svg-14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6 5.6 18.4"/></svg>`,
+  deepseek: `<svg class="svg-14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="M8 14c1.5-2.5 3.5-4 8-5-1 4.5-2.5 6.5-5 8"/></svg>`,
+  doubao: `<svg class="svg-14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4c4.5 0 8 3.6 8 8s-3.5 8-8 8-8-3.6-8-8 3.5-8 8-8Z"/><path d="M9 11.5c1-1.5 2-1.5 3 0s2 1.5 3 0"/></svg>`,
+  group: `<svg class="svg-14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="12" r="5"/><circle cx="15" cy="12" r="5"/></svg>`,
+  cube: `<svg class="svg-14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>`,
+  chev: `<svg class="svg-13 drawer-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>`,
+  file: `<svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>`,
+  folder: `<svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>`,
+  copy: `<svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>`,
+  forward: `<svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 10 20 15 15 20"/><path d="M4 4v7a4 4 0 0 0 4 4h12"/></svg>`,
+  close: `<svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>`,
+  refresh: `<svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>`,
+};
+
+// Extensible 5-agent registry (all support native login + official API + Sub2API/compatible gateway!)
+const AGENT_REGISTRY = [
+  {
+    id: "codex",
+    name: "Codex",
+    desc: "工程编码、算法推导、代码重构与终端验证",
+    icon: SVG.codex,
+    cls: "codex",
+    builtin: true,
+  },
+  {
+    id: "antigravity",
+    name: "Antigravity",
+    desc: "方案规划、深度调研、学术文档排版与多模态创作",
+    icon: SVG.agy,
+    cls: "agy",
+    builtin: true,
+  },
+  {
+    id: "claude",
+    name: "Claude Code",
+    desc: "原生 OAuth 登录 / Anthropic API / Sub2API 兼容网关",
+    icon: SVG.claude,
+    cls: "claude",
+    builtin: false,
+  },
+  {
+    id: "deepseek",
+    name: "DeepSeek Harness",
+    desc: "深度推理 R1/V3 · 官方 API / 本地 CLI / 兼容网关",
+    icon: SVG.deepseek,
+    cls: "deepseek",
+    builtin: false,
+  },
+  {
+    id: "doubao",
+    name: "豆包",
+    desc: "火山方舟 Seed/Pro · 官方接入点 / 兼容网关",
+    icon: SVG.doubao,
+    cls: "doubao",
+    builtin: false,
+  },
+];
+
+function agentMeta(id) {
+  return AGENT_REGISTRY.find((x) => x.id === id) || { id, name: id, icon: SVG.group, cls: "agy" };
+}
+
+// Daily rotating curated prompt suggestions tailored to Codex & Antigravity's native strengths
+const SUGGESTION_POOLS = {
+  group: [
+    { label: "梳理当前目录代码与架构", prompt: "请一起看看当前工作区目录，梳理核心结构并指出最值得优化的地方。" },
+    { label: "对比两套技术方案优劣", prompt: "我有一个设计问题想听听你们各自不同的视角，我们先聊清楚背景再一起权衡方案。" },
+    { label: "排查报错根因并给出修复", prompt: "帮我定位一个棘手的报错或性能瓶颈，各自给出排查思路并交叉确认根因。" },
+    { label: "构思文档大纲并打磨内容", prompt: "我想撰写一份结构严谨的技术报告或论文段落，请一起帮我梳理逻辑框架并打磨表达。" },
+    { label: "编写实验脚本与结果分析", prompt: "需要写一个数据处理或仿真脚本，并生成清晰的结论说明，请一起商议最佳实现方式。" },
+    { label: "审查最近改动与边界隐患", prompt: "帮我检查当前工作区最近的变更，重点关注潜在逻辑漏洞、边界条件和可维护性。" },
+    { label: "拆解复杂任务的推进路径", prompt: "我手头有一个偏复杂的目标，想请你们从不同角度帮我拆解成清晰可落地的步骤。" },
+    { label: "研读本地资料并提炼要点", prompt: "等会儿我发一份本地文件进来，请帮我一起通读、提炼核心结论并核对关键细节。" },
+    { label: "设计模块接口与测试用例", prompt: "帮我共同设计一套简洁清晰的模块接口，顺手补齐关键边界场景的验证思路。" },
+  ],
+  codex: [
+    { label: "审查当前代码与潜在 Bug", prompt: "请检查当前工作区里的主要代码文件，帮我找出潜在的边界 Bug 和重构建议。" },
+    { label: "优化一段关键算法性能", prompt: "我想优化一段核心计算逻辑的速度与内存占用，待会儿贴给你一起分析。" },
+    { label: "编写自动化测试与验证脚本", prompt: "帮我针对当前项目的核心流程设计一套可靠的自动化验证脚本。" },
+    { label: "梳理 Git 变更并生成说明", prompt: "请帮我查看当前仓库的变更记录，整理出一份清晰的改动摘要。" },
+    { label: "定位命令行报错根因", prompt: "我遇到一个运行期报错，想请你帮我顺着调用链定位根因并给出最小改动修复。" },
+    { label: "搭建一个干净的工程脚手架", prompt: "帮我在当前工作区规划并初始化一个结构清晰、易扩展的新项目骨架。" },
+  ],
+  antigravity: [
+    { label: "调研前沿资料并形成综述", prompt: "我想深入了解一个技术主题，请帮我调研整理一份条理清晰的对比综述。" },
+    { label: "打磨学术论文结构与表达", prompt: "我有一篇中文论文或技术文档需要润色结构、核对逻辑衔接，我们一步步来优化。" },
+    { label: "头脑风暴产品与界面设计", prompt: "我想构思一个新工具或交互体验，请帮我一起发散方案并梳理核心用户体验。" },
+    { label: "整理日程思路与阶段规划", prompt: "帮我把接下来一周的重点研究和开发任务拆解成一份松紧得当的推进清单。" },
+    { label: "制作清晰的架构图与说明", prompt: "请结合当前工作区的内容，帮我提炼出一份图文并茂的系统架构说明。" },
+    { label: "深度解读长文档核心观点", prompt: "我准备发一份资料给你，请帮我快速抓住主线、梳理争议点并给出延展思考。" },
+  ],
+};
+
+const state = {
+  rooms: [],
+  activeRoomId: null,
+  activeRoom: null,
+  messages: [],
+  engines: { codex: null, antigravity: null, claude: null, deepseek: null, doubao: null },
+  voiceConfig: { neural_voices: [], default_voices: {}, realtime: null },
+  selectedVoices: {
+    codex: localStorage.getItem("aether_voice_codex") || "zh-CN-YunxiNeural",
+    antigravity: localStorage.getItem("aether_voice_antigravity") || localStorage.getItem("aether_voice_agy") || "zh-CN-XiaoxiaoNeural",
+    claude: localStorage.getItem("aether_voice_claude") || "zh-CN-XiaochenNeural",
+    deepseek: localStorage.getItem("aether_voice_deepseek") || "zh-CN-YunyangNeural",
+    doubao: localStorage.getItem("aether_voice_doubao") || "zh-CN-XiaoyiNeural",
+    native_codex: localStorage.getItem("aether_nvoice_codex") || "ash",
+    native_antigravity: localStorage.getItem("aether_nvoice_agy") || "Aoede",
+  },
+  pendingAttachments: [],
+  pendingApprovals: [],
+  busyEngines: [],
+  soundEnabled: true,
+  ws: null,
+  navHistory: [],
+  navIndex: -1,
+  suggestionOffset: 0,
+  updateState: null,
+  updateModalOpen: false,
+  updateNotifiedVersion: "",
+  // Composer WAV recorder
+  wavRec: null,
+  // Three-Party Live Voice Call state
+  live: {
+    active: false,
+    nativeMode: false,
+    nativeWs: null,
+    playCtx: null,
+    nextPlayTime: 0,
+    mode: "vad", // 'vad' | 'ptt'
+    muted: false,
+    recordingManual: false,
+    stream: null,
+    audioCtx: null,
+    procNode: null,
+    vadSpeaking: false,
+    vadPcm: [],
+    vadSilenceMs: 0,
+    vadSampleRate: 16000,
+    ttsQueue: [],
+    ttsPlaying: false,
+    currentAudio: null,
+    speakingEngine: null,
+    msgSentOffsets: {},
+  },
+};
+
+const $ = (id) => document.getElementById(id);
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: opts.body instanceof FormData ? {} : { "Content-Type": "application/json" },
+    ...opts,
+  });
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(txt || `HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+function escapeHtml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function showToast(msg, ms = 3200) {
+  const rack = $("toast-rack");
+  const el = document.createElement("div");
+  el.className = "toast-item";
+  el.textContent = msg;
+  rack.appendChild(el);
+  setTimeout(() => el.remove(), ms);
+}
+
+// ---------- WAV 16kHz PCM Encoder (Pure JS, zero ffmpeg required!) ----------
+
+function downsampleAndEncodeWav(floatChunks, inputRate, targetRate = 16000) {
+  let totalLen = 0;
+  for (const c of floatChunks) totalLen += c.length;
+  const merged = new Float32Array(totalLen);
+  let off = 0;
+  for (const c of floatChunks) {
+    merged.set(c, off);
+    off += c.length;
+  }
+  const ratio = inputRate / targetRate;
+  const outLen = Math.max(1, Math.round(merged.length / ratio));
+  const pcm = new Int16Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const idx = Math.min(merged.length - 1, Math.round(i * ratio));
+    const s = Math.max(-1, Math.min(1, merged[idx]));
+    pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  }
+  const buf = new ArrayBuffer(44 + pcm.length * 2);
+  const view = new DataView(buf);
+  const writeStr = (pos, str) => { for (let i = 0; i < str.length; i++) view.setUint8(pos + i, str.charCodeAt(i)); };
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + pcm.length * 2, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, targetRate, true);
+  view.setUint32(28, targetRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, pcm.length * 2, true);
+  let p = 44;
+  for (let i = 0; i < pcm.length; i++, p += 2) view.setInt16(p, pcm[i], true);
+  return new Blob([buf], { type: "audio/wav" });
+}
+
+// ---------- Markdown ----------
+
+function renderMarkdown(md) {
+  const codeBlocks = [];
+  let text = escapeHtml(md || "");
+
+  text = text.replace(/```([\w+-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = codeBlocks.length;
+    codeBlocks.push(`
+      <div class="code-block-wrap">
+        <div class="code-block-head">
+          <span>${lang || "code"}</span>
+          <button class="code-copy-btn" data-copy-code="${idx}">复制</button>
+        </div>
+        <pre><code data-code-slot="${idx}">${code}</code></pre>
+      </div>
+    `);
+    return `@@CODEBLOCK_${idx}@@`;
+  });
+
+  text = text.replace(/`([^`\n]+)`/g, (_, inner) => {
+    if (/^[A-Za-z]:\\/.test(inner) || inner.startsWith("\\\\")) {
+      const safe = inner.replace(/'/g, "&#39;");
+      const shortName = inner.split("\\").pop() || inner;
+      return `<span class="path-chip" data-path="${safe}" title="${safe}（左键在资源管理器中定位，右键直接打开）">${SVG.file} ${shortName}</span>`;
+    }
+    return `<code>${inner}</code>`;
+  });
+
+  text = text.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  text = text.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
+  text = text.replace(/^### (.+)$/gm, "<h4>$1</h4>");
+  text = text.replace(/^## (.+)$/gm, "<h3>$1</h3>");
+  text = text.replace(/^&gt; (.+)$/gm, "<blockquote>$1</blockquote>");
+
+  const blocks = text.split(/\n{2,}/).map((blk) => {
+    const trimmed = blk.trim();
+    if (!trimmed) return "";
+    if (trimmed.startsWith("@@CODEBLOCK_") || trimmed.startsWith("<h") || trimmed.startsWith("<blockquote")) {
+      return trimmed;
+    }
+    const lines = trimmed.split("\n");
+    if (lines.every((l) => /^[-*•] /.test(l.trim()))) {
+      return `<ul>${lines.map((l) => `<li>${l.trim().replace(/^[-*•] /, "")}</li>`).join("")}</ul>`;
+    }
+    if (lines.every((l) => /^\d+\.\s/.test(l.trim()))) {
+      return `<ol>${lines.map((l) => `<li>${l.trim().replace(/^\d+\.\s/, "")}</li>`).join("")}</ol>`;
+    }
+    return `<p>${trimmed.replace(/\n/g, "<br/>")}</p>`;
+  });
+
+  let html = blocks.join("");
+  codeBlocks.forEach((cb, i) => { html = html.replace(`@@CODEBLOCK_${i}@@`, cb); });
+  return html;
+}
+
+// ---------- Audio Chime & Theme ----------
+
+function playChime(kind) {
+  if (!state.soundEnabled || state.live.active) return;
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    const freq = kind === "codex" ? 640 : kind === "antigravity" ? 520 : 840;
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(freq, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(freq * 1.18, ctx.currentTime + 0.11);
+    gain.gain.setValueAtTime(0.05, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.22);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.24);
+  } catch {}
+}
+
+function triggerDesktopNotify(evt) {
+  playChime(evt.urgent ? "urgent" : evt.engine || "system");
+  if (window.pywebview?.api?.notify_windows && (!document.hasFocus() || evt.urgent)) {
+    window.pywebview.api.notify_windows(evt.title || "星屿 · Aether", evt.body || "", true);
+  } else if ("Notification" in window && Notification.permission === "granted" && !document.hasFocus()) {
+    new Notification(evt.title || "星屿 · Aether", { body: evt.body || "" });
+  }
+}
+
+function applyTheme(theme) {
+  const isLight = theme === "light";
+  document.body.classList.toggle("light", isLight);
+  $("icon-theme-sun").classList.toggle("hidden", !isLight);
+  $("icon-theme-moon").classList.toggle("hidden", isLight);
+  try { localStorage.setItem("aether_theme", isLight ? "light" : "dark"); } catch {}
+  window.pywebview?.api?.set_titlebar_theme?.(!isLight);
+}
+
+// ---------- WebSocket ----------
+
+function connectWS() {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const ws = new WebSocket(`${proto}://${location.host}/ws`);
+  state.ws = ws;
+  ws.onmessage = (ev) => {
+    try { handleWsEvent(JSON.parse(ev.data)); } catch {}
+  };
+  ws.onclose = () => setTimeout(connectWS, 1500);
+}
+
+function handleWsEvent(evt) {
+  switch (evt.type) {
+    case "rooms_updated":
+      loadRooms();
+      break;
+    case "update_state":
+      if (evt.state) applyUpdateState(evt.state);
+      break;
+    case "room_updated":
+      if (evt.room) {
+        const idx = state.rooms.findIndex((r) => r.id === evt.room.id);
+        if (idx >= 0) state.rooms[idx] = evt.room;
+        if (evt.room.id === state.activeRoomId) {
+          state.activeRoom = evt.room;
+          renderRoomHeader();
+          syncBottomControls();
+        }
+        renderRoomList();
+      }
+      break;
+    case "message_created": {
+      const m = evt.message;
+      if (!m) break;
+      if (m.room_id === state.activeRoomId) {
+        if (!state.messages.some((x) => x.id === m.id)) {
+          const wel = document.querySelector(".welcome-canvas");
+          if (wel) wel.remove();
+          state.messages.push(m);
+          appendMessageEl(m);
+          scrollToBottom();
+        }
+      } else {
+        const r = state.rooms.find((x) => x.id === m.room_id);
+        if (r) {
+          r.unread_count = (r.unread_count || 0) + 1;
+          renderRoomList();
+        }
+      }
+      break;
+    }
+    case "message_delta": {
+      if (evt.room_id !== state.activeRoomId) break;
+      const m = state.messages.find((x) => x.id === evt.msg_id);
+      if (!m) break;
+      m[evt.field] = (m[evt.field] || "") + evt.delta;
+      updateMessageDom(m);
+      scrollToBottom();
+      if (state.live.active && evt.field === "content" && m.sender !== "user" && m.sender !== "system") {
+        liveFeedStreamingSentences(m, false);
+      }
+      break;
+    }
+    case "message_tools": {
+      if (evt.room_id !== state.activeRoomId) break;
+      const m = state.messages.find((x) => x.id === evt.msg_id);
+      if (!m) break;
+      m.tool_calls = evt.tool_calls || [];
+      updateMessageDom(m);
+      scrollToBottom();
+      break;
+    }
+    case "message_updated": {
+      const m = evt.message;
+      if (!m || m.room_id !== state.activeRoomId) break;
+      const idx = state.messages.findIndex((x) => x.id === m.id);
+      if (idx >= 0) state.messages[idx] = m;
+      updateMessageDom(m);
+      scrollToBottom();
+      if (state.live.active && m.sender !== "user" && m.sender !== "system" && m.status === "done") {
+        liveFeedStreamingSentences(m, true);
+      }
+      break;
+    }
+    case "room_busy":
+      if (evt.room_id === state.activeRoomId) {
+        state.busyEngines = evt.engines || [];
+        renderBusyBar();
+      }
+      break;
+    case "approval_request":
+      state.pendingApprovals.push(evt.approval);
+      renderApprovals();
+      break;
+    case "approval_resolved":
+      state.pendingApprovals = state.pendingApprovals.filter((a) => a.id !== evt.id);
+      renderApprovals();
+      break;
+    case "desktop_notify":
+      triggerDesktopNotify(evt);
+      break;
+    case "engine_auth_updated":
+      loadEngines(true);
+      break;
+    case "workspace_diff":
+      if (evt.room_id === state.activeRoomId) {
+        $("git-diff-box").textContent = evt.diff || "";
+      }
+      break;
+  }
+}
+
+// ---------- Engines ----------
+
+async function loadEngines(force = false) {
+  try {
+    const [data, vcfg] = await Promise.all([
+      api(force ? "/api/engines/status?refresh=true" : "/api/engines/status"),
+      api("/api/voice/config").catch(() => null),
+    ]);
+    state.engines.codex = data.codex;
+    state.engines.antigravity = data.antigravity;
+    state.engines.claude = data.claude || null;
+    state.engines.deepseek = data.deepseek || null;
+    state.engines.doubao = data.doubao || null;
+    state.pendingApprovals = data.pending_approvals || [];
+    if (vcfg) {
+      state.voiceConfig = vcfg;
+      populateLiveVoiceSelectors();
+    }
+    renderEngineCards();
+    populateControlOptions();
+    syncBottomControls();
+    renderPluginsPane();
+    renderApprovals();
+  } catch (e) {
+    console.error("loadEngines failed:", e);
+  }
+}
+
+function renderEngineCards() {
+  const c = state.engines.codex;
+  if (c) {
+    const pill = $("status-codex");
+    pill.textContent = c.ready ? (c.auth_mode === "chatgpt" ? "账号" : c.auth_mode === "api" ? "已连" : "未登") : "离线";
+    pill.className = `dot-pill ${c.ready ? (c.auth_mode === "logged_out" ? "warn" : "ok") : "err"}`;
+    $("meta-codex").textContent = c.ready ? `${c.provider || "openai"} · ${(c.models || []).length} 模型` : c.error || "未就绪";
+  }
+  const a = state.engines.antigravity;
+  if (a) {
+    const pill = $("status-agy");
+    pill.textContent = a.ready ? (a.auth_mode === "google_oauth" ? "已登" : "未登") : "离线";
+    pill.className = `dot-pill ${a.ready ? (a.auth_mode === "google_oauth" ? "ok" : "warn") : "err"}`;
+    const q = (a.usage || [])[0];
+    $("meta-agy").textContent = a.ready ? `${(a.models || []).length} 模型${q ? ` · 余 ${q.remaining}` : ""}` : a.error || "未就绪";
+  }
+  for (const id of ["claude", "deepseek", "doubao"]) {
+    const e = state.engines[id];
+    const pill = $(`status-${id}`);
+    const meta = $(`meta-${id}`);
+    if (!e || !pill || !meta) continue;
+    pill.textContent = e.ready ? (e.auth_mode === "cli" ? "CLI" : e.auth_mode === "gateway" ? "网关" : "已连") : "未配";
+    pill.className = `dot-pill ${e.ready ? "ok" : ""}`;
+    meta.textContent = e.ready ? `${e.default_model || ""} · 在线` : "点击登录或接入网关";
+  }
+}
+
+function populateControlOptions() {
+  const c = state.engines.codex;
+  if (c && c.models && c.models.length) {
+    $("sel-codex-model").innerHTML = c.models.map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name)}</option>`).join("");
+    $("sel-codex-approval").innerHTML = (c.approval_options || []).map((o) => `<option value="${o.value}">${escapeHtml(o.label)}</option>`).join("");
+    $("sel-codex-sandbox").innerHTML = (c.sandbox_options || []).map((o) => `<option value="${o.value}">${escapeHtml(o.label)}</option>`).join("");
+    refreshCodexEffortOptions();
+  }
+  const a = state.engines.antigravity;
+  if (a && a.models && a.models.length) {
+    $("sel-agy-model").innerHTML = a.models.map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name)}</option>`).join("");
+    $("sel-agy-effort").innerHTML = (a.efforts || []).map((e) => `<option value="${e.value}">${escapeHtml(e.label)}</option>`).join("");
+    $("sel-agy-mode").innerHTML = (a.mode_options || []).map((m) => `<option value="${m.value}">${escapeHtml(m.label)}</option>`).join("");
+  }
+}
+
+function refreshCodexEffortOptions() {
+  const c = state.engines.codex;
+  const selModel = $("sel-codex-model").value;
+  const found = (c?.models || []).find((m) => m.id === selModel);
+  const efforts = found?.efforts?.length ? found.efforts : ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+  const labels = { low: "Low", medium: "Medium", high: "High", xhigh: "XHigh", max: "Max", ultra: "Ultra", persistent: "∞ 持续" };
+  $("sel-codex-effort").innerHTML = efforts.map((e) => `<option value="${e}">${labels[e] || e}</option>`).join("");
+}
+
+function syncBottomControls() {
+  const r = state.activeRoom;
+  if (!r) return;
+  const hasCodex = r.members.includes("codex");
+  const hasAgy = r.members.includes("antigravity");
+  $("controls-codex").classList.toggle("hidden", !hasCodex);
+  $("controls-agy").classList.toggle("hidden", !hasAgy);
+
+  // Dynamically render @ quick-mention chips for ALL members in current group room!
+  const atSlot = $("at-chips-slot");
+  if (atSlot) {
+    if (r.members.length > 1) {
+      const mentionTag = { codex: "@Codex", antigravity: "@Antigravity", claude: "@Claude", deepseek: "@DeepSeek", doubao: "@豆包" };
+      atSlot.innerHTML = r.members
+        .map((m) => `<button class="at-chip" data-insert-at="${mentionTag[m] || `@${m}`}" title="仅唤醒 ${escapeHtml(agentMeta(m).name)}">${mentionTag[m] || `@${m}`}</button>`)
+        .join("");
+      atSlot.querySelectorAll("[data-insert-at]").forEach((btn) => {
+        btn.onclick = () => {
+          const inp = $("composer-input");
+          inp.value = `${btn.dataset.insertAt} ` + inp.value;
+          autoGrowInput();
+          inp.focus();
+        };
+      });
+    } else {
+      atSlot.innerHTML = "";
+    }
+  }
+
+  // Dynamically render bottom model capsules for extra members (Claude / DeepSeek / Doubao)
+  const extraSlot = $("controls-extras");
+  if (extraSlot) {
+    const extraMems = r.members.filter((m) => !["codex", "antigravity"].includes(m));
+    extraSlot.innerHTML = extraMems.map((id) => {
+      const am = agentMeta(id);
+      const st = state.engines[id] || {};
+      const models = st.models || [];
+      const cur = st.default_model || (models[0]?.id || "");
+      return `
+        <div class="native-capsule">
+          <span class="capsule-mark ${am.cls}">${am.icon}<span>${escapeHtml(am.name)}</span></span>
+          <select class="ghost-select" data-extra-model="${id}" title="${escapeHtml(am.name)} 模型">
+            ${models.map((m) => `<option value="${escapeHtml(m.id)}" ${m.id === cur ? "selected" : ""}>${escapeHtml(m.name)}</option>`).join("")}
+          </select>
+        </div>`;
+    }).join("");
+    extraSlot.querySelectorAll("[data-extra-model]").forEach((sel) => {
+      sel.onchange = async (e) => {
+        await api(`/api/engines/${sel.dataset.extraModel}/model`, {
+          method: "POST",
+          body: JSON.stringify({ model: e.target.value, room_id: state.activeRoomId }),
+        });
+      };
+    });
+  }
+
+  if (hasCodex) {
+    setSelectValue($("sel-codex-model"), r.codex_model);
+    refreshCodexEffortOptions();
+    setSelectValue($("sel-codex-effort"), r.codex_effort);
+    setSelectValue($("sel-codex-approval"), r.codex_approval);
+    setSelectValue($("sel-codex-sandbox"), r.codex_sandbox);
+  }
+  if (hasAgy) {
+    setSelectValue($("sel-agy-model"), r.agy_model);
+    setSelectValue($("sel-agy-effort"), r.agy_effort);
+    setSelectValue($("sel-agy-mode"), r.agy_mode);
+  }
+}
+
+function setSelectValue(sel, val) {
+  if (!sel || !val) return;
+  if ([...sel.options].some((o) => o.value === val)) sel.value = val;
+}
+
+function renderPluginsPane() {
+  const a = state.engines.antigravity;
+  if (a) {
+    $("agy-quota-box").innerHTML = (a.usage || []).length
+      ? a.usage.map((u) => `<div><strong>${escapeHtml(u.group)}</strong> · ${escapeHtml(u.window)}：<b>${escapeHtml(u.remaining)}</b></div>`).join("")
+      : "暂无配额数据";
+    $("agy-plugins-box").innerHTML = (a.plugins || []).length
+      ? `<div style="margin-top:8px"><b>已装插件</b><br/>${a.plugins.map((p) => `· ${escapeHtml(p)}`).join("<br/>")}</div>`
+      : "";
+  }
+  const c = state.engines.codex;
+  if (c) {
+    const pNames = (c.plugins || []).map((p) => (typeof p === "string" ? p : p.name || p.id || JSON.stringify(p)));
+    const mNames = (c.mcp_servers || []).map((m) => (typeof m === "string" ? m : `${m.name || m.id} (${m.status || "ok"})`));
+    $("codex-plugins-box").innerHTML =
+      `<div><b>Provider：</b>${escapeHtml(c.provider || "-")}</div>` +
+      `<div><b>插件：</b>${pNames.length ? pNames.map(escapeHtml).join("、") : "默认"}</div>` +
+      `<div><b>MCP：</b>${mNames.length ? mNames.map(escapeHtml).join("、") : "默认"}</div>`;
+  }
+}
+
+// ---------- Rooms & Navigation History ----------
+
+async function loadRooms() {
+  const data = await api("/api/rooms");
+  state.rooms = data.rooms || [];
+  renderRoomList();
+  if (!state.activeRoomId && state.rooms.length) {
+    await selectRoom(state.rooms[0].id);
+  }
+}
+
+function renderRoomList() {
+  const list = $("room-list");
+  list.innerHTML = "";
+  for (const r of state.rooms) {
+    const el = document.createElement("div");
+    el.className = `room-item ${r.id === state.activeRoomId ? "active" : ""}`;
+    const glyph = r.members.length > 1 ? SVG.group : agentMeta(r.members[0]).icon;
+    el.innerHTML = `
+      <span class="room-glyph">${glyph}</span>
+      <div class="room-item-body">
+        <div class="room-item-title">${escapeHtml(r.title)}</div>
+        <div class="room-item-sub">${escapeHtml(r.workspace_dir.split(/[\\/]/).pop() || r.workspace_dir)}</div>
+      </div>
+      ${r.unread_count > 0 ? `<span class="unread-dot">${r.unread_count}</span>` : ""}
+      <button class="room-del-btn" title="删除会话">${SVG.close}</button>
+    `;
+    el.addEventListener("click", (e) => {
+      if (e.target.closest(".room-del-btn")) {
+        e.stopPropagation();
+        openDeleteRoomModal(r);
+        return;
+      }
+      selectRoom(r.id);
+    });
+    list.appendChild(el);
+  }
+}
+
+function updateNavButtons() {
+  $("btn-nav-back").disabled = state.navIndex <= 0;
+  $("btn-nav-fwd").disabled = state.navIndex < 0 || state.navIndex >= state.navHistory.length - 1;
+}
+
+async function selectRoom(roomId, fromHistory = false) {
+  if (state.live.active && roomId !== state.activeRoomId) {
+    stopLiveCall();
+    showToast("已切换会话，上一段 Live 通话已自动挂断");
+  }
+  if (!fromHistory && roomId !== state.activeRoomId) {
+    state.navHistory = state.navHistory.slice(0, state.navIndex + 1);
+    state.navHistory.push(roomId);
+    state.navIndex = state.navHistory.length - 1;
+  }
+  updateNavButtons();
+  state.activeRoomId = roomId;
+  const r = state.rooms.find((x) => x.id === roomId);
+  if (r) r.unread_count = 0;
+  const data = await api(`/api/rooms/${roomId}/messages`);
+  state.activeRoom = data.room;
+  state.messages = data.messages || [];
+  renderRoomList();
+  renderRoomHeader();
+  syncBottomControls();
+  renderAllMessages();
+  refreshGitDiff();
+}
+
+function renderRoomHeader() {
+  const r = state.activeRoom;
+  if (!r) return;
+  $("active-room-title").textContent = r.title;
+  const isGroup = r.members.length > 1;
+  $("active-room-badge").textContent = isGroup ? `${r.members.length} 位伙伴` : agentMeta(r.members[0]).name;
+  const inviteBtn = $("btn-invite-peer");
+  const remainCount = AGENT_REGISTRY.filter((ag) => !r.members.includes(ag.id)).length;
+  inviteBtn.classList.remove("hidden");
+  inviteBtn.textContent = remainCount > 0 ? "+ 邀请成员" : "管理成员";
+  inviteBtn.title = remainCount > 0
+    ? "邀请其他智能体加入当前对话，共享历史上下文继续协作"
+    : "查看或管理当前群聊成员";
+  $("active-workspace").textContent = r.workspace_dir;
+  const modeVal = ["natural", "confirm_first", "pipeline"].includes(r.collab_mode) ? r.collab_mode : "natural";
+  $("select-collab-mode").value = modeVal;
+  $("select-collab-mode").classList.toggle("hidden", !isGroup);
+  $("btn-cross-review").classList.toggle("hidden", !isGroup);
+}
+
+function renderBusyBar() {
+  const busy = state.busyEngines.length > 0;
+  $("busy-bar").classList.toggle("hidden", !busy);
+  $("btn-stop").classList.toggle("hidden", !busy);
+  $("btn-send").classList.toggle("hidden", busy);
+  if (busy) {
+    const names = state.busyEngines.map((e) => agentMeta(e).name).join(" · ");
+    $("busy-text").textContent = `${names} 正在构思回应…`;
+  }
+}
+
+// ---------- Daily Curated Suggestions & Welcome Canvas ----------
+
+function getDailySuggestions() {
+  const r = state.activeRoom;
+  const key = !r || r.members.length > 1 ? "group" : r.members[0] === "codex" ? "codex" : "antigravity";
+  const pool = SUGGESTION_POOLS[key] || SUGGESTION_POOLS.group;
+  const d = new Date();
+  const daySeed = d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
+  const start = ((daySeed % pool.length) + state.suggestionOffset * 3) % pool.length;
+  const picked = [];
+  for (let i = 0; i < 3; i++) picked.push(pool[(start + i) % pool.length]);
+  return picked;
+}
+
+function renderAllMessages() {
+  const list = $("message-list");
+  list.innerHTML = "";
+  if (!state.messages.length) {
+    list.appendChild(buildWelcomeEl());
+    return;
+  }
+  for (const m of state.messages) appendMessageEl(m);
+  scrollToBottom();
+}
+
+function buildWelcomeEl() {
+  const r = state.activeRoom;
+  const isGroup = !r || r.members.length > 1;
+  const memberNames = r
+    ? r.members.map((m) => agentMeta(m).name).join(" 与 ")
+    : "Codex 与 Antigravity";
+  const subText = isGroup
+    ? `${memberNames} 同席共思 · 直接开聊，谁先就绪谁先应声；复杂任务由伙伴们自主商议配合。`
+    : `正在与 ${memberNames} 一对一对话 · 完整保留其原生工具、模型与上下文能力。`;
+
+  const suggestions = getDailySuggestions();
+  const div = document.createElement("div");
+  div.className = "welcome-canvas";
+  div.innerHTML = `
+    <img class="welcome-logo" src="/static/favicon.svg" alt="星屿" />
+    <div class="welcome-title">星屿 · Aether</div>
+    <div class="welcome-sub">${escapeHtml(subText)}</div>
+    <div class="welcome-chips-wrap">
+      <div class="welcome-chips">
+        ${suggestions.map((s) => `<button class="welcome-chip" data-seed="${escapeHtml(s.prompt)}">${escapeHtml(s.label)}</button>`).join("")}
+      </div>
+      <button class="welcome-shuffle" id="btn-shuffle-prompts" title="换一组推荐话题">${SVG.refresh}<span>换一组灵感</span></button>
+    </div>
+  `;
+  div.querySelectorAll("[data-seed]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $("composer-input").value = btn.dataset.seed;
+      autoGrowInput();
+      $("composer-input").focus();
+    });
+  });
+  div.querySelector("#btn-shuffle-prompts").addEventListener("click", () => {
+    state.suggestionOffset += 1;
+    renderAllMessages();
+  });
+  return div;
+}
+
+function appendMessageEl(m) {
+  $("message-list").appendChild(buildMessageEl(m));
+}
+
+function updateMessageDom(m) {
+  const existing = document.querySelector(`[data-msg-id="${m.id}"]`);
+  const next = buildMessageEl(m);
+  if (existing) {
+    const oldDetails = [...existing.querySelectorAll("details")].map((d) => d.open);
+    const newDetails = [...next.querySelectorAll("details")];
+    newDetails.forEach((d, i) => { if (oldDetails[i] !== undefined) d.open = oldDetails[i]; });
+    existing.replaceWith(next);
+  } else {
+    appendMessageEl(m);
+  }
+}
+
+function buildMessageEl(m) {
+  if (m.kind === "divider") {
+    const div = document.createElement("div");
+    div.className = "system-divider";
+    div.dataset.msgId = m.id;
+    const tip = m.meta?.tooltip ? `<span class="divider-info" title="${escapeHtml(m.meta.tooltip)}">i</span>` : "";
+    div.innerHTML = `<span class="divider-pill">${SVG.cube}<span>${escapeHtml(m.content)}</span>${tip}</span>`;
+    return div;
+  }
+
+  if (m.kind === "plan_card") {
+    const card = document.createElement("div");
+    card.className = "plan-card";
+    card.dataset.msgId = m.id;
+    const st = m.meta?.plan_status || "waiting";
+    card.innerHTML = `
+      <div class="plan-card-title">分工方案已对齐</div>
+      <div class="plan-card-desc">${escapeHtml(m.content)}</div>
+      <div class="plan-card-actions">
+        ${
+          st === "waiting"
+            ? `<button class="mini-btn" data-approve="normal">批准开工并交叉核验</button>
+               <button class="mini-btn ghost" data-approve="swap">互换角色开工</button>`
+            : `<span class="dot-pill ok">${st === "swapped_running" ? "已互换角色开工" : "已批准执行"}</span>`
+        }
+      </div>
+    `;
+    card.querySelectorAll("[data-approve]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await api(`/api/rooms/${state.activeRoomId}/approve-plan`, {
+          method: "POST",
+          body: JSON.stringify({ card_msg_id: m.id, swap_roles: btn.dataset.approve === "swap" }),
+        });
+      });
+    });
+    return card;
+  }
+
+  const row = document.createElement("div");
+  row.className = `msg-row ${m.sender}`;
+  row.dataset.msgId = m.id;
+  const isUser = m.sender === "user";
+  const timeStr = new Date((m.created_at || Date.now() / 1000) * 1000).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+
+  // Thinking drawer: ALWAYS collapsed by default!
+  let thinkingHtml = "";
+  if (m.thinking) {
+    const isThinkingNow = m.status === "streaming" && !m.content;
+    const label = isThinkingNow ? `思考中 · ${m.thinking.length} 字` : `已思考 · ${m.thinking.length} 字`;
+    thinkingHtml = `
+      <details class="drawer">
+        <summary>${SVG.chev}${isThinkingNow ? `<span class="pulse-dot"></span>` : ""}<span>${label}</span></summary>
+        <div class="thinking-body">${escapeHtml(m.thinking)}</div>
+      </details>`;
+  }
+
+  // Tool calls drawer: ALWAYS collapsed by default!
+  let toolsHtml = "";
+  if (m.tool_calls && m.tool_calls.length) {
+    const runningTool = m.tool_calls.find((t) => t.status === "running");
+    const toolSummary = runningTool
+      ? `正在运行 ${escapeHtml(runningTool.name)}（共 ${m.tool_calls.length} 步）`
+      : `已执行 ${m.tool_calls.length} 项操作`;
+    const items = m.tool_calls.map((tc) => {
+      const badge = tc.status === "running" ? "进行中" : tc.status === "failed" ? "失败" : "完成";
+      return `<div class="tool-item"><div class="tool-head"><span>${escapeHtml(tc.name)}</span><span class="muted-text">· ${badge}</span></div>${tc.detail ? `<div class="tool-detail">${escapeHtml(tc.detail)}</div>` : ""}</div>`;
+    }).join("");
+    toolsHtml = `
+      <details class="drawer">
+        <summary>${SVG.chev}${runningTool ? `<span class="pulse-dot"></span>` : ""}<span>${toolSummary}</span></summary>
+        <div class="tool-list">${items}</div>
+      </details>`;
+  }
+
+  let attHtml = "";
+  if (m.attachments && m.attachments.length) {
+    attHtml = `<div class="att-grid">${m.attachments.map((a) => {
+      const thumb = a.is_inline_image
+        ? `<img class="att-thumb" src="/api/fs/preview?path=${encodeURIComponent(a.path)}" data-preview-src="/api/fs/preview?path=${encodeURIComponent(a.path)}" />`
+        : `<span>${a.is_dir ? SVG.folder : SVG.file}</span>`;
+      const routeBadge = a.routing_mode === "local_path_tool" ? " · 本地直读" : "";
+      return `
+        <div class="att-card">
+          ${thumb}
+          <div class="att-info">
+            <div class="att-name" title="${escapeHtml(a.path)}">${escapeHtml(a.name)}</div>
+            <div class="att-sub">${escapeHtml(a.size_label || "")}${routeBadge}</div>
+          </div>
+          <div class="att-btns">
+            <button class="msg-act-btn" data-reveal="${escapeHtml(a.path)}">定位</button>
+            <button class="msg-act-btn" data-open="${escapeHtml(a.path)}">打开</button>
+          </div>
+        </div>`;
+    }).join("")}</div>`;
+  }
+
+  const contentHtml = m.content
+    ? renderMarkdown(m.content)
+    : m.status === "streaming" && !m.thinking && !(m.tool_calls && m.tool_calls.length)
+    ? `<span class="muted-text">正在组织回复…</span>`
+    : "";
+
+  if (isUser) {
+    const liveTag = m.meta?.live ? `<span class="msg-badge" style="margin-right:6px">语音</span>` : "";
+    row.innerHTML = `<div class="msg-col"><div class="msg-bubble"><div class="msg-content">${liveTag}${contentHtml}</div>${attHtml}</div></div>`;
+  } else {
+    const am = agentMeta(m.sender);
+    const otherMember = (state.activeRoom?.members || []).find((x) => x !== m.sender);
+    const peerLabel = otherMember ? agentMeta(otherMember).name : "";
+    const actionsHtml = m.status !== "streaming"
+      ? `<div class="msg-actions">
+           <button class="msg-act-btn" data-copy-msg>${SVG.copy}<span>复制</span></button>
+           ${otherMember
+             ? `<button class="msg-act-btn" data-quote-peer="${otherMember}" data-inc-think="0">${SVG.forward}<span>转给 @${peerLabel}</span></button>
+                ${m.thinking ? `<button class="msg-act-btn" data-quote-peer="${otherMember}" data-inc-think="1">含思考转给 @${peerLabel}</button>` : ""}`
+             : ""}
+         </div>`
+      : "";
+    row.innerHTML = `
+      <div class="msg-avatar avatar-${am.cls}">${am.icon}</div>
+      <div class="msg-col">
+        <div class="msg-meta">
+          <span class="msg-sender-name">${escapeHtml(am.name)}</span>
+          ${m.model_badge ? `<span class="msg-badge">${escapeHtml(m.model_badge)}</span>` : ""}
+          <span>${timeStr}</span>
+        </div>
+        <div class="msg-bubble">${thinkingHtml}${toolsHtml}${contentHtml ? `<div class="msg-content">${contentHtml}</div>` : ""}${attHtml}</div>
+        ${actionsHtml}
+      </div>`;
+  }
+
+  row.querySelectorAll("[data-reveal]").forEach((b) => b.addEventListener("click", () => api("/api/fs/reveal", { method: "POST", body: JSON.stringify({ path: b.dataset.reveal }) })));
+  row.querySelectorAll("[data-open]").forEach((b) => b.addEventListener("click", () => api("/api/fs/open", { method: "POST", body: JSON.stringify({ path: b.dataset.open }) })));
+  row.querySelectorAll(".path-chip").forEach((chip) => {
+    chip.addEventListener("click", () => api("/api/fs/reveal", { method: "POST", body: JSON.stringify({ path: chip.dataset.path }) }));
+    chip.addEventListener("contextmenu", (e) => { e.preventDefault(); api("/api/fs/open", { method: "POST", body: JSON.stringify({ path: chip.dataset.path }) }); });
+  });
+  row.querySelectorAll("[data-copy-code]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const codeEl = row.querySelector(`[data-code-slot="${btn.dataset.copyCode}"]`);
+      if (codeEl) {
+        navigator.clipboard?.writeText(codeEl.textContent || "");
+        btn.textContent = "已复制";
+        setTimeout(() => (btn.textContent = "复制"), 1200);
+      }
+    });
+  });
+  row.querySelectorAll("[data-preview-src]").forEach((img) => img.addEventListener("click", () => { $("lightbox-img").src = img.dataset.previewSrc; $("lightbox").classList.remove("hidden"); }));
+  const copyBtn = row.querySelector("[data-copy-msg]");
+  if (copyBtn) {
+    copyBtn.addEventListener("click", () => {
+      navigator.clipboard?.writeText(m.content || "");
+      const sp = copyBtn.querySelector("span");
+      if (sp) sp.textContent = "已复制";
+      setTimeout(() => { if (sp) sp.textContent = "复制"; }, 1200);
+    });
+  }
+  row.querySelectorAll("[data-quote-peer]").forEach((b) => b.addEventListener("click", () =>
+    api(`/api/rooms/${state.activeRoomId}/quote`, {
+      method: "POST",
+      body: JSON.stringify({ msg_id: m.id, target_engine: b.dataset.quotePeer, include_thinking: b.dataset.incThink === "1" }),
+    })
+  ));
+  return row;
+}
+
+function scrollToBottom() {
+  const list = $("message-list");
+  list.scrollTop = list.scrollHeight;
+}
+
+// ---------- Approvals & Attachments ----------
+
+function renderApprovals() {
+  const dock = $("approval-dock");
+  if (!state.pendingApprovals.length) {
+    dock.classList.add("hidden");
+    dock.innerHTML = "";
+    return;
+  }
+  dock.classList.remove("hidden");
+  dock.innerHTML = state.pendingApprovals.map((a) => `
+    <div class="approval-item">
+      <div><div><strong>${escapeHtml(a.title)}</strong></div><div class="approval-detail">${escapeHtml(a.detail)}</div></div>
+      <div class="approval-btns">
+        ${(a.options || []).map((o) => `<button class="mini-btn ${o.id.includes("decline") || o.id.includes("cancel") ? "ghost" : ""}" data-aid="${a.id}" data-dec="${escapeHtml(o.id)}">${escapeHtml(o.label)}</button>`).join("")}
+      </div>
+    </div>`).join("");
+  dock.querySelectorAll("[data-aid]").forEach((btn) => btn.addEventListener("click", () =>
+    api(`/api/approvals/${btn.dataset.aid}`, { method: "POST", body: JSON.stringify({ decision: btn.dataset.dec }) })
+  ));
+}
+
+function renderPendingAttachments() {
+  const box = $("pending-attachments");
+  if (!state.pendingAttachments.length) { box.classList.add("hidden"); box.innerHTML = ""; return; }
+  box.classList.remove("hidden");
+  box.innerHTML = state.pendingAttachments.map((a, idx) => `
+    <span class="pending-att-pill" title="${escapeHtml(a.path)}">
+      ${a.is_dir ? SVG.folder : SVG.file}
+      <span>${escapeHtml(a.name)} · ${escapeHtml(a.size_label)}</span>
+      <button data-rm-att="${idx}">×</button>
+    </span>`).join("");
+  box.querySelectorAll("[data-rm-att]").forEach((b) => b.addEventListener("click", () => {
+    state.pendingAttachments.splice(Number(b.dataset.rmAtt), 1);
+    renderPendingAttachments();
+  }));
+}
+
+async function attachLocalPath(path) {
+  if (!path) return;
+  const res = await api("/api/attachments/local-path", { method: "POST", body: JSON.stringify({ path }) });
+  state.pendingAttachments.push(res.attachment);
+  renderPendingAttachments();
+}
+
+async function uploadFileObj(file) {
+  const fd = new FormData();
+  fd.append("file", file, file.name || "paste.png");
+  const res = await api("/api/attachments/upload", { method: "POST", body: fd });
+  state.pendingAttachments.push(res.attachment);
+  renderPendingAttachments();
+}
+
+// ---------- In-App Custom Modals (ZERO 127.0.0.1 browser popups!) ----------
+
+function openModal(title, html) {
+  $("modal-title").textContent = title;
+  $("modal-body").innerHTML = html;
+  $("modal-backdrop").classList.remove("hidden");
+}
+
+function closeModal() {
+  state.updateModalOpen = false;
+  $("modal-backdrop").classList.add("hidden");
+}
+
+// ---------- In-App Online Updater (Antigravity / Codex Style) ----------
+
+function formatBytes(b) {
+  const n = Number(b || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function applyUpdateState(u) {
+  state.updateState = u;
+  renderUpdateButton();
+  if (u.status === "available" && u.latest_version && state.updateNotifiedVersion !== u.latest_version) {
+    state.updateNotifiedVersion = u.latest_version;
+    showToast(`发现新版本 v${u.latest_version}，点击右上角按钮即可一键下载并重启更新`, 5200);
+  }
+  if (state.updateModalOpen) {
+    renderUpdateDynamicSlot();
+  }
+}
+
+async function loadUpdateState() {
+  try {
+    const u = await api("/api/update/state");
+    applyUpdateState(u);
+  } catch {}
+}
+
+function renderUpdateButton() {
+  const btn = $("btn-update");
+  const lbl = $("btn-update-label");
+  if (!btn || !lbl) return;
+  const u = state.updateState;
+  btn.classList.remove("has-update", "downloading", "ready");
+  if (!u) {
+    lbl.classList.add("hidden");
+    return;
+  }
+  const ver = u.current_version || "";
+  if (u.status === "available") {
+    btn.classList.add("has-update");
+    lbl.textContent = `更新 v${u.latest_version}`;
+    lbl.classList.remove("hidden");
+    btn.title = `发现新版本 v${u.latest_version}（当前 v${ver}），点击下载更新`;
+  } else if (u.status === "downloading") {
+    btn.classList.add("downloading");
+    lbl.textContent = `下载 ${Math.round(u.percent || 0)}%`;
+    lbl.classList.remove("hidden");
+    btn.title = `正在下载 v${u.latest_version} (${Math.round(u.percent || 0)}%)`;
+  } else if (u.status === "verifying") {
+    btn.classList.add("downloading");
+    lbl.textContent = "校验中…";
+    lbl.classList.remove("hidden");
+    btn.title = "正在校验安装包 SHA-256 完整性";
+  } else if (u.status === "ready") {
+    btn.classList.add("ready");
+    lbl.textContent = "重启更新";
+    lbl.classList.remove("hidden");
+    btn.title = `v${u.latest_version} 已下载就绪，点击立即重启并完成更新`;
+  } else if (u.status === "installing") {
+    btn.classList.add("ready");
+    lbl.textContent = "正在更新…";
+    lbl.classList.remove("hidden");
+    btn.title = "正在静默安装更新并自动重启";
+  } else {
+    lbl.classList.add("hidden");
+    btn.title = `版本与在线更新（当前 v${ver}）`;
+  }
+}
+
+function renderUpdateDynamicSlot() {
+  const slot = $("upd-dynamic-slot");
+  if (!slot) return;
+  const u = state.updateState || { status: "idle", current_version: "1.0.2" };
+  let statusBadge = `<span class="update-ver-pill">v${escapeHtml(u.current_version)}</span>`;
+  let statusDesc = "点击「检查更新」获取最新版本。";
+  let extraHtml = "";
+  let actionsHtml = `<button id="upd-btn-check" class="mini-btn ghost" type="button">检查更新</button>`;
+
+  if (u.status === "checking") {
+    statusDesc = "正在连接更新源检查最新版本…";
+    actionsHtml = `<button class="mini-btn ghost" type="button" disabled>检查中…</button>`;
+  } else if (u.status === "up_to_date") {
+    statusBadge += `<span class="update-ver-pill ok">已是最新</span>`;
+    statusDesc = `当前已是最新版本（v${escapeHtml(u.latest_version || u.current_version)}）。`;
+  } else if (u.status === "unconfigured") {
+    statusBadge += `<span class="update-ver-pill">未配置更新源</span>`;
+    statusDesc = u.error || "请展开下方「更新源设置」，填写您的 GitHub 仓库（如 用户名/仓库名）或 latest.json 地址。";
+  } else if (u.status === "available") {
+    statusBadge += `<span class="update-ver-pill new">新版本 v${escapeHtml(u.latest_version)}</span>`;
+    statusDesc = `检测到新版本 v${escapeHtml(u.latest_version)}${u.total_bytes ? `（约 ${formatBytes(u.total_bytes)}）` : ""}，点击下方按钮自动下载。`;
+    if (u.release_notes) {
+      extraHtml += `<div class="update-notes-box">${escapeHtml(u.release_notes)}</div>`;
+    }
+    actionsHtml = `
+      <button id="upd-btn-check" class="mini-btn ghost" type="button">重新检查</button>
+      <button id="upd-btn-download" class="mini-btn" type="button">立即下载更新</button>
+    `;
+  } else if (u.status === "downloading" || u.status === "verifying") {
+    const pct = Math.min(100, Math.max(0, Number(u.percent || 0)));
+    statusBadge += `<span class="update-ver-pill new">${u.status === "verifying" ? "SHA-256 校验中" : `下载中 ${pct.toFixed(1)}%`}</span>`;
+    statusDesc = u.status === "verifying" ? "下载完成，正在验证安装包完整性…" : `正在后台下载 v${escapeHtml(u.latest_version)}…`;
+    extraHtml += `
+      <div class="update-progress-wrap">
+        <div class="update-progress-track"><div class="update-progress-fill" style="width:${pct}%"></div></div>
+        <div class="update-progress-meta">
+          <span>${formatBytes(u.downloaded_bytes)} / ${u.total_bytes ? formatBytes(u.total_bytes) : "计算中"}</span>
+          <span>${u.speed_bps ? `${formatBytes(u.speed_bps)}/s` : `${pct.toFixed(0)}%`}</span>
+        </div>
+      </div>
+    `;
+    actionsHtml = `<button id="upd-btn-cancel" class="mini-btn ghost" type="button">取消下载</button>`;
+  } else if (u.status === "ready") {
+    statusBadge += `<span class="update-ver-pill ok">v${escapeHtml(u.latest_version)} 已就绪</span>`;
+    statusDesc = `安装包已下载${u.sha256_verified ? "并通过 SHA-256 完整性校验 ✓" : ""}。点击下方按钮将自动静默升级并重启，您的聊天记录与配置会完整保留。`;
+    if (u.release_notes) {
+      extraHtml += `<div class="update-notes-box">${escapeHtml(u.release_notes)}</div>`;
+    }
+    actionsHtml = `
+      <button id="upd-btn-check" class="mini-btn ghost" type="button">重新检查</button>
+      <button id="upd-btn-install" class="mini-btn" type="button">重启并立即更新</button>
+    `;
+  } else if (u.status === "installing") {
+    statusBadge += `<span class="update-ver-pill ok">正在安装重启…</span>`;
+    statusDesc = "正在关闭当前窗口并静默升级到新版本，几秒后将自动重新打开「星屿 · Aether」…";
+    actionsHtml = `<button class="mini-btn" type="button" disabled>重启更新中…</button>`;
+  } else if (u.status === "error") {
+    statusBadge += `<span class="update-ver-pill" style="color:var(--err-dot)">检查/下载失败</span>`;
+    statusDesc = u.error || "更新过程中发生错误，请检查网络或更新源设置后重试。";
+    actionsHtml = `
+      <button id="upd-btn-check" class="mini-btn ghost" type="button">重试检查</button>
+      ${u.download_url ? `<button id="upd-btn-download" class="mini-btn" type="button">重试下载</button>` : ""}
+    `;
+  }
+
+  slot.innerHTML = `
+    <div class="update-hero">
+      <div style="display:flex;flex-direction:column;gap:5px;min-width:0;flex:1">
+        <div class="update-ver-row">
+          <strong>星屿 · Aether</strong>
+          ${statusBadge}
+        </div>
+        <div class="muted-text" style="line-height:1.5">${escapeHtml(statusDesc)}</div>
+      </div>
+    </div>
+    ${extraHtml}
+    <div class="auth-row" style="justify-content:flex-end">${actionsHtml}</div>
+  `;
+
+  const btnCheck = $("upd-btn-check");
+  if (btnCheck) btnCheck.onclick = async () => {
+    try {
+      const r = await api("/api/update/check", { method: "POST" });
+      applyUpdateState(r);
+    } catch (e) { showToast("检查失败：" + e.message); }
+  };
+  const btnDl = $("upd-btn-download");
+  if (btnDl) btnDl.onclick = async () => {
+    try {
+      const r = await api("/api/update/download", { method: "POST" });
+      applyUpdateState(r);
+    } catch (e) { showToast("开始下载失败：" + e.message); }
+  };
+  const btnCancel = $("upd-btn-cancel");
+  if (btnCancel) btnCancel.onclick = async () => {
+    try {
+      const r = await api("/api/update/cancel", { method: "POST" });
+      applyUpdateState(r);
+    } catch {}
+  };
+  const btnInstall = $("upd-btn-install");
+  if (btnInstall) btnInstall.onclick = async () => {
+    try {
+      btnInstall.disabled = true;
+      btnInstall.textContent = "正在重启安装…";
+      const r = await api("/api/update/install", { method: "POST" });
+      if (!r.restarting) {
+        showToast("当前为源码调试模式，已拉起安装向导窗口");
+      }
+    } catch (e) {
+      showToast("启动更新失败：" + e.message);
+      renderUpdateDynamicSlot();
+    }
+  };
+}
+
+async function openUpdateModal() {
+  await loadUpdateState();
+  const u = state.updateState || { config: {} };
+  const cfg = u.config || {};
+  const presets = cfg.mirror_presets || [
+    { id: "direct", name: "直连 GitHub（默认 / 代理环境推荐）" },
+    { id: "ghfast", name: "国内加速 · ghfast.top" },
+    { id: "ghproxy", name: "国内加速 · gh-proxy.com" },
+  ];
+  const settingsOpen = !cfg.source ? "open" : "";
+  const mirrorOptions = [
+    ...presets.map((p) => `<option value="${escapeHtml(p.id)}" ${cfg.mirror_mode === p.id ? "selected" : ""}>${escapeHtml(p.name)}</option>`),
+    `<option value="custom" ${cfg.mirror_mode === "custom" ? "selected" : ""}>自定义加速镜像前缀</option>`,
+  ].join("");
+
+  state.updateModalOpen = true;
+  openModal("版本与在线更新", `
+    <div id="upd-dynamic-slot" style="display:flex;flex-direction:column;gap:10px"></div>
+    <details class="drawer update-settings-drawer" ${settingsOpen}>
+      <summary>${SVG.chev}<span>更新源设置（GitHub Releases / 国内镜像 / 自定义源）</span></summary>
+      <div class="update-settings-body">
+        <div class="field-group">
+          <label class="field-label">GitHub 仓库（owner/repo）或自定义 latest.json 网址</label>
+          <input id="upd-source" class="field-input" type="text" value="${escapeHtml(cfg.source || "")}" placeholder="例如：yourname/aether-desk 或 https://.../latest.json" />
+        </div>
+        <div class="field-group">
+          <label class="field-label">下载线路（支持国内镜像加速，失败自动回退直连）</label>
+          <select id="upd-mirror-mode" class="field-input">${mirrorOptions}</select>
+        </div>
+        <div id="upd-custom-mirror-row" class="field-group ${cfg.mirror_mode === "custom" ? "" : "hidden"}">
+          <label class="field-label">自定义镜像前缀 URL</label>
+          <input id="upd-custom-mirror" class="field-input" type="text" value="${escapeHtml(cfg.custom_mirror || "")}" placeholder="例如：https://ghfast.top/" />
+        </div>
+        <div class="field-group">
+          <label class="field-label">GitHub Token（仅私有仓库需要，公开仓库留空即可）${cfg.has_github_token ? ` · 已保存 ${escapeHtml(cfg.token_masked)}` : ""}</label>
+          <input id="upd-token" class="field-input" type="password" placeholder="${cfg.has_github_token ? "留空保持现有 Token，输入新值可替换" : "ghp_...（公开仓库无需填写）"}" />
+        </div>
+        <label class="update-check-row">
+          <input id="upd-auto-check" type="checkbox" ${cfg.auto_check !== false ? "checked" : ""} />
+          <span>每次打开「星屿 · Aether」时自动静默检查更新</span>
+        </label>
+        <div class="auth-row" style="justify-content:flex-end">
+          ${cfg.has_github_token ? `<button id="upd-clear-token" class="mini-btn ghost" type="button">清除 Token</button>` : ""}
+          <button id="upd-save-cfg" class="mini-btn" type="button">保存设置并立即检查</button>
+        </div>
+      </div>
+    </details>
+  `);
+
+  renderUpdateDynamicSlot();
+
+  $("upd-mirror-mode").onchange = (e) => {
+    $("upd-custom-mirror-row").classList.toggle("hidden", e.target.value !== "custom");
+  };
+  const btnClearTok = $("upd-clear-token");
+  if (btnClearTok) {
+    btnClearTok.onclick = async () => {
+      const r = await api("/api/update/config", { method: "POST", body: JSON.stringify({ clear_token: true }) });
+      applyUpdateState(r);
+      showToast("已清除 GitHub Token");
+      openUpdateModal();
+    };
+  }
+  $("upd-save-cfg").onclick = async () => {
+    try {
+      const r = await api("/api/update/config", {
+        method: "POST",
+        body: JSON.stringify({
+          source: $("upd-source").value.trim(),
+          mirror_mode: $("upd-mirror-mode").value,
+          custom_mirror: $("upd-custom-mirror").value.trim(),
+          github_token: $("upd-token").value.trim() || undefined,
+          auto_check: $("upd-auto-check").checked,
+          check_now: true,
+        }),
+      });
+      applyUpdateState(r);
+      showToast("更新源配置已保存");
+    } catch (err) {
+      showToast("保存失败：" + err.message);
+    }
+  };
+
+  // Auto-trigger a fresh check when user opens the modal and source is configured & idle/up_to_date
+  if (cfg.source && ["idle", "up_to_date", "error"].includes(u.status)) {
+    api("/api/update/check", { method: "POST" }).then(applyUpdateState).catch(() => {});
+  }
+}
+
+function openInviteMemberModal() {
+  const room = state.activeRoom;
+  if (!room) return;
+  const currentMembers = [...(room.members || [])];
+  const selectedNew = new Set();
+
+  const renderBody = () => {
+    const existingHtml = currentMembers.map((id) => {
+      const ag = agentMeta(id);
+      const canRemove = currentMembers.length > 1;
+      return `
+        <div class="member-current-row">
+          <span class="engine-emblem ${ag.cls}">${ag.icon}</span>
+          <div style="flex:1;min-width:0">
+            <div style="font-weight:600;font-size:13px">${escapeHtml(ag.name)}</div>
+            <div class="muted-text">已在当前对话中</div>
+          </div>
+          ${canRemove
+            ? `<button class="subtle-pill" type="button" data-remove-member="${ag.id}">移出</button>`
+            : `<span class="dot-pill ok">当前成员</span>`}
+        </div>`;
+    }).join("");
+
+    const candidates = AGENT_REGISTRY.filter((ag) => !currentMembers.includes(ag.id));
+    const candidatesHtml = candidates.length
+      ? candidates.map((ag) => {
+          const isReady = !!state.engines[ag.id]?.ready;
+          const isSel = selectedNew.has(ag.id);
+          return `
+            <div class="agent-pick-card multi ${isSel ? "selected" : ""} ${!isReady ? "disabled" : ""}" data-invite-pick="${ag.id}">
+              <span class="agent-pick-check">${isSel ? "✓" : ""}</span>
+              <span class="engine-emblem ${ag.cls}">${ag.icon}</span>
+              <div style="flex:1;min-width:0">
+                <div style="font-weight:600;font-size:13px">${escapeHtml(ag.name)}</div>
+                <div class="muted-text">${escapeHtml(ag.desc)}</div>
+              </div>
+              ${isReady
+                ? `<span class="dot-pill ok">在线可邀请</span>`
+                : `<button class="subtle-pill" type="button" data-invite-login="${ag.id}">去登录</button>`}
+            </div>`;
+        }).join("")
+      : `<div class="muted-text" style="padding:8px 2px">所有可用智能体均已加入当前群聊。</div>`;
+
+    const canSubmit = selectedNew.size > 0;
+    openModal("邀请新智能体加入对话", `
+      <div class="field-group">
+        <label class="field-label">当前会话成员（${currentMembers.length} 位）</label>
+        <div class="agent-picker-list">${existingHtml}</div>
+      </div>
+      <div class="field-group">
+        <label class="field-label">选择要邀请的新伙伴（可多选，加入后自动读取当前历史上下文）</label>
+        <div class="agent-picker-list">${candidatesHtml}</div>
+      </div>
+      <div class="modal-footer">
+        <button id="inv-cancel" class="mini-btn ghost" type="button">关闭</button>
+        ${candidates.length ? `<button id="inv-submit" class="mini-btn" type="button" ${canSubmit ? "" : "disabled"}>确认邀请${selectedNew.size ? `（${selectedNew.size} 位）` : ""}</button>` : ""}
+      </div>
+    `);
+
+    document.querySelectorAll("[data-invite-login]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openEngineModal(btn.dataset.inviteLogin);
+      });
+    });
+
+    document.querySelectorAll("[data-remove-member]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const targetId = btn.dataset.removeMember;
+        const nextMembers = currentMembers.filter((m) => m !== targetId);
+        if (!nextMembers.length) return;
+        try {
+          const res = await api(`/api/rooms/${state.activeRoomId}`, {
+            method: "PATCH",
+            body: JSON.stringify({ members: nextMembers, emit_divider: true }),
+          });
+          if (res.room) {
+            state.activeRoom = res.room;
+            renderRoomHeader();
+            syncBottomControls();
+            if (state.live.active) renderLiveOrbs();
+          }
+          showToast(`已将 ${agentMeta(targetId).name} 移出当前对话`);
+          openInviteMemberModal();
+        } catch (err) {
+          showToast("移出失败：" + err.message);
+        }
+      });
+    });
+
+    document.querySelectorAll("[data-invite-pick]").forEach((card) => {
+      card.addEventListener("click", () => {
+        if (card.classList.contains("disabled")) {
+          showToast("该引擎尚未登录，请先点击右侧「去登录」完成配置");
+          return;
+        }
+        const id = card.dataset.invitePick;
+        if (selectedNew.has(id)) selectedNew.delete(id);
+        else selectedNew.add(id);
+        renderBody();
+      });
+    });
+
+    $("inv-cancel").onclick = closeModal;
+    const subBtn = $("inv-submit");
+    if (subBtn) {
+      subBtn.onclick = async () => {
+        if (!selectedNew.size) return;
+        const nextMembers = [...currentMembers, ...selectedNew];
+        const joinedNames = [...selectedNew].map((m) => agentMeta(m).name).join("、");
+        try {
+          const res = await api(`/api/rooms/${state.activeRoomId}`, {
+            method: "PATCH",
+            body: JSON.stringify({ members: nextMembers, emit_divider: true }),
+          });
+          if (res.room) {
+            state.activeRoom = res.room;
+            renderRoomHeader();
+            syncBottomControls();
+            if (state.live.active) renderLiveOrbs();
+          }
+          closeModal();
+          showToast(`已邀请 ${joinedNames} 加入当前对话`, 3600);
+        } catch (err) {
+          showToast("邀请失败：" + err.message);
+        }
+      };
+    }
+  };
+
+  renderBody();
+}
+
+function openCreateRoomModal(mode) {
+  const isGroup = mode === "group";
+  const selected = new Set(isGroup ? ["codex", "antigravity"] : ["codex"]);
+  let wsDir = state.activeRoom?.workspace_dir || "";
+
+  const renderBody = () => {
+    const cardsHtml = AGENT_REGISTRY.map((ag) => {
+      const stObj = state.engines[ag.id];
+      const isReady = !!stObj?.ready;
+      const isSel = selected.has(ag.id);
+      const badge = isReady ? "在线" : "未登录";
+      return `
+        <div class="agent-pick-card ${isGroup ? "multi" : "single"} ${isSel ? "selected" : ""} ${!isReady ? "disabled" : ""}" data-agent-pick="${ag.id}">
+          <span class="agent-pick-check">${isSel ? "✓" : ""}</span>
+          <span class="engine-emblem ${ag.cls}">${ag.icon}</span>
+          <div style="flex:1;min-width:0">
+            <div style="font-weight:600;font-size:13px">${escapeHtml(ag.name)}</div>
+            <div class="muted-text">${escapeHtml(ag.desc)}</div>
+          </div>
+          ${isReady
+            ? `<span class="dot-pill ok">${badge}</span>`
+            : `<button class="subtle-pill" type="button" data-goto-login="${ag.id}">去登录</button>`}
+        </div>`;
+    }).join("");
+
+    const canSubmit = selected.size > 0;
+    openModal(
+      isGroup ? "新建群聊" : "新建单聊",
+      `
+        <div class="field-group">
+          <label class="field-label">${isGroup ? "群聊昵称" : "会话名称（可选）"}</label>
+          <input id="cr-title" class="field-input" type="text" placeholder="${isGroup ? "例如：代码评审组、论文工作室（留空自动命名）" : "留空则默认使用伙伴名称"}" />
+        </div>
+        <div class="field-group">
+          <label class="field-label">${isGroup ? `选择加入群聊的智能体（已选 ${selected.size} 位）` : "选择对话智能体（单选）"}</label>
+          <div class="agent-picker-list">${cardsHtml}</div>
+        </div>
+        <div class="field-group">
+          <label class="field-label">绑定工作区目录</label>
+          <div class="auth-row">
+            <input id="cr-ws" class="field-input" style="flex:1" type="text" value="${escapeHtml(wsDir)}" />
+            <button id="cr-pick-ws" class="mini-btn ghost" type="button">浏览</button>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button id="cr-cancel" class="mini-btn ghost" type="button">取消</button>
+          <button id="cr-submit" class="mini-btn" type="button" ${canSubmit ? "" : "disabled"}>${isGroup ? "创建群聊" : "开始对话"}</button>
+        </div>
+      `
+    );
+
+    const titleEl = $("cr-title");
+    titleEl.focus();
+
+    document.querySelectorAll("[data-goto-login]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openEngineModal(btn.dataset.gotoLogin);
+      });
+    });
+
+    document.querySelectorAll("[data-agent-pick]").forEach((card) => {
+      card.addEventListener("click", () => {
+        const id = card.dataset.agentPick;
+        if (!state.engines[id]?.ready) return;
+        const curTitle = $("cr-title").value;
+        wsDir = $("cr-ws").value;
+        if (isGroup) {
+          // Group chat allows unchecking ALL members (submit button grays out when 0 selected!)
+          if (selected.has(id)) selected.delete(id);
+          else selected.add(id);
+        } else {
+          selected.clear();
+          selected.add(id);
+        }
+        renderBody();
+        $("cr-title").value = curTitle;
+      });
+    });
+
+    $("cr-pick-ws").onclick = async () => {
+      if (window.pywebview?.api?.pick_folder) {
+        const picked = await window.pywebview.api.pick_folder();
+        if (picked) { wsDir = picked; $("cr-ws").value = picked; }
+      }
+    };
+    $("cr-cancel").onclick = closeModal;
+    $("cr-submit").onclick = async () => {
+      const members = [...selected];
+      if (!members.length) return;
+      let title = $("cr-title").value.trim();
+      if (!title) {
+        title = members.map((m) => agentMeta(m).name).join(" · ");
+      }
+      const res = await api("/api/rooms", {
+        method: "POST",
+        body: JSON.stringify({
+          title,
+          kind: members.length > 1 ? "group" : members[0],
+          members,
+          workspace_dir: $("cr-ws").value.trim(),
+          collab_mode: "natural",
+        }),
+      });
+      closeModal();
+      await loadRooms();
+      await selectRoom(res.room.id);
+    };
+  };
+
+  renderBody();
+}
+
+function openRenameRoomModal() {
+  const r = state.activeRoom;
+  if (!r) return;
+  openModal("修改会话名称", `
+    <div class="field-group">
+      <label class="field-label">新的会话 / 群聊昵称</label>
+      <input id="rn-input" class="field-input" type="text" value="${escapeHtml(r.title)}" />
+    </div>
+    <div class="modal-footer">
+      <button id="rn-cancel" class="mini-btn ghost">取消</button>
+      <button id="rn-save" class="mini-btn">保存</button>
+    </div>
+  `);
+  const inp = $("rn-input");
+  inp.focus();
+  inp.select();
+  const doSave = async () => {
+    const val = inp.value.trim();
+    if (!val) return;
+    await api(`/api/rooms/${r.id}`, { method: "PATCH", body: JSON.stringify({ title: val, emit_divider: false }) });
+    closeModal();
+    showToast("会话名称已更新");
+  };
+  $("rn-cancel").onclick = closeModal;
+  $("rn-save").onclick = doSave;
+  inp.addEventListener("keydown", (e) => { if (e.key === "Enter") doSave(); });
+}
+
+function openDeleteRoomModal(room) {
+  openModal("删除会话", `
+    <div class="muted-text" style="color:var(--text-secondary)">确定要删除会话「<strong>${escapeHtml(room.title)}</strong>」及其本地聊天记录吗？此操作无法撤销。</div>
+    <div class="modal-footer">
+      <button id="dl-cancel" class="mini-btn ghost">取消</button>
+      <button id="dl-ok" class="mini-btn danger">确认删除</button>
+    </div>
+  `);
+  $("dl-cancel").onclick = closeModal;
+  $("dl-ok").onclick = async () => {
+    await api(`/api/rooms/${room.id}`, { method: "DELETE" });
+    closeModal();
+    if (state.activeRoomId === room.id) {
+      state.activeRoomId = null;
+      state.activeRoom = null;
+    }
+    await loadRooms();
+    showToast("会话已删除");
+  };
+}
+
+function openQuickSearchModal() {
+  openModal("快速切换会话", `
+    <input id="qs-input" class="field-input" type="text" placeholder="输入关键词搜索会话名称或目录…" />
+    <div id="qs-list" class="search-results"></div>
+  `);
+  const render = (q) => {
+    const ql = (q || "").toLowerCase();
+    const matches = state.rooms.filter((r) => !ql || r.title.toLowerCase().includes(ql) || r.workspace_dir.toLowerCase().includes(ql));
+    $("qs-list").innerHTML = matches.length
+      ? matches.map((r) => `<div class="search-row" data-qs-id="${r.id}"><span>${escapeHtml(r.title)}</span><span class="muted-text">${escapeHtml(r.workspace_dir.split(/[\\/]/).pop() || "")}</span></div>`).join("")
+      : `<div class="muted-text" style="padding:10px;text-align:center">未找到匹配的会话</div>`;
+    $("qs-list").querySelectorAll("[data-qs-id]").forEach((el) => el.addEventListener("click", () => {
+      closeModal();
+      selectRoom(el.dataset.qsId);
+    }));
+  };
+  render("");
+  $("qs-input").focus();
+  $("qs-input").addEventListener("input", (e) => render(e.target.value));
+}
+
+function openEngineModal(engine) {
+  if (engine === "codex") {
+    const c = state.engines.codex || {};
+    openModal("Codex 原生引擎与账号", `
+      <div class="auth-panel">
+        <div><strong>运行状态：</strong>${c.ready ? "在线" : "离线"} · Provider <code>${escapeHtml(c.provider || "-")}</code> · 模式 <code>${escapeHtml(c.auth_mode || "-")}</code></div>
+        <div class="muted-text">已启用内存临时线程隔离：星屿对话绝不写入 Codex 桌面端侧边栏。</div>
+      </div>
+      <div class="auth-panel">
+        <div><strong>官方 ChatGPT 账号登录</strong></div>
+        <div class="auth-row">
+          <button id="m-codex-chatgpt" class="mini-btn">ChatGPT 账号登录</button>
+          <button id="m-codex-logout" class="mini-btn ghost">退出账号</button>
+        </div>
+      </div>
+      <div class="auth-panel">
+        <div><strong>API / Sub2API 网关登录</strong></div>
+        <div class="auth-row"><button id="m-codex-sub2api" class="mini-btn">切换至 Sub2API</button></div>
+        <div class="auth-row">
+          <input id="m-codex-apikey" class="auth-input" type="password" placeholder="或输入 OpenAI API Key (sk-...)" />
+          <button id="m-codex-apikey-btn" class="mini-btn ghost">使用 Key</button>
+        </div>
+      </div>
+      <div class="auth-row">
+        <button id="m-codex-restart" class="mini-btn ghost">重启引擎</button>
+        <button id="m-codex-refresh" class="mini-btn ghost">刷新模型</button>
+      </div>
+    `);
+    $("m-codex-chatgpt").onclick = async () => {
+      await api("/api/engines/codex/auth", { method: "POST", body: JSON.stringify({ action: "chatgpt_login" }) });
+      showToast("已打开 ChatGPT 网页授权，完成后点「刷新模型」");
+    };
+    $("m-codex-sub2api").onclick = async () => { await api("/api/engines/codex/auth", { method: "POST", body: JSON.stringify({ action: "switch_provider", provider_id: "sub2api" }) }); await loadEngines(true); openEngineModal("codex"); };
+    $("m-codex-apikey-btn").onclick = async () => { const k = $("m-codex-apikey").value.trim(); if (!k) return; await api("/api/engines/codex/auth", { method: "POST", body: JSON.stringify({ action: "api_key", api_key: k }) }); await loadEngines(true); openEngineModal("codex"); };
+    $("m-codex-logout").onclick = async () => { await api("/api/engines/codex/auth", { method: "POST", body: JSON.stringify({ action: "logout" }) }); await loadEngines(true); openEngineModal("codex"); };
+    $("m-codex-restart").onclick = async () => { await api("/api/engines/codex/auth", { method: "POST", body: JSON.stringify({ action: "restart" }) }); await loadEngines(true); openEngineModal("codex"); };
+    $("m-codex-refresh").onclick = async () => { await loadEngines(true); openEngineModal("codex"); };
+  } else if (engine === "antigravity") {
+    const a = state.engines.antigravity || {};
+    openModal("Antigravity 原生引擎与 Google 账号", `
+      <div class="auth-panel">
+        <div><strong>运行状态：</strong>${a.ready ? "在线" : "离线"} · 登录态 <code>${escapeHtml(a.auth_mode || "-")}</code></div>
+        <div class="muted-text">共 ${(a.models || []).length} 个模型，独立进程隔离，完整继承 Google 账号、Skills 与插件。</div>
+      </div>
+      <div class="auth-panel">
+        <div><strong>官方 Google 账号 OAuth 登录</strong></div>
+        <div class="auth-row">
+          <button id="m-agy-google" class="mini-btn">Google 账号登录 / 切换</button>
+          <button id="m-agy-logout" class="mini-btn ghost">退出登录</button>
+        </div>
+      </div>
+      <div class="auth-row">
+        <button id="m-agy-restart" class="mini-btn ghost">重启引擎</button>
+        <button id="m-agy-refresh" class="mini-btn ghost">刷新模型与配额</button>
+      </div>
+    `);
+    $("m-agy-google").onclick = async () => { const r = await api("/api/engines/antigravity/auth", { method: "POST", body: JSON.stringify({ action: "google_login" }) }); showToast(r.message || "已启动 Google 登录"); };
+    $("m-agy-logout").onclick = async () => { await api("/api/engines/antigravity/auth", { method: "POST", body: JSON.stringify({ action: "logout" }) }); await loadEngines(true); openEngineModal("antigravity"); };
+    $("m-agy-restart").onclick = async () => { await api("/api/engines/antigravity/auth", { method: "POST", body: JSON.stringify({ action: "restart" }) }); await loadEngines(true); openEngineModal("antigravity"); };
+    $("m-agy-refresh").onclick = async () => { await loadEngines(true); openEngineModal("antigravity"); };
+  } else {
+    // Pluggable Extra Engines: Claude Code / DeepSeek Harness / 豆包
+    const e = state.engines[engine] || {};
+    const am = agentMeta(engine);
+    const defaultProto = engine === "claude" ? "anthropic" : "openai";
+    openModal(`${am.name} · 独立登录与网关接入`, `
+      <div class="auth-panel">
+        <div><strong>当前状态：</strong>${e.ready ? "在线就绪" : "尚未登录"} · 模式 <code>${escapeHtml(e.auth_mode || "unconfigured")}</code>${e.masked_key ? ` · 密钥 <code>${escapeHtml(e.masked_key)}</code>` : ""}</div>
+        <div class="muted-text">${escapeHtml(e.install_hint || "")}</div>
+      </div>
+      <div class="auth-panel">
+        <div><strong>方式一：原生账号 / 官方控制台登录</strong></div>
+        <div class="muted-text">${engine === "claude" ? "支持拉起本机 `claude login` 原生 OAuth 授权，或前往官方登录页。" : "打开官方账号平台获取或管理账号，如本机装有对应 CLI 也可直接绑定。"}</div>
+        <div class="auth-row">
+          <button id="ex-native-login" class="mini-btn">${engine === "claude" ? (e.cli_found ? "启动 claude login 授权" : "打开 Claude 官方入口") : `打开 ${am.name} 官方入口`}</button>
+          ${e.cli_found ? `<button id="ex-use-cli" class="mini-btn ghost">启用本机 CLI</button>` : ""}
+          ${e.ready ? `<button id="ex-logout" class="mini-btn ghost">退出登录</button>` : ""}
+        </div>
+      </div>
+      <div class="auth-panel">
+        <div><strong>方式二：官方 API Key / Sub2API 等兼容中转网关</strong></div>
+        <div class="field-group">
+          <label class="field-label">网关地址（官方默认或你的 Sub2API / 中转 Base URL）</label>
+          <input id="ex-base" class="field-input" type="text" value="${escapeHtml(e.base_url || "")}" placeholder="https://..." />
+        </div>
+        <div class="field-group">
+          <label class="field-label">API Key / 网关令牌</label>
+          <input id="ex-key" class="field-input" type="password" placeholder="粘贴密钥（保存后立即上线，可勾选进群聊）" />
+        </div>
+        <div class="auth-row">
+          <input id="ex-model" class="auth-input" type="text" value="${escapeHtml(e.default_model || "")}" placeholder="默认模型 ID（如 ${escapeHtml(e.default_model || "")}）" />
+          <select id="ex-proto" class="header-select" title="接口协议">
+            <option value="openai" ${(e.protocol || defaultProto) === "openai" ? "selected" : ""}>OpenAI 兼容</option>
+            <option value="anthropic" ${(e.protocol || defaultProto) === "anthropic" ? "selected" : ""}>Anthropic 协议</option>
+          </select>
+        </div>
+        <div class="auth-row">
+          <button id="ex-test" class="mini-btn ghost">测试连接</button>
+          <button id="ex-save-api" class="mini-btn">保存并上线</button>
+          <button id="ex-save-gw" class="mini-btn ghost">作为中转网关保存</button>
+        </div>
+        <div id="ex-test-msg" class="muted-text" style="line-height:1.5"></div>
+      </div>
+    `);
+
+    $("ex-test").onclick = async () => {
+      const msgEl = $("ex-test-msg");
+      msgEl.textContent = "正在实测连接…";
+      msgEl.style.color = "var(--text-secondary)";
+      try {
+        const res = await api(`/api/engines/${engine}/test`, {
+          method: "POST",
+          body: JSON.stringify({
+            api_key: $("ex-key").value.trim() || undefined,
+            base_url: $("ex-base").value.trim() || undefined,
+            model: $("ex-model").value.trim() || undefined,
+            protocol: $("ex-proto").value,
+          }),
+        });
+        msgEl.textContent = (res.ok ? "✅ " : "⚠️ ") + res.message;
+        msgEl.style.color = res.ok ? "var(--ok-dot)" : "var(--err-dot)";
+      } catch (err) {
+        msgEl.textContent = "⚠️ 测试异常：" + err.message;
+        msgEl.style.color = "var(--err-dot)";
+      }
+    };
+
+    $("ex-native-login").onclick = async () => {
+      try {
+        const r = await api(`/api/engines/${engine}/auth`, { method: "POST", body: JSON.stringify({ action: "native_login" }) });
+        showToast(r.message || "已打开登录入口", 4000);
+        await loadEngines(true);
+      } catch (err) { showToast(err.message); }
+    };
+    const cliBtn = $("ex-use-cli");
+    if (cliBtn) {
+      cliBtn.onclick = async () => {
+        try {
+          const r = await api(`/api/engines/${engine}/auth`, { method: "POST", body: JSON.stringify({ action: "enable_cli" }) });
+          showToast(r.message || "已启用本机 CLI");
+          await loadEngines(true);
+          openEngineModal(engine);
+        } catch (err) { showToast(err.message); }
+      };
+    }
+    const loBtn = $("ex-logout");
+    if (loBtn) {
+      loBtn.onclick = async () => {
+        await api(`/api/engines/${engine}/auth`, { method: "POST", body: JSON.stringify({ action: "logout" }) });
+        showToast(`已退出 ${am.name}`);
+        await loadEngines(true);
+        openEngineModal(engine);
+      };
+    }
+    const saveCreds = async (actionName) => {
+      const k = $("ex-key").value.trim();
+      const b = $("ex-base").value.trim();
+      const m = $("ex-model").value.trim();
+      const p = $("ex-proto").value;
+      if (!k) { showToast("请先输入 API Key 或网关令牌"); return; }
+      try {
+        const r = await api(`/api/engines/${engine}/auth`, {
+          method: "POST",
+          body: JSON.stringify({ action: actionName, api_key: k, base_url: b, model: m, protocol: p }),
+        });
+        showToast(r.message || "配置已保存");
+        await loadEngines(true);
+        closeModal();
+      } catch (err) { showToast("保存失败：" + err.message); }
+    };
+    $("ex-save-api").onclick = () => saveCreds("api_key");
+    $("ex-save-gw").onclick = () => saveCreds("gateway");
+  }
+}
+
+// ---------- Composer Voice-to-Text (Pure 16kHz WAV -> Google STT) ----------
+
+async function toggleComposerVoice() {
+  const btn = $("btn-voice");
+  if (state.wavRec) {
+    const rec = state.wavRec;
+    state.wavRec = null;
+    btn.classList.remove("recording");
+    rec.proc.disconnect();
+    rec.src.disconnect();
+    rec.stream.getTracks().forEach((t) => t.stop());
+    const wav = downsampleAndEncodeWav(rec.chunks, rec.ctx.sampleRate, 16000);
+    rec.ctx.close().catch(() => {});
+    showToast("正在识别语音…", 2000);
+    try {
+      const fd = new FormData();
+      fd.append("file", wav, "voice.wav");
+      const res = await api("/api/voice/transcribe", { method: "POST", body: fd });
+      if (res.text) {
+        const inp = $("composer-input");
+        inp.value = (inp.value ? inp.value + " " : "") + res.text;
+        autoGrowInput();
+        inp.focus();
+      } else {
+        showToast("未检测到清晰人声，请再试一次");
+      }
+    } catch (err) {
+      showToast("语音识别失败：" + err.message);
+    }
+    return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const src = ctx.createMediaStreamSource(stream);
+    const proc = ctx.createScriptProcessor(4096, 1, 1);
+    const chunks = [];
+    proc.onaudioprocess = (e) => { chunks.push(new Float32Array(e.inputBuffer.getChannelData(0))); };
+    src.connect(proc);
+    proc.connect(ctx.destination);
+    state.wavRec = { stream, ctx, src, proc, chunks };
+    btn.classList.add("recording");
+    showToast("正在聆听… 再次点击麦克风结束并转写", 2200);
+  } catch (err) {
+    showToast("无法访问麦克风：" + err.message);
+  }
+}
+
+// ---------- Dynamic N-Party Live Voice Call (adapts automatically to current room's exact member count!) ----------
+
+function formatLiveTitle(members) {
+  const total = 1 + members.length;
+  const cn = { 2: "双人", 3: "三方", 4: "四方", 5: "五方", 6: "六方" };
+  const label = cn[total] || `${total} 人`;
+  if (members.length === 1) {
+    return `星屿 Live · 与 ${agentMeta(members[0]).name} ${label}通话中`;
+  }
+  return `星屿 Live · ${label}实时通话中（${members.length} 位伙伴）`;
+}
+
+function renderLiveOrbs() {
+  const container = $("live-orbs");
+  if (!container) return;
+  const mems = state.activeRoom?.members || ["codex", "antigravity"];
+  const rt = state.voiceConfig.realtime || {};
+  const neural = state.voiceConfig.neural_voices || [];
+  const L = state.live;
+
+  const userHtml = `
+    <div class="live-orb" id="orb-user">
+      <div class="orb-ring user">
+        <svg class="svg-16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>
+      </div>
+      <div class="orb-label">你</div>
+      <div class="orb-sub" id="orb-user-sub">${L.muted ? "已静音" : (L.mode === "vad" ? "自动聆听中" : "点击开始说话")}</div>
+    </div>`;
+
+  const agentHtml = mems.map((id) => {
+    const am = agentMeta(id);
+    const useNative = (id === "codex" && rt.openai_ready) || (id === "antigravity" && rt.gemini_ready);
+    const opts = useNative
+      ? (id === "codex" ? (rt.openai_voices || []) : (rt.gemini_voices || []))
+      : neural;
+    const curVoice = useNative
+      ? (id === "codex" ? state.selectedVoices.native_codex : state.selectedVoices.native_antigravity)
+      : (state.selectedVoices[id] || state.voiceConfig.default_voices?.[id] || "zh-CN-XiaoxiaoNeural");
+    return `
+      <div class="live-orb" id="orb-${id}">
+        <div class="orb-ring ${am.cls}">${am.icon}</div>
+        <div class="orb-label">${escapeHtml(am.name)}</div>
+        <div class="orb-sub" id="orb-${id}-sub">待命</div>
+        <select class="voice-select" data-live-voice="${id}" title="选择 ${escapeHtml(am.name)} 通话音色">
+          ${opts.map((v) => `<option value="${escapeHtml(v.id)}" ${v.id === curVoice ? "selected" : ""}>${escapeHtml(v.label)}</option>`).join("")}
+        </select>
+      </div>`;
+  }).join("");
+
+  container.innerHTML = userHtml + agentHtml;
+  container.querySelectorAll("[data-live-voice]").forEach((sel) => {
+    sel.onchange = (e) => {
+      const id = sel.dataset.liveVoice;
+      const useNative = (id === "codex" && rt.openai_ready) || (id === "antigravity" && rt.gemini_ready);
+      if (useNative) {
+        const key = id === "codex" ? "native_codex" : "native_antigravity";
+        state.selectedVoices[key] = e.target.value;
+        try { localStorage.setItem(id === "codex" ? "aether_nvoice_codex" : "aether_nvoice_agy", e.target.value); } catch {}
+      } else {
+        state.selectedVoices[id] = e.target.value;
+        try { localStorage.setItem(`aether_voice_${id}`, e.target.value); } catch {}
+      }
+      showToast(`${agentMeta(id).name} 通话音色已切换`);
+    };
+  });
+
+  const badge = $("live-transport-badge");
+  if (badge) {
+    const anyNative = (mems.includes("codex") && rt.openai_ready) || (mems.includes("antigravity") && rt.gemini_ready);
+    badge.textContent = anyNative ? "原生音频直连" : "极速低延迟语音";
+  }
+}
+
+function populateLiveVoiceSelectors() {
+  renderLiveOrbs();
+}
+
+function openLiveSettingsModal() {
+  const rt = state.voiceConfig.realtime || {};
+  openModal("原生 Audio-to-Audio 实时语音设置", `
+    <div class="muted-text" style="color:var(--text-secondary)">
+      说明：当前 Sub2API 仅开放文本流接口，未开放 <code>/v1/realtime</code> 原生音频口。如你拥有 Gemini API Key（AI Studio 可免费获取）或 OpenAI Realtime API Key，填入后即可一键解锁 <strong>~300ms 真·音频进/音频出实时直连</strong>；未填时默认使用低延迟极速流式语音（已自动关闭深度思考等待并支持 8 种独立音色）。
+    </div>
+    <div class="auth-panel">
+      <div><strong>Gemini Live 原生语音（Antigravity）</strong> · ${rt.gemini_ready ? "已配置" : "未配置"}</div>
+      <input id="lv-gem-key" class="field-input" type="password" placeholder="粘贴 Gemini API Key (AIza...)，留空保持不变" />
+    </div>
+    <div class="auth-panel">
+      <div><strong>OpenAI Realtime 原生语音（Codex）</strong> · ${rt.openai_ready ? "已配置" : "未配置"}</div>
+      <input id="lv-oai-url" class="field-input" type="text" value="${escapeHtml(rt.openai_ws_url || "wss://api.openai.com/v1/realtime?model=gpt-realtime")}" placeholder="Realtime WebSocket URL" />
+      <input id="lv-oai-key" class="field-input" type="password" placeholder="粘贴 OpenAI / Realtime 网关 Key (sk-...)，留空保持不变" />
+    </div>
+    <div class="modal-footer">
+      <button id="lv-cancel" class="mini-btn ghost">关闭</button>
+      <button id="lv-save" class="mini-btn">保存实时配置</button>
+    </div>
+  `);
+  $("lv-cancel").onclick = closeModal;
+  $("lv-save").onclick = async () => {
+    const payload = {
+      openai_ws_url: $("lv-oai-url").value.trim(),
+      openai_voice: state.selectedVoices.native_codex,
+      gemini_voice: state.selectedVoices.native_antigravity,
+    };
+    const gk = $("lv-gem-key").value.trim();
+    const ok = $("lv-oai-key").value.trim();
+    if (gk) payload.gemini_key = gk;
+    if (ok) payload.openai_key = ok;
+    const res = await api("/api/voice/config", { method: "POST", body: JSON.stringify(payload) });
+    state.voiceConfig.realtime = res.realtime;
+    populateLiveVoiceSelectors();
+    closeModal();
+    showToast("原生实时语音配置已保存，下次开启通话自动生效");
+  };
+}
+
+function pcm16ChunkToB64(floatSamples, inRate, outRate = 16000) {
+  const ratio = inRate / outRate;
+  const len = Math.max(1, Math.round(floatSamples.length / ratio));
+  const buf = new ArrayBuffer(len * 2);
+  const dv = new DataView(buf);
+  for (let i = 0; i < len; i++) {
+    const s = Math.max(-1, Math.min(1, floatSamples[Math.min(floatSamples.length - 1, Math.round(i * ratio))]));
+    dv.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+  }
+  const u8 = new Uint8Array(buf);
+  let bin = "";
+  for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+  return btoa(bin);
+}
+
+function playNativePcm24k(b64, engine) {
+  const L = state.live;
+  if (!L.active) return;
+  if (!L.playCtx) {
+    L.playCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
+    L.nextPlayTime = L.playCtx.currentTime;
+  }
+  const bin = atob(b64);
+  const len = bin.length / 2;
+  const f32 = new Float32Array(len);
+  for (let i = 0; i < len; i++) {
+    let v = bin.charCodeAt(i * 2) | (bin.charCodeAt(i * 2 + 1) << 8);
+    if (v >= 0x8000) v -= 0x10000;
+    f32[i] = v / 32768.0;
+  }
+  const audioBuf = L.playCtx.createBuffer(1, len, 24000);
+  audioBuf.getChannelData(0).set(f32);
+  const src = L.playCtx.createBufferSource();
+  src.buffer = audioBuf;
+  src.connect(L.playCtx.destination);
+  const startAt = Math.max(L.playCtx.currentTime, L.nextPlayTime);
+  src.start(startAt);
+  L.nextPlayTime = startAt + audioBuf.duration;
+  setActiveSpeakerOrb(engine, "原生实时发言…");
+}
+
+function setLiveOrbState(who, speaking, subText) {
+  const orb = $(`orb-${who}`);
+  const sub = $(`orb-${who}-sub`);
+  if (!orb) return;
+  orb.classList.toggle("speaking", !!speaking);
+  if (sub && subText !== undefined) sub.textContent = subText;
+}
+
+function setAllAgentOrbsIdle() {
+  const mems = state.activeRoom?.members || [];
+  for (const id of mems) setLiveOrbState(id, false, "待命");
+}
+
+function setActiveSpeakerOrb(activeEngine, activeLabel = "正在发言…") {
+  const mems = state.activeRoom?.members || [];
+  for (const id of mems) {
+    setLiveOrbState(id, id === activeEngine, id === activeEngine ? activeLabel : "倾听中");
+  }
+}
+
+async function startLiveCall() {
+  if (state.live.active) { stopLiveCall(); return; }
+  if (!state.activeRoomId) { showToast("请先选择一个会话"); return; }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+    const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const src = audioCtx.createMediaStreamSource(stream);
+    const proc = audioCtx.createScriptProcessor(4096, 1, 1);
+    const L = state.live;
+    const rt = state.voiceConfig.realtime || {};
+    const mems = state.activeRoom?.members || ["codex", "antigravity"];
+    const canNative = (mems.includes("codex") && rt.openai_ready) || (mems.includes("antigravity") && rt.gemini_ready);
+
+    L.active = true;
+    L.nativeMode = !!canNative;
+    L.stream = stream;
+    L.audioCtx = audioCtx;
+    L.procNode = proc;
+    L.vadSampleRate = audioCtx.sampleRate;
+    L.vadPcm = [];
+    L.vadSpeaking = false;
+    L.vadSilenceMs = 0;
+    L.ttsQueue = [];
+    L.msgSentOffsets = {};
+
+    // If Native Audio-to-Audio API keys are configured, connect direct PCM16 WebSocket bridge!
+    if (L.nativeMode) {
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      const nws = new WebSocket(`${proto}://${location.host}/ws/live`);
+      L.nativeWs = nws;
+      nws.onopen = () => {
+        nws.send(JSON.stringify({
+          targets: mems,
+          voices: { codex: state.selectedVoices.native_codex, antigravity: state.selectedVoices.native_antigravity },
+        }));
+      };
+      nws.onmessage = (ev) => {
+        try {
+          const d = JSON.parse(ev.data);
+          if (d.type === "audio_delta" && d.pcm24k_b64) {
+            playNativePcm24k(d.pcm24k_b64, d.engine);
+          } else if (d.type === "transcript_delta" && d.delta) {
+            const cur = $("live-caption").textContent || "";
+            $("live-caption").textContent = (cur.length > 90 ? "" : cur) + d.delta;
+          } else if (d.type === "turn_done") {
+            setLiveOrbState(d.engine, false, "待命");
+          } else if (d.type === "native_error") {
+            showToast(d.error || "原生语音连接异常");
+          }
+        } catch {}
+      };
+    }
+
+    const frameMs = (4096 / audioCtx.sampleRate) * 1000;
+    proc.onaudioprocess = (e) => {
+      if (!L.active || L.muted) return;
+      const samples = e.inputBuffer.getChannelData(0);
+      // Native Audio-to-Audio: stream raw 16kHz PCM continuously directly to upstream!
+      if (L.nativeMode && L.nativeWs && L.nativeWs.readyState === WebSocket.OPEN) {
+        const b64 = pcm16ChunkToB64(samples, audioCtx.sampleRate, 16000);
+        L.nativeWs.send(JSON.stringify({ type: "audio_chunk", pcm16_b64: b64 }));
+        return;
+      }
+      if (L.mode === "ptt") {
+        if (L.recordingManual) L.vadPcm.push(new Float32Array(samples));
+        return;
+      }
+      if (L.ttsPlaying) return;
+      let sum = 0;
+      for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
+      const rms = Math.sqrt(sum / samples.length);
+      if (rms > 0.020) {
+        if (!L.vadSpeaking) {
+          L.vadSpeaking = true;
+          L.vadPcm = [];
+          setLiveOrbState("user", true, "正在说话…");
+          $("live-caption").textContent = "正在聆听你的发言…";
+        }
+        L.vadSilenceMs = 0;
+        L.vadPcm.push(new Float32Array(samples));
+      } else if (L.vadSpeaking) {
+        L.vadPcm.push(new Float32Array(samples));
+        L.vadSilenceMs += frameMs;
+        if (L.vadSilenceMs >= 680) {
+          const captured = L.vadPcm;
+          L.vadSpeaking = false;
+          L.vadPcm = [];
+          L.vadSilenceMs = 0;
+          setLiveOrbState("user", false, "识别中…");
+          handleLiveUserAudio(captured, L.vadSampleRate);
+        }
+      }
+    };
+    src.connect(proc);
+    proc.connect(audioCtx.destination);
+
+    renderLiveOrbs();
+    $("live-stage").classList.remove("hidden");
+    $("btn-live-call").classList.add("active");
+    $("live-status-text").textContent = formatLiveTitle(mems);
+    $("live-caption").textContent = L.nativeMode
+      ? "原生 Audio-to-Audio 实时音频直连已接通！请直接开口对话。"
+      : `极速低延迟语音已接通（共 ${1 + mems.length} 人在场，已自动切换低思考快响模式）！各自音色可在头像下方独立调整。`;
+    setLiveOrbState("user", false, L.mode === "vad" ? "自动聆听中" : "点击开始说话");
+    setAllAgentOrbsIdle();
+  } catch (err) {
+    showToast("无法启动 Live 通话（请检查麦克风权限）：" + err.message);
+  }
+}
+
+function stopLiveCall() {
+  const L = state.live;
+  L.active = false;
+  L.nativeMode = false;
+  if (L.nativeWs) { try { L.nativeWs.send(JSON.stringify({ type: "close" })); L.nativeWs.close(); } catch {} L.nativeWs = null; }
+  if (L.playCtx) { L.playCtx.close().catch(() => {}); L.playCtx = null; }
+  liveBargeIn(false);
+  if (L.procNode) { try { L.procNode.disconnect(); } catch {} L.procNode = null; }
+  if (L.stream) { L.stream.getTracks().forEach((t) => t.stop()); L.stream = null; }
+  if (L.audioCtx) { L.audioCtx.close().catch(() => {}); L.audioCtx = null; }
+  $("live-stage").classList.add("hidden");
+  $("btn-live-call").classList.remove("active");
+}
+
+function liveBargeIn(stopRoomToo = true) {
+  const L = state.live;
+  L.ttsQueue = [];
+  if (L.nativeWs && L.nativeWs.readyState === WebSocket.OPEN) {
+    try { L.nativeWs.send(JSON.stringify({ type: "barge_in" })); } catch {}
+  }
+  if (L.playCtx) { L.playCtx.close().catch(() => {}); L.playCtx = null; }
+  if (L.currentAudio) {
+    try { L.currentAudio.pause(); } catch {}
+    L.currentAudio = null;
+  }
+  try { window.speechSynthesis?.cancel(); } catch {}
+  L.ttsPlaying = false;
+  L.speakingEngine = null;
+  setAllAgentOrbsIdle();
+  if (stopRoomToo && state.activeRoomId && state.busyEngines.length) {
+    api(`/api/rooms/${state.activeRoomId}/stop`, { method: "POST" }).catch(() => {});
+  }
+  if (L.active) {
+    $("live-caption").textContent = "已打断，请直接继续说…";
+    setLiveOrbState("user", false, L.mode === "vad" ? "自动聆听中" : "点击开始说话");
+  }
+}
+
+async function handleLiveUserAudio(chunks, sampleRate) {
+  if (!state.live.active || !chunks.length) return;
+  const wav = downsampleAndEncodeWav(chunks, sampleRate, 16000);
+  try {
+    const fd = new FormData();
+    fd.append("file", wav, "live.wav");
+    const res = await api("/api/voice/transcribe", { method: "POST", body: fd });
+    const text = (res.text || "").trim();
+    if (!text) {
+      setLiveOrbState("user", false, state.live.mode === "vad" ? "自动聆听中" : "点击开始说话");
+      return;
+    }
+    $("live-caption").textContent = `你说：「${text}」`;
+    setLiveOrbState("user", false, "等待伙伴回应");
+    await api(`/api/rooms/${state.activeRoomId}/messages`, {
+      method: "POST",
+      body: JSON.stringify({ content: text, attachments: [], live_mode: true }),
+    });
+  } catch (err) {
+    $("live-caption").textContent = "识别出错：" + err.message;
+    setLiveOrbState("user", false, "自动聆听中");
+  }
+}
+
+// Fast clause-level splitter (flushes first clause at 6+ chars so voice starts speaking immediately!)
+function liveFeedStreamingSentences(msg, isFinal) {
+  const L = state.live;
+  if (L.nativeMode) return;
+  const full = msg.content || "";
+  const prev = L.msgSentOffsets[msg.id] || 0;
+  const fresh = full.slice(prev);
+  if (!fresh) return;
+
+  if (isFinal) {
+    L.msgSentOffsets[msg.id] = full.length;
+    const rem = fresh.trim();
+    if (rem) enqueueLiveSpeech(msg.sender, rem);
+    return;
+  }
+
+  const minLen = prev === 0 ? 6 : 12;
+  const re = new RegExp(`^([\\s\\S]{${minLen},}?[，、。！？；\\n,.!?])`);
+  const match = fresh.match(re);
+  if (match) {
+    const seg = match[1].trim();
+    L.msgSentOffsets[msg.id] = prev + match[1].length;
+    if (seg) enqueueLiveSpeech(msg.sender, seg);
+  }
+}
+
+function enqueueLiveSpeech(engine, text) {
+  const L = state.live;
+  if (!L.active) return;
+  const chosenVoice = state.selectedVoices[engine] || state.voiceConfig.default_voices?.[engine] || null;
+  const fetchPromise = fetch("/api/voice/tts", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text, engine, voice: chosenVoice }),
+  }).then((r) => (r.ok ? r.blob() : null)).catch(() => null);
+
+  L.ttsQueue.push({ engine, text, fetchPromise });
+  if (!L.ttsPlaying) pumpLiveSpeechQueue();
+}
+
+async function pumpLiveSpeechQueue() {
+  const L = state.live;
+  if (!L.active || L.ttsPlaying) return;
+  const next = L.ttsQueue.shift();
+  if (!next) {
+    L.speakingEngine = null;
+    setAllAgentOrbsIdle();
+    setLiveOrbState("user", false, L.mode === "vad" ? "自动聆听中" : "点击开始说话");
+    return;
+  }
+
+  L.ttsPlaying = true;
+  L.speakingEngine = next.engine;
+  const whoLabel = agentMeta(next.engine).name;
+  setActiveSpeakerOrb(next.engine, "正在发言…");
+  $("live-caption").textContent = `${whoLabel}：${next.text}`;
+
+  try {
+    const blob = await next.fetchPromise;
+    if (!L.active) { L.ttsPlaying = false; return; }
+    if (blob && blob.size > 100) {
+      const url = URL.createObjectURL(blob);
+      await new Promise((resolve) => {
+        const audio = new Audio(url);
+        L.currentAudio = audio;
+        audio.onended = () => { URL.revokeObjectURL(url); L.currentAudio = null; resolve(); };
+        audio.onerror = () => { URL.revokeObjectURL(url); L.currentAudio = null; resolve(); };
+        audio.play().catch(() => { URL.revokeObjectURL(url); L.currentAudio = null; resolve(); });
+      });
+    } else if ("speechSynthesis" in window) {
+      await new Promise((resolve) => {
+        const utt = new SpeechSynthesisUtterance(next.text);
+        utt.lang = "zh-CN";
+        utt.onend = resolve;
+        utt.onerror = resolve;
+        speechSynthesis.speak(utt);
+      });
+    }
+  } finally {
+    L.ttsPlaying = false;
+    if (L.active) pumpLiveSpeechQueue();
+  }
+}
+
+// ---------- Send & Autocomplete ----------
+
+function autoGrowInput() {
+  const inp = $("composer-input");
+  inp.style.height = "auto";
+  inp.style.height = Math.min(200, Math.max(44, inp.scrollHeight)) + "px";
+}
+
+async function sendCurrentMessage() {
+  const input = $("composer-input");
+  const content = input.value.trim();
+  if (!content && !state.pendingAttachments.length) return;
+  if (!state.activeRoomId) return;
+  const atts = [...state.pendingAttachments];
+  input.value = "";
+  autoGrowInput();
+  state.pendingAttachments = [];
+  renderPendingAttachments();
+  hideMentionPopup();
+  await api(`/api/rooms/${state.activeRoomId}/messages`, {
+    method: "POST",
+    body: JSON.stringify({ content, attachments: atts, live_mode: state.live.active }),
+  });
+}
+
+async function handleMentionAutocomplete() {
+  autoGrowInput();
+  const inp = $("composer-input");
+  const pos = inp.selectionStart;
+  const before = inp.value.slice(0, pos);
+  const m = before.match(/@([^\s@]*)$/);
+  if (!m) { hideMentionPopup(); return; }
+  const q = m[1];
+  const mentionTag = { codex: "@Codex", antigravity: "@Antigravity", claude: "@Claude", deepseek: "@DeepSeek", doubao: "@豆包" };
+  const roomMems = state.activeRoom?.members || ["codex", "antigravity"];
+  const items = [
+    ...roomMems.map((id) => ({
+      label: mentionTag[id] || `@${id}`,
+      sub: `仅唤醒 ${agentMeta(id).name}`,
+      insert: `${mentionTag[id] || `@${id}`} `,
+    })),
+    ...(roomMems.length > 1 ? [{ label: "@全体", sub: "同时询问群内所有伙伴", insert: "@全体 " }] : []),
+  ].filter((x) => !q || x.label.toLowerCase().includes(q.toLowerCase()));
+
+  if (state.activeRoomId) {
+    try {
+      const fs = await api(`/api/fs/suggest?room_id=${state.activeRoomId}&q=${encodeURIComponent(q)}`);
+      for (const f of (fs.items || []).slice(0, 8)) {
+        items.push({ label: f.name, sub: f.is_dir ? "文件夹路径" : "本地文件路径", attachPath: f.path });
+      }
+    } catch {}
+  }
+
+  const pop = $("mention-popup");
+  if (!items.length) { hideMentionPopup(); return; }
+  pop.classList.remove("hidden");
+  pop.innerHTML = items.map((it, i) => `<div class="mention-item" data-mi="${i}"><span>${escapeHtml(it.label)}</span><span class="muted-text">${escapeHtml(it.sub)}</span></div>`).join("");
+  pop.querySelectorAll(".mention-item").forEach((el, i) => {
+    el.addEventListener("click", () => {
+      const chosen = items[i];
+      const prefix = before.slice(0, m.index);
+      const suffix = inp.value.slice(pos);
+      if (chosen.attachPath) { inp.value = prefix + suffix; attachLocalPath(chosen.attachPath); }
+      else { inp.value = prefix + chosen.insert + suffix; }
+      hideMentionPopup();
+      autoGrowInput();
+      inp.focus();
+    });
+  });
+}
+
+function hideMentionPopup() { $("mention-popup").classList.add("hidden"); }
+
+async function refreshGitDiff() {
+  if (!state.activeRoomId) return;
+  try {
+    const res = await api(`/api/rooms/${state.activeRoomId}/git`);
+    $("diff-status-summary").textContent = res.is_git ? "Git 仓库变更" : "当前目录非 Git 仓库";
+    $("git-status-box").textContent = res.status || "（工作区干净）";
+    $("git-diff-box").textContent = res.diff || "（暂无 diff）";
+  } catch {}
+}
+
+// ---------- Wiring Events ----------
+
+function wireEvents() {
+  // Frameless custom titlebar drag across entire blank bar, double-click maximize, & 8-edge resize
+  const tb = $("titlebar");
+  tb.addEventListener("mousedown", (e) => {
+    if (e.button !== 0 || e.target.closest("button, select, input")) return;
+    window.pywebview?.api?.win_start_drag?.();
+  });
+  tb.addEventListener("dblclick", (e) => {
+    if (e.target.closest("button, select, input")) return;
+    window.pywebview?.api?.win_toggle_maximize?.();
+  });
+  document.querySelectorAll(".win-resize").forEach((h) => {
+    h.addEventListener("mousedown", (e) => {
+      if (e.button === 0) window.pywebview?.api?.win_start_resize?.(h.dataset.edge);
+    });
+  });
+  $("win-min").onclick = () => window.pywebview?.api?.win_minimize?.();
+  $("win-max").onclick = () => window.pywebview?.api?.win_toggle_maximize?.();
+  $("win-close").onclick = () => window.pywebview?.api?.win_close?.();
+
+  // Topbar Online Update button
+  $("btn-update").onclick = () => openUpdateModal();
+
+  // Left & Right Symmetric Sidebar Toggles
+  $("btn-toggle-left").onclick = () => {
+    const collapsed = $("app").classList.toggle("left-collapsed");
+    $("btn-toggle-left").classList.toggle("active", !collapsed);
+  };
+  $("btn-toggle-right").onclick = () => {
+    const collapsed = $("app").classList.toggle("right-collapsed");
+    $("btn-toggle-right").classList.toggle("active", !collapsed);
+  };
+
+  // Room history navigation & Quick Search
+  $("btn-nav-back").onclick = () => {
+    if (state.navIndex > 0) {
+      state.navIndex -= 1;
+      selectRoom(state.navHistory[state.navIndex], true);
+    }
+  };
+  $("btn-nav-fwd").onclick = () => {
+    if (state.navIndex < state.navHistory.length - 1) {
+      state.navIndex += 1;
+      selectRoom(state.navHistory[state.navIndex], true);
+    }
+  };
+  $("btn-quick-search").onclick = openQuickSearchModal;
+  $("btn-rename-room").onclick = openRenameRoomModal;
+
+  // Global keyboard shortcuts (Ctrl+B left sidebar, Ctrl+K quick search, Space barge-in during Live)
+  document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
+      e.preventDefault();
+      $("btn-toggle-left").click();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      openQuickSearchModal();
+    } else if (e.key === "Escape") {
+      closeModal();
+      hideMentionPopup();
+    } else if (e.code === "Space" && state.live.active && document.activeElement?.tagName !== "TEXTAREA" && document.activeElement?.tagName !== "INPUT") {
+      e.preventDefault();
+      liveBargeIn(true);
+    }
+  });
+
+  // Theme, Engines, Modals
+  $("btn-theme").onclick = () => applyTheme(document.body.classList.contains("light") ? "dark" : "light");
+  $("btn-refresh-engines").onclick = () => loadEngines(true);
+  $("card-codex").onclick = () => openEngineModal("codex");
+  $("card-agy").onclick = () => openEngineModal("antigravity");
+  $("card-claude").onclick = () => openEngineModal("claude");
+  $("card-deepseek").onclick = () => openEngineModal("deepseek");
+  $("card-doubao").onclick = () => openEngineModal("doubao");
+  $("modal-close").onclick = closeModal;
+  $("modal-backdrop").onclick = (e) => { if (e.target.id === "modal-backdrop") closeModal(); };
+  $("lightbox").onclick = () => $("lightbox").classList.add("hidden");
+
+  // Multi-select Group, Single-select 1-on-1 & Mid-chat Invite Member Modals
+  $("btn-new-group").onclick = () => openCreateRoomModal("group");
+  $("btn-new-single").onclick = () => openCreateRoomModal("single");
+  $("btn-invite-peer").onclick = () => openInviteMemberModal();
+
+  // Workspace
+  $("btn-open-workspace").onclick = () => {
+    if (state.activeRoom?.workspace_dir) api("/api/fs/reveal", { method: "POST", body: JSON.stringify({ path: state.activeRoom.workspace_dir }) });
+  };
+  $("active-workspace").onclick = () => $("btn-open-workspace").click();
+  $("btn-pick-workspace").onclick = async () => {
+    if (window.pywebview?.api?.pick_folder) {
+      const dir = await window.pywebview.api.pick_folder();
+      if (dir && state.activeRoomId) {
+        await api(`/api/rooms/${state.activeRoomId}`, { method: "PATCH", body: JSON.stringify({ workspace_dir: dir }) });
+      }
+    } else {
+      openModal("切换工作区目录", `
+        <input id="ws-manual" class="field-input" value="${escapeHtml(state.activeRoom?.workspace_dir || "")}" />
+        <div class="modal-footer"><button id="ws-ok" class="mini-btn">确定</button></div>
+      `);
+      $("ws-ok").onclick = async () => {
+        const dir = $("ws-manual").value.trim();
+        if (dir && state.activeRoomId) await api(`/api/rooms/${state.activeRoomId}`, { method: "PATCH", body: JSON.stringify({ workspace_dir: dir }) });
+        closeModal();
+      };
+    }
+  };
+
+  // Collab mode, Cross review, Sound
+  $("select-collab-mode").onchange = async (e) => {
+    if (!state.activeRoomId) return;
+    await api(`/api/rooms/${state.activeRoomId}`, { method: "PATCH", body: JSON.stringify({ collab_mode: e.target.value, emit_divider: false }) });
+  };
+  $("btn-cross-review").onclick = () => {
+    if (state.activeRoomId) api(`/api/rooms/${state.activeRoomId}/cross-review`, { method: "POST" });
+  };
+  $("btn-sound").onclick = () => {
+    state.soundEnabled = !state.soundEnabled;
+    $("btn-sound").classList.toggle("active", state.soundEnabled);
+    $("icon-bell-on").classList.toggle("hidden", !state.soundEnabled);
+    $("icon-bell-off").classList.toggle("hidden", state.soundEnabled);
+  };
+
+  // Live Call Controls (per-member voice selectors are wired dynamically inside renderLiveOrbs)
+  $("btn-live-call").onclick = startLiveCall;
+  $("live-btn-hangup").onclick = stopLiveCall;
+  $("live-btn-barge").onclick = () => liveBargeIn(true);
+  $("live-btn-settings").onclick = openLiveSettingsModal;
+  $("live-btn-mute").onclick = () => {
+    state.live.muted = !state.live.muted;
+    $("live-btn-mute").textContent = state.live.muted ? "取消静音" : "静音";
+    setLiveOrbState("user", false, state.live.muted ? "已静音" : "自动聆听中");
+  };
+  $("live-mode-vad").onclick = () => {
+    state.live.mode = "vad";
+    $("live-mode-vad").classList.add("active");
+    $("live-mode-ptt").classList.remove("active");
+    $("live-btn-talk").classList.add("hidden");
+    setLiveOrbState("user", false, "自动聆听中");
+  };
+  $("live-mode-ptt").onclick = () => {
+    state.live.mode = "ptt";
+    $("live-mode-ptt").classList.add("active");
+    $("live-mode-vad").classList.remove("active");
+    $("live-btn-talk").classList.remove("hidden");
+    setLiveOrbState("user", false, "点击开始说话");
+  };
+  $("live-btn-talk").onclick = () => {
+    const L = state.live;
+    if (!L.recordingManual) {
+      liveBargeIn(false);
+      L.vadPcm = [];
+      L.recordingManual = true;
+      $("live-btn-talk").textContent = "说完了 · 发送";
+      setLiveOrbState("user", true, "正在说话…");
+    } else {
+      L.recordingManual = false;
+      const cap = L.vadPcm;
+      L.vadPcm = [];
+      $("live-btn-talk").textContent = "开始说话";
+      setLiveOrbState("user", false, "识别中…");
+      handleLiveUserAudio(cap, L.vadSampleRate);
+    }
+  };
+
+  // Bottom Native Controls
+  const bindCtrl = (elId, field, extraHook) => {
+    $(elId).onchange = async (e) => {
+      if (extraHook) extraHook();
+      if (!state.activeRoomId) return;
+      await api(`/api/rooms/${state.activeRoomId}`, { method: "PATCH", body: JSON.stringify({ [field]: e.target.value, emit_divider: true }) });
+    };
+  };
+  bindCtrl("sel-codex-model", "codex_model", refreshCodexEffortOptions);
+  bindCtrl("sel-codex-effort", "codex_effort");
+  bindCtrl("sel-codex-approval", "codex_approval");
+  bindCtrl("sel-codex-sandbox", "codex_sandbox");
+  bindCtrl("sel-agy-model", "agy_model");
+  bindCtrl("sel-agy-effort", "agy_effort");
+  bindCtrl("sel-agy-mode", "agy_mode");
+
+  // Files & Voice (dynamic @ chips are bound inside syncBottomControls)
+  $("btn-attach-file").onclick = async () => {
+    if (window.pywebview?.api?.pick_files) {
+      const paths = await window.pywebview.api.pick_files();
+      for (const p of paths) await attachLocalPath(p);
+    } else {
+      const inp = document.createElement("input");
+      inp.type = "file";
+      inp.multiple = true;
+      inp.onchange = async () => { for (const f of inp.files) await uploadFileObj(f); };
+      inp.click();
+    }
+  };
+  $("btn-attach-folder").onclick = async () => {
+    if (window.pywebview?.api?.pick_folder) {
+      const dir = await window.pywebview.api.pick_folder();
+      if (dir) await attachLocalPath(dir);
+    }
+  };
+  $("btn-voice").onclick = toggleComposerVoice;
+
+  // Send & Stop
+  $("btn-send").onclick = sendCurrentMessage;
+  const doStop = () => state.activeRoomId && api(`/api/rooms/${state.activeRoomId}/stop`, { method: "POST" });
+  $("btn-stop").onclick = doStop;
+  $("btn-stop-top").onclick = doStop;
+
+  const inp = $("composer-input");
+  inp.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendCurrentMessage(); }
+    else if (e.key === "Escape") { hideMentionPopup(); if (state.busyEngines.length) doStop(); }
+  });
+  inp.addEventListener("input", handleMentionAutocomplete);
+  inp.addEventListener("paste", async (e) => {
+    for (const item of e.clipboardData?.items || []) {
+      if (item.kind === "file") { const f = item.getAsFile(); if (f) await uploadFileObj(f); }
+    }
+  });
+
+  // Drag & Drop
+  const dz = $("drop-zone");
+  dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("drag-over"); });
+  dz.addEventListener("dragleave", () => dz.classList.remove("drag-over"));
+  dz.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    dz.classList.remove("drag-over");
+    for (const f of e.dataTransfer?.files || []) {
+      if (f.path) await attachLocalPath(f.path);
+      else await uploadFileObj(f);
+    }
+  });
+
+  // Right Tabs & Browser
+  document.querySelectorAll(".rtab").forEach((tab) => {
+    tab.onclick = () => {
+      document.querySelectorAll(".rtab").forEach((t) => t.classList.remove("active"));
+      document.querySelectorAll(".rtab-body").forEach((b) => b.classList.remove("active"));
+      tab.classList.add("active");
+      $(`tab-${tab.dataset.tab}`).classList.add("active");
+      if (tab.dataset.tab === "diff") refreshGitDiff();
+    };
+  });
+  $("btn-browser-go").onclick = () => {
+    let url = $("browser-url").value.trim();
+    if (url && !/^https?:\/\//i.test(url)) url = "https://" + url;
+    $("browser-frame").src = url || "about:blank";
+  };
+  $("btn-browser-popout").onclick = () => {
+    const url = $("browser-url").value.trim() || "https://www.google.com";
+    if (window.pywebview?.api?.open_browser_window) window.pywebview.api.open_browser_window(url);
+    else window.open(url, "_blank");
+  };
+  $("btn-refresh-diff").onclick = refreshGitDiff;
+}
+
+// ---------- Bootstrap ----------
+
+async function init() {
+  const savedTheme = (() => { try { return localStorage.getItem("aether_theme") || "light"; } catch { return "light"; } })();
+  applyTheme(savedTheme);
+  wireEvents();
+  connectWS();
+  if ("Notification" in window && Notification.permission === "default") {
+    Notification.requestPermission().catch(() => {});
+  }
+  await Promise.all([loadEngines(), loadRooms(), loadUpdateState()]);
+}
+
+init();

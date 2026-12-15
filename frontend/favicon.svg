@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#222530"/>
+      <stop offset="100%" stop-color="#111217"/>
+    </linearGradient>
+    <linearGradient id="orbit1" x1="12" y1="20" x2="52" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f3eee4" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#8fa8ff" stop-opacity="0.22"/>
+    </linearGradient>
+    <linearGradient id="orbit2" x1="50" y1="16" x2="14" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8fa8ff" stop-opacity="0.78"/>
+      <stop offset="100%" stop-color="#f3eee4" stop-opacity="0.18"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="42%" r="55%">
+      <stop offset="0%" stop-color="#8fa8ff" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#111217" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#bg)" stroke="#ffffff" stroke-opacity="0.1" stroke-width="1.2"/>
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#glow)"/>
+  <ellipse cx="32" cy="33" rx="20" ry="9.5" transform="rotate(-24 32 33)" stroke="url(#orbit1)" stroke-width="1.4"/>
+  <ellipse cx="32" cy="33" rx="18.5" ry="8.5" transform="rotate(28 32 33)" stroke="url(#orbit2)" stroke-width="1.35"/>
+  <!-- Primary 4-point warm ivory star (Astra / Codex) -->
+  <path d="M23.5 19.5 L25.0 24.0 L29.5 25.5 L25.0 27.0 L23.5 31.5 L22.0 27.0 L17.5 25.5 L22.0 24.0 Z" fill="#f5f0e6"/>
+  <!-- Companion levitating periwinkle star (Antigravity) -->
+  <path d="M41.5 31.5 L42.7 35.1 L46.3 36.3 L42.7 37.5 L41.5 41.1 L40.3 37.5 L36.7 36.3 L40.3 35.1 Z" fill="#95b0ff"/>
+  <!-- Quiet starlight isle horizon arc -->
+  <path d="M21 47.5 Q32 43.5 43 47.5" stroke="#e8e2d8" stroke-opacity="0.45" stroke-width="1.4" stroke-linecap="round"/>
+</svg>

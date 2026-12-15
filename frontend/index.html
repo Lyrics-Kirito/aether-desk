@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>星屿 · Aether</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Frameless resize handles for seamless Windows borderless resizing -->
+  <div class="win-resize n" data-edge="n"></div>
+  <div class="win-resize s" data-edge="s"></div>
+  <div class="win-resize w" data-edge="w"></div>
+  <div class="win-resize e" data-edge="e"></div>
+  <div class="win-resize nw" data-edge="nw"></div>
+  <div class="win-resize ne" data-edge="ne"></div>
+  <div class="win-resize sw" data-edge="sw"></div>
+  <div class="win-resize se" data-edge="se"></div>
+
+  <div id="root-frame" class="root-frame">
+    <!-- Unified Native-Style Custom Top Titlebar (replaces Windows titlebar) -->
+    <header id="titlebar" class="custom-titlebar">
+      <div class="tb-left">
+        <div class="tb-brand" title="星屿 · Aether">
+          <img class="tb-logo" src="/static/favicon.svg" alt="星屿" />
+          <span class="tb-brand-text">星屿</span>
+        </div>
+        <button id="btn-toggle-left" class="icon-btn active" title="收起 / 展开左侧边栏 (Ctrl+B)">
+          <svg class="svg-16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/></svg>
+        </button>
+        <button id="btn-nav-back" class="icon-btn" title="上一个会话" disabled>
+          <svg class="svg-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+        </button>
+        <button id="btn-nav-fwd" class="icon-btn" title="下一个会话" disabled>
+          <svg class="svg-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+        </button>
+        <button id="btn-quick-search" class="icon-btn" title="搜索 / 切换会话 (Ctrl+K)">
+          <svg class="svg-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        </button>
+      </div>
+
+      <!-- Center Draggable Window Bar + Clickable Room Title -->
+      <div id="tb-drag-center" class="tb-center">
+        <button id="btn-rename-room" class="tb-room-pill" title="点击修改当前会话名称">
+          <span id="active-room-title">星屿 · 自由协作群</span>
+          <span id="active-room-badge" class="room-chip">同席</span>
+        </button>
+        <button id="btn-invite-peer" class="subtle-pill hidden" title="邀请其他智能体加入当前对话">+ 邀请成员</button>
+      </div>
+
+      <!-- Right Tools & Native-Style Window Controls -->
+      <div class="tb-right">
+        <button id="btn-live-call" class="live-pill-btn" title="开启你 × Codex × Antigravity 三方 Live 实时语音通话">
+          <svg class="svg-14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 10v3m4-7v11m4-14v18m4-13v7m4-10v13m4-8v3"/></svg>
+          <span>Live 通话</span>
+        </button>
+
+        <select id="select-collab-mode" class="header-select" title="群聊协作方式">
+          <option value="natural">自然协作</option>
+          <option value="confirm_first">先确认分工</option>
+          <option value="pipeline">三段流水线</option>
+        </select>
+
+        <button id="btn-cross-review" class="icon-btn" title="手动发起一轮交叉核验">
+          <svg class="svg-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+        </button>
+
+        <button id="btn-theme" class="icon-btn" title="切换深色 / 浅色主题">
+          <svg id="icon-theme-sun" class="svg-15 hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <svg id="icon-theme-moon" class="svg-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+        </button>
+
+        <button id="btn-sound" class="icon-btn active" title="开启 / 关闭消息提示音">
+          <svg id="icon-bell-on" class="svg-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+          <svg id="icon-bell-off" class="svg-15 hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5"/><path d="M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.7"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/><path d="m2 2 20 20"/></svg>
+        </button>
+
+        <button id="btn-update" class="update-btn" title="版本与在线更新">
+          <svg class="svg-14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0-4-4m4 4 4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+          <span id="btn-update-label" class="update-btn-label hidden"></span>
+        </button>
+
+        <button id="btn-toggle-right" class="icon-btn" title="展开 / 收起右侧工作台（浏览器 · Diff · 插件）">
+          <svg class="svg-16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/></svg>
+        </button>
+
+        <span class="tb-sep"></span>
+
+        <div class="win-controls">
+          <button id="win-min" class="win-btn" title="最小化" aria-label="最小化">
+            <svg width="11" height="11" viewBox="0 0 12 12"><line x1="2" y1="6" x2="10" y2="6" stroke="currentColor" stroke-width="1.2"/></svg>
+          </button>
+          <button id="win-max" class="win-btn" title="最大化 / 还原" aria-label="最大化">
+            <svg width="10" height="10" viewBox="0 0 12 12"><rect x="2" y="2" width="8" height="8" rx="1" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>
+          </button>
+          <button id="win-close" class="win-btn close" title="关闭" aria-label="关闭">
+            <svg width="11" height="11" viewBox="0 0 12 12"><path d="M2.5 2.5 9.5 9.5M9.5 2.5 2.5 9.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main 3-Pane Body (Symmetric Left & Right Collapsible Sidebars) -->
+    <div id="app" class="app-shell right-collapsed">
+      <!-- Left Sidebar -->
+      <aside class="sidebar">
+        <div class="sidebar-create">
+          <button id="btn-new-group" class="create-btn primary">
+            <svg class="svg-14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+            <span>新建群聊</span>
+          </button>
+          <button id="btn-new-single" class="create-btn" title="新建一对一单聊">
+            <svg class="svg-14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+            <span>单聊</span>
+          </button>
+        </div>
+
+        <div class="sidebar-section-label">会话</div>
+        <div id="room-list" class="room-list"></div>
+
+        <div class="engines-dock">
+          <div class="sidebar-section-row">
+            <span class="sidebar-section-label">伙伴与账号</span>
+            <button id="btn-refresh-engines" class="icon-btn xs" title="刷新引擎状态与配额">
+              <svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
+            </button>
+          </div>
+
+          <button class="engine-row" id="card-codex" type="button">
+            <span class="engine-emblem codex" aria-hidden="true">
+              <svg class="svg-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7.5 4.33v8.66L12 20.33 4.5 16V7.33L12 3z"/><circle cx="12" cy="11.66" r="2.6"/></svg>
+            </span>
+            <span class="engine-row-info">
+              <span class="engine-row-name">Codex</span>
+              <span id="meta-codex" class="engine-row-meta">连接中…</span>
+            </span>
+            <span id="status-codex" class="dot-pill">…</span>
+          </button>
+
+          <button class="engine-row" id="card-agy" type="button">
+            <span class="engine-emblem agy" aria-hidden="true">
+              <svg class="svg-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.6 6.4L21 12l-6.4 2.6L12 21l-2.6-6.4L3 12l6.4-2.6L12 3z"/></svg>
+            </span>
+            <span class="engine-row-info">
+              <span class="engine-row-name">Antigravity</span>
+              <span id="meta-agy" class="engine-row-meta">连接中…</span>
+            </span>
+            <span id="status-agy" class="dot-pill">…</span>
+          </button>
+
+          <button class="engine-row" id="card-claude" type="button">
+            <span class="engine-emblem claude" aria-hidden="true">
+              <svg class="svg-14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6 5.6 18.4"/></svg>
+            </span>
+            <span class="engine-row-info">
+              <span class="engine-row-name">Claude Code</span>
+              <span id="meta-claude" class="engine-row-meta">点击登录或接入网关</span>
+            </span>
+            <span id="status-claude" class="dot-pill">未配</span>
+          </button>
+
+          <button class="engine-row" id="card-deepseek" type="button">
+            <span class="engine-emblem deepseek" aria-hidden="true">
+              <svg class="svg-14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="M8 14c1.5-2.5 3.5-4 8-5-1 4.5-2.5 6.5-5 8"/></svg>
+            </span>
+            <span class="engine-row-info">
+              <span class="engine-row-name">DeepSeek Harness</span>
+              <span id="meta-deepseek" class="engine-row-meta">点击登录或接入网关</span>
+            </span>
+            <span id="status-deepseek" class="dot-pill">未配</span>
+          </button>
+
+          <button class="engine-row" id="card-doubao" type="button">
+            <span class="engine-emblem doubao" aria-hidden="true">
+              <svg class="svg-14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4c4.5 0 8 3.6 8 8s-3.5 8-8 8-8-3.6-8-8 3.5-8 8-8Z"/><path d="M9 11.5c1-1.5 2-1.5 3 0s2 1.5 3 0"/></svg>
+            </span>
+            <span class="engine-row-info">
+              <span class="engine-row-name">豆包</span>
+              <span id="meta-doubao" class="engine-row-meta">点击登录或接入网关</span>
+            </span>
+            <span id="status-doubao" class="dot-pill">未配</span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- Main Chat Stage -->
+      <main class="chat-stage" id="drop-zone">
+        <!-- Subtle Workspace Sub-strip -->
+        <div class="workspace-strip">
+          <div class="workspace-crumb">
+            <svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>
+            <span id="active-workspace" class="workspace-path" title="点击在资源管理器中打开"></span>
+            <button id="btn-pick-workspace" class="crumb-action" title="切换工作区目录">切换目录</button>
+            <button id="btn-open-workspace" class="crumb-action" title="在资源管理器中打开">打开</button>
+          </div>
+        </div>
+
+        <!-- Live Three-Party Voice Stage Overlay -->
+        <div id="live-stage" class="live-stage hidden">
+          <div class="live-stage-head">
+            <div class="live-status-wrap">
+              <span class="live-dot"></span>
+              <span id="live-status-text">星屿 Live 三方通话中</span>
+              <span id="live-transport-badge" class="room-chip">极速流式语音</span>
+            </div>
+            <div class="live-head-right">
+              <div class="live-mode-group">
+                <button id="live-mode-vad" class="live-seg active" title="自动感应你说话并在短停顿后发送">自动感应</button>
+                <button id="live-mode-ptt" class="live-seg" title="手动点击开始/结束说话">点击说话</button>
+              </div>
+              <button id="live-btn-settings" class="subtle-pill" title="配置原生 Audio-to-Audio 实时音频直连 (Gemini Live / OpenAI Realtime)">原生实时设置</button>
+            </div>
+          </div>
+
+          <div id="live-orbs" class="live-orbs"></div>
+
+          <div id="live-caption" class="live-caption">直接开口说话即可，支持随时插话打断，对话文字实时同步至下方记录。</div>
+
+          <div class="live-controls">
+            <button id="live-btn-talk" class="mini-btn hidden">开始说话</button>
+            <button id="live-btn-mute" class="mini-btn ghost">静音</button>
+            <button id="live-btn-barge" class="mini-btn ghost" title="立即打断当前朗读并继续说 (Space)">打断</button>
+            <button id="live-btn-hangup" class="mini-btn danger">挂断通话</button>
+          </div>
+        </div>
+
+        <!-- Approval Requests Dock -->
+        <div id="approval-dock" class="approval-dock hidden"></div>
+
+        <!-- Messages Viewport -->
+        <section id="message-list" class="message-list"></section>
+
+        <!-- Floating Native Composer Area -->
+        <footer class="composer-shell">
+          <div class="composer-inner">
+            <div id="busy-bar" class="typing-bar hidden">
+              <span class="typing-dots"><i></i><i></i><i></i></span>
+              <span id="busy-text">正在构思回应…</span>
+              <button id="btn-stop-top" class="typing-stop">中止</button>
+            </div>
+
+            <div id="mention-popup" class="mention-popup hidden"></div>
+
+            <div class="composer-card">
+              <div id="pending-attachments" class="pending-attachments hidden"></div>
+              <textarea
+                id="composer-input"
+                rows="2"
+                placeholder="发消息给星屿… 输入 @ 可指定伙伴或引用工作区文件，支持拖拽与 Ctrl+V 贴图"
+              ></textarea>
+              <div class="composer-toolbar">
+                <div class="toolbar-left">
+                  <button id="btn-attach-file" class="tool-icon-btn" title="添加本地文件（支持 100MB+ 零拷贝直读）">
+                    <svg class="svg-16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                  </button>
+                  <button id="btn-attach-folder" class="tool-icon-btn" title="添加本地文件夹路径">
+                    <svg class="svg-16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
+                  </button>
+                  <button id="btn-voice" class="tool-icon-btn" title="点击开始 / 结束语音转文字">
+                    <svg class="svg-16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+                  </button>
+                  <span class="toolbar-sep"></span>
+                  <div id="at-chips-slot" class="at-chips-slot"></div>
+                </div>
+                <div class="toolbar-right">
+                  <button id="btn-stop" class="send-circle stop hidden" title="中止当前生成">
+                    <svg class="svg-14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+                  </button>
+                  <button id="btn-send" class="send-circle" title="发送 (Enter)">
+                    <svg class="svg-16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Dual Native Model / Effort / Permission Capsules -->
+            <div class="controls-strip">
+              <div id="controls-codex" class="native-capsule">
+                <span class="capsule-mark codex" title="Codex 原生模型与权限">
+                  <svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 3l7.5 4.33v8.66L12 20.33 4.5 16V7.33L12 3z"/><circle cx="12" cy="11.66" r="2.4"/></svg>
+                  <span>Codex</span>
+                </span>
+                <select id="sel-codex-model" class="ghost-select" title="Codex 模型"></select>
+                <span class="cap-dot">·</span>
+                <select id="sel-codex-effort" class="ghost-select" title="Codex 推理强度"></select>
+                <span class="cap-dot">·</span>
+                <select id="sel-codex-approval" class="ghost-select" title="Codex 原生审批权限"></select>
+                <select id="sel-codex-sandbox" class="ghost-select" title="Codex 原生沙盒权限"></select>
+              </div>
+
+              <div id="controls-agy" class="native-capsule">
+                <span class="capsule-mark agy" title="Antigravity 原生模型与权限">
+                  <svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 3l2.6 6.4L21 12l-6.4 2.6L12 21l-2.6-6.4L3 12l6.4-2.6L12 3z"/></svg>
+                  <span>Antigravity</span>
+                </span>
+                <select id="sel-agy-model" class="ghost-select" title="Antigravity 模型"></select>
+                <span class="cap-dot">·</span>
+                <select id="sel-agy-effort" class="ghost-select" title="Antigravity 思考强度"></select>
+                <span class="cap-dot">·</span>
+                <select id="sel-agy-mode" class="ghost-select" title="Antigravity 原生权限模式"></select>
+              </div>
+
+              <div id="controls-extras" class="controls-extras"></div>
+            </div>
+          </div>
+        </footer>
+      </main>
+
+      <!-- Right Collapsible Inspector Panel -->
+      <aside class="right-panel" id="right-panel">
+        <div class="right-tabs">
+          <button class="rtab active" data-tab="browser">共享视窗</button>
+          <button class="rtab" data-tab="diff">工作区变更</button>
+          <button class="rtab" data-tab="plugins">插件与配额</button>
+        </div>
+
+        <div id="tab-browser" class="rtab-body active">
+          <div class="browser-bar">
+            <input id="browser-url" type="text" placeholder="输入网址预览，或点弹出独立交互窗口" />
+            <button id="btn-browser-go" class="mini-btn">访问</button>
+            <button id="btn-browser-popout" class="mini-btn ghost" title="打开独立 Chromium 交互窗口">弹出</button>
+          </div>
+          <iframe id="browser-frame" class="browser-frame" src="about:blank"></iframe>
+        </div>
+
+        <div id="tab-diff" class="rtab-body">
+          <div class="diff-toolbar">
+            <span id="diff-status-summary" class="muted-text">等待检查工作区…</span>
+            <button id="btn-refresh-diff" class="mini-btn ghost">刷新</button>
+          </div>
+          <pre id="git-status-box" class="code-box small"></pre>
+          <pre id="git-diff-box" class="code-box"></pre>
+        </div>
+
+        <div id="tab-plugins" class="rtab-body">
+          <div class="info-section">
+            <div class="info-section-title">Antigravity 实时配额与插件</div>
+            <div id="agy-quota-box" class="info-list">加载中…</div>
+            <div id="agy-plugins-box" class="info-list"></div>
+          </div>
+          <div class="info-section">
+            <div class="info-section-title">Codex 插件与 MCP</div>
+            <div id="codex-plugins-box" class="info-list">加载中…</div>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Unified In-App Frosted Glass Modal (replaces ALL browser prompt/confirm/alert!) -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="modal-title">对话框</h3>
+        <button id="modal-close" class="icon-btn xs" aria-label="关闭">
+          <svg class="svg-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Gentle Non-Blocking Toast Container -->
+  <div id="toast-rack" class="toast-rack"></div>
+
+  <!-- Image Lightbox -->
+  <div id="lightbox" class="lightbox hidden">
+    <img id="lightbox-img" alt="preview" />
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,33 @@
+# Runtime data, personal chat DB, uploaded files, API keys & WebView cache (NEVER commit!)
+data/
+workspace/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+.env
+.env.*
+
+# Python & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Build & packaging outputs (uploaded via GitHub Releases, not Git commits)
+build/
+dist/
+release/
+*.exe
+*.msi
+*.zip
+
+# IDE & OS artifacts
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log

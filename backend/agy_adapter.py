@@ -1,0 +1,647 @@
+"""Native Antigravity runtime adapter wrapping `agy.exe acp --stdio`."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from .paths import get_default_workspace_dir
+
+from .attachments import format_attachments_for_prompt, read_image_base64
+from .codex_adapter import ApprovalCallback, _get_windows_proxy_env
+
+
+def find_agy_exe() -> str | None:
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        p = Path(local_app) / "agy" / "bin" / "agy.exe"
+        if p.is_file():
+            return str(p)
+    return shutil.which("agy") or shutil.which("agy.exe")
+
+
+class AntigravityAdapter:
+    """Persistent async JSON-RPC (ACP) client for native `agy.exe acp --stdio`."""
+
+    def __init__(self) -> None:
+        self._proc: asyncio.subprocess.Process | None = None
+        self._reader_task: asyncio.Task[None] | None = None
+        self._stderr_task: asyncio.Task[None] | None = None
+        self._write_lock = asyncio.Lock()
+        self._start_lock = asyncio.Lock()
+        self._next_id = 1
+        self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._session_handlers: dict[str, dict[str, Any]] = {}
+        self._session_cwds: dict[str, str] = {}
+        self._approval_cb: ApprovalCallback | None = None
+        self._event_broadcast: Callable[[dict[str, Any]], Awaitable[None]] | None = None
+        self._agy_exe: str | None = None
+        self._initialized = False
+        self._meta_loaded = False
+        self._cli_cache_ts: float = 0.0
+        self._cached_usage: list[dict[str, str]] = []
+        self._cached_plugins: list[str] = []
+        self._cached_mcp: str = ""
+        self._init_result: dict[str, Any] = {}
+        self._cached_models: list[dict[str, Any]] = []
+        self._cached_efforts: list[dict[str, str]] = [
+            {"value": "low", "label": "Low"},
+            {"value": "medium", "label": "Medium"},
+            {"value": "high", "label": "High"},
+            {"value": "xhigh", "label": "Extra High"},
+        ]
+
+    def set_callbacks(
+        self,
+        approval_cb: ApprovalCallback,
+        event_broadcast: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        self._approval_cb = approval_cb
+        self._event_broadcast = event_broadcast
+
+    async def ensure_started(self) -> None:
+        async with self._start_lock:
+            if (
+                self._proc is not None
+                and self._proc.returncode is None
+                and self._initialized
+            ):
+                return
+            await self._start_unlocked()
+
+    async def _start_unlocked(self) -> None:
+        await self.stop()
+        exe = find_agy_exe()
+        if not exe:
+            raise RuntimeError(
+                "未在本机找到 agy.exe，请先安装官方 Antigravity CLI。"
+            )
+        self._agy_exe = exe
+        env = _get_windows_proxy_env()
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self._proc = await asyncio.create_subprocess_exec(
+            exe,
+            "acp",
+            "--stdio",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+            creationflags=creationflags,
+            limit=16 * 1024 * 1024,
+        )
+        self._reader_task = asyncio.create_task(self._read_loop())
+        self._stderr_task = asyncio.create_task(self._stderr_loop())
+        self._init_result = await self.rpc(
+            "initialize",
+            {
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": {"readTextFile": True, "writeTextFile": True},
+                    "terminal": True,
+                },
+                "clientInfo": {"name": "dual-agent-desk", "version": "0.1.0"},
+            },
+            timeout=25.0,
+        )
+        self._initialized = True
+
+    async def stop(self) -> None:
+        self._initialized = False
+        self._meta_loaded = False
+        self._cli_cache_ts = 0.0
+        self._session_cwds.clear()
+        if self._reader_task:
+            self._reader_task.cancel()
+            self._reader_task = None
+        if self._stderr_task:
+            self._stderr_task.cancel()
+            self._stderr_task = None
+        if self._proc and self._proc.returncode is None:
+            try:
+                self._proc.terminate()
+                await asyncio.wait_for(self._proc.wait(), timeout=3.0)
+            except Exception:
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+        self._proc = None
+        for fut in list(self._pending.values()):
+            if not fut.done():
+                fut.set_exception(RuntimeError("Antigravity ACP server restarted"))
+        self._pending.clear()
+
+    async def restart(self) -> None:
+        async with self._start_lock:
+            await self._start_unlocked()
+
+    async def _send_raw(self, payload: dict[str, Any]) -> None:
+        if not self._proc or not self._proc.stdin:
+            raise RuntimeError("Antigravity ACP server is not running")
+        data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        async with self._write_lock:
+            self._proc.stdin.write(data)
+            await self._proc.stdin.drain()
+
+    async def rpc(
+        self, method: str, params: dict[str, Any] | None = None, timeout: float = 45.0
+    ) -> dict[str, Any]:
+        if not self._proc or self._proc.returncode is not None:
+            if method != "initialize":
+                await self.ensure_started()
+        req_id = self._next_id
+        self._next_id += 1
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._pending[req_id] = fut
+        await self._send_raw(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": method,
+                "params": params if params is not None else {},
+            }
+        )
+        try:
+            resp = await asyncio.wait_for(fut, timeout=timeout)
+        finally:
+            self._pending.pop(req_id, None)
+        if "error" in resp and resp["error"] is not None:
+            err = resp["error"]
+            msg = err.get("message") if isinstance(err, dict) else str(err)
+            raise RuntimeError(f"Antigravity ACP {method} error: {msg}")
+        return resp.get("result") or {}
+
+    async def _stderr_loop(self) -> None:
+        if not self._proc or not self._proc.stderr:
+            return
+        try:
+            while True:
+                line = await self._proc.stderr.readline()
+                if not line:
+                    break
+        except asyncio.CancelledError:
+            pass
+
+    async def _read_loop(self) -> None:
+        if not self._proc or not self._proc.stdout:
+            return
+        try:
+            while True:
+                raw = await self._proc.stdout.readline()
+                if not raw:
+                    break
+                text = raw.decode("utf-8", errors="replace").strip()
+                if not text:
+                    continue
+                try:
+                    msg = json.loads(text)
+                except json.JSONDecodeError:
+                    continue
+                if "id" in msg and ("result" in msg or "error" in msg) and "method" not in msg:
+                    fut = self._pending.get(msg["id"])
+                    if fut and not fut.done():
+                        fut.set_result(msg)
+                elif "id" in msg and "method" in msg:
+                    asyncio.create_task(self._handle_server_request(msg))
+                elif "method" in msg:
+                    asyncio.create_task(self._handle_notification(msg))
+        except asyncio.CancelledError:
+            pass
+
+    async def _handle_server_request(self, msg: dict[str, Any]) -> None:
+        req_id = msg["id"]
+        method = msg.get("method", "")
+        params = msg.get("params") or {}
+        sid = params.get("sessionId", "")
+        handler = self._session_handlers.get(sid)
+
+        if method == "session/request_permission":
+            options = params.get("options") or []
+            tool_call = params.get("toolCall") or {}
+            # In native full-auto mode, automatically pick the best allow option
+            if handler and handler.get("auto_approve"):
+                pick = None
+                for opt in options:
+                    if opt.get("kind") in ("allow_always", "allow_once"):
+                        pick = opt.get("optionId")
+                        if opt.get("kind") == "allow_always":
+                            break
+                if pick is None and options:
+                    pick = options[0].get("optionId")
+                outcome = (
+                    {"outcome": "selected", "optionId": pick}
+                    if pick
+                    else {"outcome": "cancelled"}
+                )
+                await self._send_raw({"jsonrpc": "2.0", "id": req_id, "result": {"outcome": outcome}})
+                return
+
+            chosen = ""
+            if self._approval_cb:
+                ui_opts = [
+                    {
+                        "id": opt.get("optionId") or str(i),
+                        "label": opt.get("name") or opt.get("kind") or "允许",
+                    }
+                    for i, opt in enumerate(options)
+                ]
+                if not ui_opts:
+                    ui_opts = [{"id": "cancel", "label": "拒绝"}]
+                detail = (
+                    tool_call.get("title")
+                    or tool_call.get("name")
+                    or json.dumps(tool_call, ensure_ascii=False)[:240]
+                )
+                req_payload = {
+                    "id": uuid.uuid4().hex[:10],
+                    "engine": "antigravity",
+                    "room_id": handler.get("room_id", "") if handler else "",
+                    "method": method,
+                    "title": "Antigravity 权限审批请求",
+                    "detail": str(detail),
+                    "cwd": self._session_cwds.get(sid, ""),
+                    "options": ui_opts,
+                }
+                try:
+                    chosen = await self._approval_cb(req_payload)
+                except Exception:
+                    chosen = ""
+            valid_ids = {opt.get("optionId") for opt in options}
+            outcome = (
+                {"outcome": "selected", "optionId": chosen}
+                if chosen in valid_ids
+                else {"outcome": "cancelled"}
+            )
+            await self._send_raw({"jsonrpc": "2.0", "id": req_id, "result": {"outcome": outcome}})
+        elif method == "fs/read_text_file":
+            p = Path(params.get("path", ""))
+            try:
+                content = p.read_text(encoding="utf-8", errors="replace")
+                await self._send_raw({"jsonrpc": "2.0", "id": req_id, "result": {"content": content}})
+            except Exception as exc:
+                await self._send_raw({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}})
+        elif method == "fs/write_text_file":
+            p = Path(params.get("path", ""))
+            try:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(params.get("content", ""), encoding="utf-8")
+                await self._send_raw({"jsonrpc": "2.0", "id": req_id, "result": {}})
+            except Exception as exc:
+                await self._send_raw({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}})
+        else:
+            await self._send_raw(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": f"Unsupported ACP request: {method}"},
+                }
+            )
+
+    async def _handle_notification(self, msg: dict[str, Any]) -> None:
+        if msg.get("method") != "session/update":
+            return
+        params = msg.get("params") or {}
+        sid = params.get("sessionId", "")
+        update = params.get("update") or {}
+        utype = update.get("sessionUpdate", "")
+        handler = self._session_handlers.get(sid)
+        if not handler:
+            return
+
+        if utype == "agent_thought_chunk":
+            content = update.get("content") or {}
+            text = content.get("text", "") if isinstance(content, dict) else str(content)
+            if text and handler.get("on_thinking"):
+                await handler["on_thinking"](text)
+        elif utype == "agent_message_chunk":
+            content = update.get("content") or {}
+            text = content.get("text", "") if isinstance(content, dict) else str(content)
+            if text and handler.get("on_text"):
+                await handler["on_text"](text)
+        elif utype in ("tool_call", "tool_call_update"):
+            if handler.get("on_tool"):
+                args = update.get("args") or update.get("rawInput") or {}
+                res = update.get("result") or update.get("rawOutput")
+                status = update.get("status") or ("running" if utype == "tool_call" else "done")
+                detail = ""
+                if isinstance(args, dict) and args:
+                    detail = json.dumps(args, ensure_ascii=False)[:240]
+                if res is not None:
+                    res_str = res if isinstance(res, str) else json.dumps(res, ensure_ascii=False)
+                    detail = (detail + "\n→ " + res_str[:240]).strip()
+                await handler["on_tool"](
+                    {
+                        "id": update.get("toolCallId") or uuid.uuid4().hex[:8],
+                        "name": update.get("name") or update.get("title") or "tool",
+                        "type": update.get("kind") or "tool",
+                        "status": "done" if status in ("completed", "done") else ("failed" if status == "failed" else "running"),
+                        "detail": detail,
+                    }
+                )
+        elif utype == "usage_update":
+            if handler.get("on_usage"):
+                await handler["on_usage"](update)
+
+    async def _run_agy_cli(self, *args: str, timeout: float = 15.0) -> str:
+        exe = find_agy_exe()
+        if not exe:
+            return ""
+        env = _get_windows_proxy_env()
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = await asyncio.create_subprocess_exec(
+            exe,
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+            creationflags=creationflags,
+        )
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            return out.decode("utf-8", errors="replace").strip()
+        except asyncio.TimeoutError:
+            proc.kill()
+            return ""
+
+    async def get_status(self, force_refresh: bool = False) -> dict[str, Any]:
+        try:
+            await self.ensure_started()
+            if force_refresh or not self._meta_loaded or not self._cached_models:
+                # Probe a single temporary session to fetch live configOptions/models/modes, then close it
+                probe_cwd = str(get_default_workspace_dir())
+                res = await self.rpc("session/new", {"cwd": probe_cwd, "mcpServers": []}, timeout=25.0)
+                probe_sid = res.get("sessionId")
+                cfg_opts = res.get("configOptions") or []
+                model_list: list[dict[str, Any]] = []
+                effort_opts: list[dict[str, str]] = []
+                for opt in cfg_opts:
+                    if opt.get("id") == "model":
+                        for o in opt.get("options") or []:
+                            model_list.append(
+                                {
+                                    "id": o.get("value"),
+                                    "name": o.get("name") or o.get("value"),
+                                }
+                            )
+                    elif opt.get("id") == "thought_level":
+                        for o in opt.get("options") or []:
+                            effort_opts.append(
+                                {
+                                    "value": o.get("value"),
+                                    "label": o.get("name") or o.get("value"),
+                                }
+                            )
+                if not model_list:
+                    seen: set[str] = set()
+                    for m in (res.get("models") or {}).get("availableModels") or []:
+                        mid = m.get("modelId") or ""
+                        base = mid
+                        for suf in ("-xhigh", "-high", "-medium", "-low"):
+                            if base.endswith(suf):
+                                base = base[: -len(suf)]
+                                break
+                        if base and base not in seen:
+                            seen.add(base)
+                            model_list.append({"id": base, "name": m.get("name") or base})
+                if model_list:
+                    self._cached_models = model_list
+                    self._meta_loaded = True
+                if effort_opts:
+                    self._cached_efforts = effort_opts
+                if probe_sid:
+                    try:
+                        await self.rpc("session/close", {"sessionId": probe_sid}, timeout=5.0)
+                    except Exception:
+                        pass
+
+            now = time.time()
+            if force_refresh or (now - self._cli_cache_ts) > 60.0:
+                usage_txt, plugins_txt, mcp_txt = await asyncio.gather(
+                    self._run_agy_cli("usage", timeout=10.0),
+                    self._run_agy_cli("plugins", "list", timeout=8.0),
+                    self._run_agy_cli("mcp", "list", timeout=8.0),
+                )
+                usage_rows = []
+                for line in usage_txt.splitlines():
+                    parts = [p.strip() for p in line.split("\t") if p.strip()]
+                    if len(parts) >= 3:
+                        usage_rows.append({"group": parts[0], "window": parts[1], "remaining": parts[2]})
+                self._cached_usage = usage_rows
+                self._cached_plugins = [
+                    line.lstrip("- ").strip()
+                    for line in plugins_txt.splitlines()
+                    if line.strip().startswith("- ")
+                ]
+                self._cached_mcp = mcp_txt
+                self._cli_cache_ts = now
+
+            usage_rows = self._cached_usage
+            plugins = self._cached_plugins
+            mcp_txt = self._cached_mcp
+
+            logged_in = bool(self._cached_models)
+            return {
+                "engine": "antigravity",
+                "ready": True,
+                "exe": self._agy_exe,
+                "auth_mode": "google_oauth" if logged_in else "logged_out",
+                "auth_methods": self._init_result.get("authMethods") or [],
+                "models": self._cached_models,
+                "efforts": self._cached_efforts,
+                "default_model": "gemini-4-neon",
+                "default_effort": "high",
+                "mode_options": [
+                    {"value": "plan", "label": "规划只读 (Plan)"},
+                    {"value": "default", "label": "询问确认 (Default)"},
+                    {"value": "accept-edits", "label": "自动编辑 (Accept Edits)"},
+                    {"value": "full-auto", "label": "完全批准 (Skip Permissions)"},
+                ],
+                "usage": usage_rows,
+                "plugins": plugins,
+                "mcp_summary": mcp_txt,
+                "error": None,
+            }
+        except Exception as exc:
+            return {
+                "engine": "antigravity",
+                "ready": False,
+                "exe": self._agy_exe,
+                "auth_mode": "error",
+                "models": self._cached_models,
+                "efforts": self._cached_efforts,
+                "error": str(exc),
+            }
+
+    async def start_google_login(self) -> dict[str, Any]:
+        """Launch official interactive `agy login` Google OAuth browser flow."""
+        exe = find_agy_exe()
+        if not exe:
+            raise RuntimeError("未找到 agy.exe")
+        env = _get_windows_proxy_env()
+        # Launch in a small console window so Google OAuth URL / browser callback completes cleanly
+        subprocess.Popen([exe, "login"], env=env)
+        return {"ok": True, "message": "已启动 Antigravity 官方 Google 登录，请在弹出的浏览器中完成授权，完成后点击刷新状态。"}
+
+    async def logout(self) -> dict[str, Any]:
+        out = await self._run_agy_cli("logout", timeout=15.0)
+        await self.restart()
+        return {"ok": True, "output": out}
+
+    async def send_turn(
+        self,
+        *,
+        room_id: str,
+        session_id: str | None,
+        cwd: str,
+        prompt_text: str,
+        attachments: list[dict[str, Any]],
+        model: str,
+        effort: str,
+        mode: str,
+        auto_approve: bool | None = None,
+        on_thinking: Callable[[str], Awaitable[None]] | None = None,
+        on_text: Callable[[str], Awaitable[None]] | None = None,
+        on_tool: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_usage: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    ) -> dict[str, Any]:
+        await self.ensure_started()
+        if session_id and session_id not in self._session_cwds:
+            try:
+                await self.rpc(
+                    "session/load",
+                    {"sessionId": session_id, "cwd": cwd, "mcpServers": []},
+                    timeout=20.0,
+                )
+                self._session_cwds[session_id] = cwd
+            except Exception:
+                session_id = None
+        if not session_id or session_id not in self._session_cwds:
+            res = await self.rpc("session/new", {"cwd": cwd, "mcpServers": []}, timeout=30.0)
+            session_id = res.get("sessionId")
+            if not session_id:
+                raise RuntimeError("Antigravity session/new did not return sessionId")
+            self._session_cwds[session_id] = cwd
+
+        # Apply live native model, thinking effort, and permission mode
+        try:
+            await self.rpc(
+                "session/set_config_option",
+                {"sessionId": session_id, "configId": "model", "value": model},
+                timeout=10.0,
+            )
+        except Exception:
+            # Fallback to composite modelId (e.g. gemini-4-neon-high)
+            try:
+                await self.rpc(
+                    "session/set_model",
+                    {"sessionId": session_id, "modelId": f"{model}-{effort}" if effort else model},
+                    timeout=10.0,
+                )
+            except Exception:
+                pass
+
+        if effort:
+            try:
+                await self.rpc(
+                    "session/set_config_option",
+                    {"sessionId": session_id, "configId": "thought_level", "value": effort},
+                    timeout=10.0,
+                )
+            except Exception:
+                pass
+
+        acp_mode = "accept-edits" if mode == "full-auto" else mode
+        if acp_mode in ("default", "accept-edits", "plan"):
+            try:
+                await self.rpc(
+                    "session/set_mode",
+                    {"sessionId": session_id, "modeId": acp_mode},
+                    timeout=10.0,
+                )
+            except Exception:
+                pass
+
+        full_text = prompt_text
+        att_block = format_attachments_for_prompt(attachments)
+        if att_block:
+            full_text = f"{prompt_text}\n\n{att_block}"
+
+        prompt_blocks: list[dict[str, Any]] = [{"type": "text", "text": full_text}]
+        for att in attachments:
+            if att.get("is_inline_image") and att.get("exists"):
+                img = read_image_base64(att["path"])
+                if img:
+                    mime, b64 = img
+                    prompt_blocks.append(
+                        {"type": "image", "mimeType": mime, "data": b64}
+                    )
+
+        collected_text: list[str] = []
+        collected_thinking: list[str] = []
+        usage_holder: dict[str, Any] = {}
+
+        async def _wrap_thinking(d: str) -> None:
+            collected_thinking.append(d)
+            if on_thinking:
+                await on_thinking(d)
+
+        async def _wrap_text(d: str) -> None:
+            collected_text.append(d)
+            if on_text:
+                await on_text(d)
+
+        async def _wrap_usage(u: dict[str, Any]) -> None:
+            usage_holder.update(u)
+            if on_usage:
+                await on_usage(u)
+
+        self._session_handlers[session_id] = {
+            "room_id": room_id,
+            "auto_approve": (mode == "full-auto") if auto_approve is None else auto_approve,
+            "on_thinking": _wrap_thinking,
+            "on_text": _wrap_text,
+            "on_tool": on_tool,
+            "on_usage": _wrap_usage,
+        }
+
+        try:
+            prompt_res = await self.rpc(
+                "session/prompt",
+                {"sessionId": session_id, "prompt": prompt_blocks},
+                timeout=600.0,
+            )
+            if prompt_res.get("usage"):
+                usage_holder.update(prompt_res["usage"])
+        finally:
+            self._session_handlers.pop(session_id, None)
+
+        return {
+            "session_id": session_id,
+            "text": "".join(collected_text).strip(),
+            "thinking": "".join(collected_thinking).strip(),
+            "usage": usage_holder,
+            "status": prompt_res.get("stopReason") or "end_turn",
+        }
+
+    async def cancel_session(self, session_id: str) -> None:
+        if not session_id:
+            return
+        try:
+            await self._send_raw(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/cancel",
+                    "params": {"sessionId": session_id},
+                }
+            )
+        except Exception:
+            pass
