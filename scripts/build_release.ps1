@@ -59,9 +59,12 @@ if ($FastHotPatch -and (Test-Path "$Root\dist\Aether\Aether.exe") -and (Test-Pat
     if (Test-Path "$Root\build") { Remove-Item "$Root\build" -Recurse -Force }
 }
 
-# Remove any __pycache__ inside app_code/backend so builds & hot-patches stay clean and reproducible
+# Remove any __pycache__ and any stray test runtime data/workspace inside dist\Aether so builds stay 100% clean
 $appPyCache = "$Root\dist\Aether\_internal\app_code\backend\__pycache__"
 if (Test-Path $appPyCache) { Remove-Item $appPyCache -Recurse -Force }
+foreach ($stray in @("$Root\dist\Aether\data", "$Root\dist\Aether\workspace")) {
+    if (Test-Path $stray) { Remove-Item $stray -Recurse -Force }
+}
 
 # Compute BOTH deps_fingerprint (_internal deps) AND core_fingerprint (Aether.exe + _internal deps)
 $FpPy = "$env:TEMP\aether_fp_gen.py"

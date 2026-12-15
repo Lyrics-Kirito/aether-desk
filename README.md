@@ -12,7 +12,7 @@
 
 **让 Codex、Antigravity、Claude Code、DeepSeek Harness 与豆包坐在同一个群聊里——共享上下文、自主分工、交叉核验、多账号原生隔离无感接力、实时多人语音协作。**
 
-[立即下载 v1.1.2 安装包](https://github.com/Lyrics-Kirito/aether-desk/releases/latest) · [实机界面预览](#实机界面一览) · [WSL 2 原生多号隔离](#2-多账号池wsl-2-原生隔离与多维额度智能切换) · [核心能力矩阵](#多维度核心能力全景) · [系统架构](#系统架构) · [新电脑兼容速查](#安装与上手) · [版本演进](CHANGELOG.md)
+[立即下载 v1.1.3 安装包](https://github.com/Lyrics-Kirito/aether-desk/releases/latest) · [实机界面预览](#实机界面一览) · [WSL 2 原生多号隔离](#2-多账号池wsl-2-原生隔离与多维额度智能切换) · [核心能力矩阵](#多维度核心能力全景) · [系统架构](#系统架构) · [新电脑兼容速查](#安装与上手) · [版本演进](CHANGELOG.md)
 
 </div>
 
@@ -188,7 +188,7 @@ flowchart TB
 
 ### 1. 一键安装（推荐）
 
-前往 [Releases 页面](https://github.com/Lyrics-Kirito/aether-desk/releases/latest) 下载最新版 **`Aether-Setup-1.1.2.exe`**，双击按向导选择安装路径即可：
+前往 [Releases 页面](https://github.com/Lyrics-Kirito/aether-desk/releases/latest) 下载最新版 **`Aether-Setup-1.1.3.exe`**，双击按向导选择安装路径即可：
 - 安装包已完整内嵌 Python 3.12 运行时与全部依赖，**无需安装 Python、Node.js 或任何开发环境**；
 - 系统要求：**Windows 10 / 11（64 位）**，自带 Microsoft Edge WebView2 运行时；
 - 安装完成后会在安装目录下自动创建 `data\` 和 `workspace\`，并在桌面与开始菜单生成快捷方式和全中文卸载入口（彻底卸载并清除数据时自动注销 WSL 2 沙盒）。

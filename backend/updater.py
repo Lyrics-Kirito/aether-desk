@@ -216,6 +216,7 @@ class AutoUpdater:
         self._check_lock = asyncio.Lock()
         self._cancel_flag = False
         self._user_cancelled_ver: str = ""
+        self._seq: int = 0
         self.updates_dir = get_data_dir() / "updates"
         self.updates_dir.mkdir(parents=True, exist_ok=True)
         self._cleanup_old_packages()
@@ -327,10 +328,12 @@ class AutoUpdater:
     def get_state(self) -> dict[str, Any]:
         return {
             **self._state,
+            "seq": self._seq,
             "config": self.get_public_config(),
         }
 
     async def _emit(self) -> None:
+        self._seq += 1
         try:
             await self.broadcast({"type": "update_state", "state": self.get_state()})
         except Exception:
@@ -489,16 +492,16 @@ class AutoUpdater:
                 }
             )
 
-        await self._emit()
-
-        # Silently pre-download in background when an update is available and auto_download is ON
+        # If auto_download is ON and an update is available, transition directly into downloading
+        # without emitting a transient "available" frame or returning a stale pre-worker snapshot!
         if (
             self._state["status"] == "available"
             and cfg.get("auto_download", True)
             and self._state.get("latest_version") != self._user_cancelled_ver
         ):
-            await self.start_download()
+            return await self.start_download()
 
+        await self._emit()
         return self.get_state()
 
     async def _fetch_github_release(
@@ -704,6 +707,18 @@ class AutoUpdater:
 
         self._cancel_flag = False
         self._user_cancelled_ver = ""
+        # Synchronously enter "downloading" BEFORE returning so HTTP response & WS stay strictly ordered
+        self._state.update(
+            {
+                "status": "downloading",
+                "downloaded_bytes": 0,
+                "percent": 0.0,
+                "speed_bps": 0.0,
+                "route_label": "测速选路中…",
+                "error": "",
+            }
+        )
+        await self._emit()
         self._download_task = asyncio.create_task(self._download_worker())
         return self.get_state()
 
@@ -712,26 +727,18 @@ class AutoUpdater:
         self._user_cancelled_ver = self._state.get("latest_version") or ""
         if self._download_task and not self._download_task.done():
             self._download_task.cancel()
-        if self._state["status"] == "downloading":
+        if self._state["status"] in ("downloading", "verifying"):
             self._state.update(
                 {
                     "status": "available",
                     "downloaded_bytes": 0,
                     "percent": 0.0,
                     "speed_bps": 0.0,
+                    "route_label": "",
                     "error": "",
                 }
             )
             await self._emit()
-
-        # Silently pre-download in background when an update is available and auto_download is ON
-        if (
-            self._state["status"] == "available"
-            and cfg.get("auto_download", True)
-            and self._state.get("latest_version") != self._user_cancelled_ver
-        ):
-            await self.start_download()
-
         return self.get_state()
 
     async def _probe_route(

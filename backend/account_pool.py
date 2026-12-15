@@ -359,6 +359,8 @@ class AccountPoolManager:
             if item["active"]:
                 active_profile = item
             profiles_out.append(item)
+        # Always pin the designated ★ 主账号 (primary_id) at the very top of the list!
+        profiles_out.sort(key=lambda it: (0 if it["is_primary"] else 1))
         return {
             "engine": engine,
             "active_id": active_id,
@@ -433,7 +435,10 @@ class AccountPoolManager:
         p = self._find_profile(engine, profile_id)
         if not p:
             raise ValueError("未找到对应账号槽位")
-        self._state[engine]["primary_id"] = profile_id
+        st = self._state[engine]
+        st["primary_id"] = profile_id
+        # Physically move the designated ★ 主账号 to index 0 so order persists cleanly across restarts
+        st["profiles"] = [p] + [x for x in st["profiles"] if x["id"] != profile_id]
         self._save_state()
         await self._broadcast_pool(engine)
         return self.get_pool_view(engine)
@@ -1108,10 +1113,9 @@ class AccountPoolManager:
             pass
 
     async def start_agy_wsl_login(self, profile_id: str) -> dict[str, Any]:
-        """Start official Google OAuth login inside an isolated WSL 2 Linux user for this Antigravity slot.
+        """Start official Google OAuth login inside an isolated WSL 2 Linux user for ANY Antigravity slot
+        (including 'default' if the user wants even the default slot 100% detached from Windows Desktop).
         NEVER touches Windows Credential Manager or external Antigravity Desktop."""
-        if profile_id == "default":
-            raise ValueError("默认主槽位直接复用本机 Windows 桌面版；请先点击「+ 添加新辅号」创建独立槽位后再用 WSL 2 独立登录。")
         p = self._find_profile("antigravity", profile_id)
         if not p:
             raise ValueError("未找到对应账号槽位")
@@ -1441,24 +1445,22 @@ class AccountPoolManager:
         p = self._find_profile(engine, profile_id)
         if not p:
             raise ValueError("未找到对应账号配置")
+        if engine == "antigravity" and profile_id != "default":
+            raise ValueError(
+                "Antigravity 辅号请点击「🔒 独立登录 (WSL2)」「API Key」或「Sub2API / 中转」接入，"
+                "避免覆盖本机 Antigravity 桌面版账号。"
+            )
         # Switching this slot back to official OAuth mode: clear old gateway/byok overrides on this slot
         p["auth_type"] = "oauth"
         gf = get_data_dir() / "profiles" / engine / profile_id / "gateway.json"
         if gf.is_file():
             gf.unlink(missing_ok=True)
-        if engine == "antigravity" and profile_id != "default":
-            pdir = self._profile_dir("antigravity", profile_id)
-            if pdir and (pdir / "byok.json").is_file():
-                (pdir / "byok.json").unlink(missing_ok=True)
         self._save_state()
+        if self._state[engine]["active_id"] == profile_id:
+            self._sync_adapter_profile_config(engine)
 
         env = self._build_env(engine, profile_id)
         if engine == "antigravity":
-            if profile_id != "default":
-                raise ValueError(
-                    "Antigravity 辅号请点击「🔒 独立登录 (WSL2)」「API Key」或「Sub2API / 中转」接入，"
-                    "避免覆盖本机 Antigravity 桌面版账号。"
-                )
             exe = find_agy_exe()
             if not exe:
                 raise RuntimeError("未在本机找到 agy.exe")
@@ -1738,10 +1740,12 @@ class AccountPoolManager:
         model_id: str,
         *,
         exclude_ids: set[str],
+        exclude_emails: set[str] | None = None,
         strict_thresholds: bool = True,
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         now = time.time()
         primary_id = self._state[engine].get("primary_id") or "default"
+        excl_em = {e.strip().lower() for e in (exclude_emails or set()) if e and e.strip()}
         candidates = [
             (idx, p)
             for idx, p in enumerate(self._state[engine]["profiles"])
@@ -1761,6 +1765,9 @@ class AccountPoolManager:
 
         ranked: list[tuple[float, int, int, dict[str, Any], dict[str, Any]]] = []
         for idx, p in candidates:
+            em = str(p.get("last_email") or "").strip().lower()
+            if em and em in excl_em:
+                continue
             h = self._evaluate_profile_health(engine, p, model_id, strict_thresholds=strict_thresholds)
             if not h["healthy"]:
                 continue
@@ -1801,8 +1808,13 @@ class AccountPoolManager:
 
         # Case A: Active account breached threshold / offline / cooled down -> pick highest-quota healthy account
         if not active_h["healthy"]:
+            active_em = str(active.get("last_email") or "").strip().lower()
             best, best_h = await self._pick_best_backup(
-                engine, model_id, exclude_ids={active_id}, strict_thresholds=True
+                engine,
+                model_id,
+                exclude_ids={active_id},
+                exclude_emails={active_em} if active_em else None,
+                strict_thresholds=True,
             )
             if not best or not best_h:
                 return None
@@ -1868,9 +1880,14 @@ class AccountPoolManager:
                     active["last_short_pct"] = 0
             self._save_state()
         excluded = set(exclude_ids) | {active_id}
+        active_em = str(active.get("last_email") or "").strip().lower() if active else ""
 
         best, best_h = await self._pick_best_backup(
-            engine, model_id, exclude_ids=excluded, strict_thresholds=False
+            engine,
+            model_id,
+            exclude_ids=excluded,
+            exclude_emails={active_em} if active_em else None,
+            strict_thresholds=False,
         )
         if not best or not best_h:
             await self._broadcast_pool(engine)

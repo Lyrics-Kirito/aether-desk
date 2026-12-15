@@ -533,6 +533,7 @@ class WslAgyManager:
         }
         self._status_cache: dict[str, Any] | None = None
         self._status_cache_ts: float = 0.0
+        self._status_lock = asyncio.Lock()
         self._pending_logins: dict[str, dict[str, Any]] = {}
 
     def set_broadcast(self, broadcast: BroadcastFn) -> None:
@@ -616,6 +617,16 @@ class WslAgyManager:
             res = dict(self._status_cache)
             res["init"] = dict(self._init_state)
             return res
+
+        async with self._status_lock:
+            now = time.time()
+            if not force and self._status_cache and (now - self._status_cache_ts) < 12.0:
+                res = dict(self._status_cache)
+                res["init"] = dict(self._init_state)
+                return res
+            return await self._probe_status_locked(now)
+
+    async def _probe_status_locked(self, now: float) -> dict[str, Any]:
 
         wsl = find_wsl_exe()
         wsl_available = False

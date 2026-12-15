@@ -1124,6 +1124,14 @@ function formatBytes(b) {
 }
 
 function applyUpdateState(u) {
+  if (
+    u &&
+    typeof u.seq === "number" &&
+    typeof state.updateState?.seq === "number" &&
+    u.seq < state.updateState.seq
+  ) {
+    return;
+  }
   state.updateState = u;
   renderUpdateButton();
   if (u.status === "ready" && u.latest_version && state.updateNotifiedVersion !== `ready:${u.latest_version}`) {
@@ -1231,7 +1239,7 @@ function renderUpdateDynamicSlot() {
 
   if (u.status === "checking") {
     statusDesc = "正在连接更新源检查最新版本…";
-    actionsHtml = `<button class="mini-btn ghost" type="button" disabled>检查中…</button>`;
+    actionsHtml = `<button class="mini-btn ghost" type="button" disabled><span class="btn-spinner"></span><span>检查中…</span></button>`;
   } else if (u.status === "up_to_date") {
     statusBadge += `<span class="update-ver-pill ok">已是最新</span>`;
     statusDesc = `当前已是最新版本（v${escapeHtml(u.latest_version || u.current_version)}）。`;
@@ -1988,7 +1996,7 @@ function renderAccountPoolSlot(engine) {
     const isAgy = engine === "antigravity";
     const isAgyBackup = isAgy && !p.is_default;
     const authTagMap = {
-      oauth: isAgy ? "Google 账号" : "ChatGPT 账号",
+      oauth: isAgy ? "跟随本机桌面端" : "ChatGPT 账号",
       wsl_oauth: "WSL2 独立隔离",
       api_key: "API Key",
       gateway: "Sub2API / 中转",
@@ -1999,7 +2007,7 @@ function renderAccountPoolSlot(engine) {
     if (!subParts.length) {
       subParts.push(
         p.is_default
-          ? (isAgy ? "本机默认 Antigravity 账号（也可切为 Sub2API/中转）" : "本机默认 Codex 配置（支持账号 / API Key / Sub2API）")
+          ? (isAgy ? "本机默认槽位（跟随桌面端，也可点「🔒 独立登录 (WSL2)」彻底锁定隔离）" : "本机默认 Codex 配置（支持账号 / API Key / Sub2API）")
           : (isAgy ? "点击「🔒 独立登录 (WSL2)」零干扰常驻 Pro 账号；也支持 API Key 或 Sub2API 中转" : "支持独立 ChatGPT 账号 / OpenAI API Key / Sub2API 中转三种方式")
       );
     }
@@ -2021,7 +2029,7 @@ function renderAccountPoolSlot(engine) {
       `
       : "";
     const gwProto = p.gateway_protocol || "openai";
-    const pendingWsl = isAgyBackup ? state.wslPendingLogins[p.id] : null;
+    const pendingWsl = isAgy ? state.wslPendingLogins[p.id] : null;
     const logoutWarn = p.auth_type === "wsl_oauth"
       ? "该槽位运行在独立 WSL 2 沙盒中，退出仅清除该槽位登录态，绝不影响 Windows 桌面版或其他槽位。"
       : (isAgy && p.is_default && p.auth_type === "oauth"
@@ -2032,7 +2040,7 @@ function renderAccountPoolSlot(engine) {
         <div class="acc-card-head">
           <div class="acc-card-title">
             <span>${escapeHtml(p.label)}</span>
-            ${p.is_primary ? `<span class="acc-badge primary" title="额度相同时优先使用主账号">★ 主账号</span>` : ""}
+            ${p.is_primary ? `<span class="acc-badge primary" title="已置顶 · 额度相同时优先使用主账号">★ 主账号</span>` : ""}
             ${p.signed_in && authTagMap[p.auth_type] ? `<span class="acc-badge">${authTagMap[p.auth_type]}</span>` : ""}
           </div>
           ${statusBadge}
@@ -2041,16 +2049,16 @@ function renderAccountPoolSlot(engine) {
         ${quotaHtml}
         <div class="acc-card-actions">
           ${!p.active && p.signed_in ? `<button type="button" class="mini-btn" data-acc-act="switch" data-pid="${escapeHtml(p.id)}">⚡ 立即无缝切换</button>` : ""}
-          ${!p.is_primary ? `<button type="button" class="mini-btn ghost" data-acc-act="set-primary" data-pid="${escapeHtml(p.id)}" title="设为默认主账号（自动切换时余量相同优先使用）">★ 设为主账号</button>` : ""}
-          ${isAgyBackup ? `<button type="button" class="mini-btn wsl-accent" data-acc-act="wsl-login" data-pid="${escapeHtml(p.id)}" title="在独立 WSL 2 Linux 沙盒中运行官方 agy 登录，永久常驻、绝不覆盖桌面端">🔒 独立登录 (WSL2)</button>` : ""}
-          ${!isAgyBackup ? `<button type="button" class="mini-btn ghost" data-acc-act="login" data-pid="${escapeHtml(p.id)}" title="${isAgy ? "官方 Google 登录（同步本机 Antigravity 桌面端）" : "官方 ChatGPT 独立文件隔离登录（不影响 Codex 桌面端）"}">${isAgy ? "Google 登录" : "ChatGPT 登录"}</button>` : ""}
+          ${!p.is_primary ? `<button type="button" class="mini-btn ghost" data-acc-act="set-primary" data-pid="${escapeHtml(p.id)}" title="设为主账号并自动置顶（余量相同时优先使用）">★ 设为主账号</button>` : ""}
+          ${isAgy ? `<button type="button" class="mini-btn wsl-accent" data-acc-act="wsl-login" data-pid="${escapeHtml(p.id)}" title="在独立 WSL 2 Linux 沙盒中运行官方 agy 登录，永久常驻、绝不覆盖桌面端">🔒 独立登录 (WSL2)</button>` : ""}
+          ${!isAgyBackup ? `<button type="button" class="mini-btn ghost" data-acc-act="login" data-pid="${escapeHtml(p.id)}" title="${isAgy ? "官方 Google 登录（同步本机 Antigravity 桌面端）" : "官方 ChatGPT 独立文件隔离登录（不影响 Codex 桌面端）"}">${isAgy ? (p.auth_type === "oauth" ? "Google 登录" : "切回桌面端登录") : "ChatGPT 登录"}</button>` : ""}
           ${(!isAgy || isAgyBackup) ? `<button type="button" class="mini-btn ghost" data-acc-act="toggle-key" data-pid="${escapeHtml(p.id)}">API Key</button>` : ""}
           <button type="button" class="mini-btn ghost" data-acc-act="toggle-gw" data-pid="${escapeHtml(p.id)}">Sub2API / 中转</button>
           <button type="button" class="mini-btn ghost" data-acc-act="toggle-rename" data-pid="${escapeHtml(p.id)}">改名</button>
           ${p.signed_in ? `<button type="button" class="mini-btn ghost" data-acc-act="confirm-logout" data-pid="${escapeHtml(p.id)}">退出</button>` : ""}
           ${!p.is_default ? `<button type="button" class="mini-btn ghost" data-acc-act="confirm-delete" data-pid="${escapeHtml(p.id)}">删除</button>` : ""}
         </div>
-        ${isAgyBackup ? `
+        ${isAgy ? `
         <div class="acc-wsl-login-box ${pendingWsl ? "" : "hidden"}" data-wsl-login-box="${escapeHtml(p.id)}">
           <div class="muted-text" style="color:var(--text-primary)">🔒 已在浏览器打开官方 Google 授权页。完成授权后，请将页面给出的<strong>授权码</strong>（或完整回调链接）粘贴至下方：</div>
           <div class="acc-inline-row">
@@ -2180,7 +2188,8 @@ function renderAccountPoolSlot(engine) {
           state.accountPools[engine] = poolRes;
           renderAccountPoolSlot(engine);
           renderEngineCards();
-          showToast("已设为主账号（自动择优时余量相同将优先使用）");
+          scrollIntoModalView($("acc-pool-slot")?.firstElementChild || $("acc-pool-slot"));
+          showToast("已设为主账号并置顶显示（余量相同时优先使用）");
         } else if (act === "wsl-login") {
           let wst = state.wslStatus;
           if (!wst || !wst.sandbox_ready) {
