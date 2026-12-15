@@ -452,7 +452,7 @@ class AccountPoolManager:
             "id": pid,
             "label": clean_label,
             "is_default": False,
-            "auth_type": "oauth",
+            "auth_type": "wsl_oauth" if engine == "antigravity" else "oauth",
             "wsl_user": "",
             "created_at": time.time(),
             "last_email": "",
@@ -931,6 +931,24 @@ class AccountPoolManager:
                 p["last_signed_in"] = True
                 p["last_email"] = f"Gemini API ({masked})"
                 p["last_plan"] = "官方 API Key · 零干扰隔离"
+                p["last_usage"] = []
+                p["last_group_pcts"] = {}
+                p["last_group_buckets"] = {}
+                p["last_min_pct"] = None
+                p["last_short_pct"] = None
+                p["last_weekly_pct"] = None
+                p["last_balance"] = None
+                p["last_checked_at"] = now
+                if save:
+                    self._save_state()
+                return p
+
+            # Never let unconfigured Antigravity backup slots fall through to Windows `agy.exe`,
+            # which would falsely mirror the Windows Desktop account!
+            if profile_id != "default":
+                p["last_signed_in"] = False
+                p["last_email"] = ""
+                p["last_plan"] = "待接入（请点击「独立登录 (WSL2)」「API Key」或「中转」）"
                 p["last_usage"] = []
                 p["last_group_pcts"] = {}
                 p["last_group_buckets"] = {}
@@ -1436,6 +1454,11 @@ class AccountPoolManager:
 
         env = self._build_env(engine, profile_id)
         if engine == "antigravity":
+            if profile_id != "default":
+                raise ValueError(
+                    "Antigravity 辅号请点击「🔒 独立登录 (WSL2)」「API Key」或「Sub2API / 中转」接入，"
+                    "避免覆盖本机 Antigravity 桌面版账号。"
+                )
             exe = find_agy_exe()
             if not exe:
                 raise RuntimeError("未在本机找到 agy.exe")

@@ -1747,6 +1747,42 @@ function _formatUsageSummary(engine, prof) {
   return rows.map((r) => `<span>${escapeHtml(r.window || r.group)}: ${escapeHtml(r.remaining)}</span>`).join("");
 }
 
+function scrollIntoModalView(el) {
+  if (!el) return;
+  requestAnimationFrame(() => {
+    const body = $("modal-body");
+    if (!body) {
+      el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      return;
+    }
+    const bRect = body.getBoundingClientRect();
+    const eRect = el.getBoundingClientRect();
+    const pad = 18;
+    if (eRect.bottom + pad > bRect.bottom) {
+      body.scrollTo({
+        top: body.scrollTop + (eRect.bottom - bRect.bottom) + pad,
+        behavior: "smooth",
+      });
+    } else if (eRect.top - pad < bRect.top) {
+      body.scrollTo({
+        top: Math.max(0, body.scrollTop - (bRect.top - eRect.top) - pad),
+        behavior: "smooth",
+      });
+    }
+  });
+}
+
+function setBtnLoading(btn, label) {
+  if (!btn) return () => {};
+  const prevHtml = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerHTML = `<span class="btn-spinner"></span><span>${escapeHtml(label)}</span>`;
+  return () => {
+    btn.innerHTML = prevHtml;
+    btn.disabled = false;
+  };
+}
+
 function renderWslSandboxBanner() {
   const box = $("acc-wsl-slot");
   if (!box) return;
@@ -1781,7 +1817,7 @@ function renderWslSandboxBanner() {
 
   let actionsHtml = "";
   if (isRunning) {
-    actionsHtml = `<button type="button" class="mini-btn ghost" disabled>自动部署中…</button>`;
+    actionsHtml = `<button type="button" class="mini-btn ghost" disabled><span class="btn-spinner"></span><span>自动部署中…</span></button>`;
   } else if (isReady) {
     actionsHtml = `<button type="button" id="wsl-btn-recheck" class="mini-btn ghost">重新检测</button>`;
   } else if (wslOk) {
@@ -1802,42 +1838,41 @@ function renderWslSandboxBanner() {
   const btnInit = $("wsl-btn-init");
   if (btnInit) {
     btnInit.onclick = async () => {
-      btnInit.disabled = true;
+      const restore = setBtnLoading(btnInit, "启动部署中…");
       try {
         state.wslStatus = await api("/api/wsl/init", { method: "POST" });
         renderWslSandboxBanner();
         showToast("已开始一键部署 WSL 2 隔离沙盒与官方 Linux agy，请稍候…");
       } catch (e) {
         showToast(`启动初始化失败：${e.message || e}`, 4200);
-        btnInit.disabled = false;
+        restore();
       }
     };
   }
   const btnEnable = $("wsl-btn-enable");
   if (btnEnable) {
     btnEnable.onclick = async () => {
-      btnEnable.disabled = true;
+      const restore = setBtnLoading(btnEnable, "正在调起…");
       try {
         const res = await api("/api/wsl/enable", { method: "POST" });
         showToast(res.message || "已调起 Windows 官方 WSL 2 启用程序", 5500);
       } catch (e) {
         showToast(`启用失败：${e.message || e}`, 4500);
       } finally {
-        btnEnable.disabled = false;
+        restore();
       }
     };
   }
   const btnRecheck = $("wsl-btn-recheck");
   if (btnRecheck) {
     btnRecheck.onclick = async () => {
-      btnRecheck.disabled = true;
+      const restore = setBtnLoading(btnRecheck, "检测中…");
       try {
         state.wslStatus = await api("/api/wsl/status?force=true");
         renderWslSandboxBanner();
       } catch (e) {
         showToast(`检测失败：${e.message || e}`);
-      } finally {
-        btnRecheck.disabled = false;
+        restore();
       }
     };
   }
@@ -1965,7 +2000,7 @@ function renderAccountPoolSlot(engine) {
       subParts.push(
         p.is_default
           ? (isAgy ? "本机默认 Antigravity 账号（也可切为 Sub2API/中转）" : "本机默认 Codex 配置（支持账号 / API Key / Sub2API）")
-          : (isAgy ? "推荐点击「🔒 独立登录 (WSL2)」零干扰常驻 Pro 账号；也支持 Google / API Key / Sub2API 中转" : "支持独立 ChatGPT 账号 / OpenAI API Key / Sub2API 中转三种方式")
+          : (isAgy ? "点击「🔒 独立登录 (WSL2)」零干扰常驻 Pro 账号；也支持 API Key 或 Sub2API 中转" : "支持独立 ChatGPT 账号 / OpenAI API Key / Sub2API 中转三种方式")
       );
     }
     const balBadge = p.balance != null
@@ -2008,7 +2043,7 @@ function renderAccountPoolSlot(engine) {
           ${!p.active && p.signed_in ? `<button type="button" class="mini-btn" data-acc-act="switch" data-pid="${escapeHtml(p.id)}">⚡ 立即无缝切换</button>` : ""}
           ${!p.is_primary ? `<button type="button" class="mini-btn ghost" data-acc-act="set-primary" data-pid="${escapeHtml(p.id)}" title="设为默认主账号（自动切换时余量相同优先使用）">★ 设为主账号</button>` : ""}
           ${isAgyBackup ? `<button type="button" class="mini-btn wsl-accent" data-acc-act="wsl-login" data-pid="${escapeHtml(p.id)}" title="在独立 WSL 2 Linux 沙盒中运行官方 agy 登录，永久常驻、绝不覆盖桌面端">🔒 独立登录 (WSL2)</button>` : ""}
-          <button type="button" class="mini-btn ghost" data-acc-act="login" data-pid="${escapeHtml(p.id)}" title="${isAgy ? "官方 Google 登录（提示：会同步更新本机 Antigravity 桌面端）" : "官方 ChatGPT 独立文件隔离登录（不影响 Codex 桌面端）"}">${isAgy ? "Google 登录" : "ChatGPT 登录"}</button>
+          ${!isAgyBackup ? `<button type="button" class="mini-btn ghost" data-acc-act="login" data-pid="${escapeHtml(p.id)}" title="${isAgy ? "官方 Google 登录（同步本机 Antigravity 桌面端）" : "官方 ChatGPT 独立文件隔离登录（不影响 Codex 桌面端）"}">${isAgy ? "Google 登录" : "ChatGPT 登录"}</button>` : ""}
           ${(!isAgy || isAgyBackup) ? `<button type="button" class="mini-btn ghost" data-acc-act="toggle-key" data-pid="${escapeHtml(p.id)}">API Key</button>` : ""}
           <button type="button" class="mini-btn ghost" data-acc-act="toggle-gw" data-pid="${escapeHtml(p.id)}">Sub2API / 中转</button>
           <button type="button" class="mini-btn ghost" data-acc-act="toggle-rename" data-pid="${escapeHtml(p.id)}">改名</button>
@@ -2021,6 +2056,10 @@ function renderAccountPoolSlot(engine) {
           <div class="acc-inline-row">
             <input class="auth-input" type="text" data-wsl-code="${escapeHtml(p.id)}" placeholder="粘贴 Google 授权码或回调链接 (https://antigravity.google/oauth-callback?...)" />
             <button type="button" class="mini-btn" data-acc-act="wsl-submit" data-pid="${escapeHtml(p.id)}">确认完成登录</button>
+          </div>
+          <div class="acc-wsl-loading-hint hidden" data-wsl-loading="${escapeHtml(p.id)}">
+            <span class="btn-spinner"></span>
+            <span>正在向 Google 校验授权码、写入独立密钥环并同步额度，请稍候…</span>
           </div>
           <div class="acc-gw-row">
             <button type="button" class="mini-btn ghost" data-acc-act="wsl-reopen" data-pid="${escapeHtml(p.id)}">重新打开授权页</button>
@@ -2111,18 +2150,31 @@ function renderAccountPoolSlot(engine) {
         }
         if (box) {
           box.classList.toggle("hidden");
-          if (!box.classList.contains("hidden")) box.querySelector("input")?.focus();
+          if (!box.classList.contains("hidden")) {
+            scrollIntoModalView(box);
+            box.querySelector("input")?.focus();
+          }
         }
         return;
       }
-      btn.disabled = true;
+      const loadingLabels = {
+        switch: "切换中…",
+        "wsl-login": "启动授权中…",
+        "wsl-submit": "校验登录中…",
+        "test-gw": "测速中…",
+        "save-gw": "保存中…",
+        "save-key": "绑定中…",
+        logout: "退出中…",
+        delete: "删除中…",
+      };
+      const restoreBtn = loadingLabels[act] ? setBtnLoading(btn, loadingLabels[act]) : (() => { btn.disabled = true; return () => { btn.disabled = false; }; })();
       try {
         if (act === "switch") {
           showToast("正在无缝切换账号并同步状态…");
           const res = await api(`/api/accounts/${engine}/profiles/${pid}/switch`, { method: "POST" });
           if (res.pool) state.accountPools[engine] = res.pool;
-          await loadEngines(true);
           renderAccountPoolSlot(engine);
+          loadEngines(true);
         } else if (act === "set-primary") {
           const poolRes = await api(`/api/accounts/${engine}/profiles/${pid}/primary`, { method: "POST" });
           state.accountPools[engine] = poolRes;
@@ -2138,7 +2190,7 @@ function renderAccountPoolSlot(engine) {
           }
           if (!wst.wsl_available) {
             showToast("本机尚未启用 WSL 2，请先点击上方「一键启用 WSL 2」并在系统提示后重启电脑", 4500);
-            $("acc-wsl-slot")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+            scrollIntoModalView($("acc-wsl-slot"));
             return;
           }
           if (!wst.sandbox_ready) {
@@ -2147,13 +2199,17 @@ function renderAccountPoolSlot(engine) {
               renderWslSandboxBanner();
             }
             showToast("正在自动初始化 WSL 2 隔离沙盒，待上方进度条达到 100% 后再次点击「独立登录 (WSL2)」即可", 4800);
-            $("acc-wsl-slot")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+            scrollIntoModalView($("acc-wsl-slot"));
             return;
           }
-          showToast("正在独立 WSL 2 沙盒中启动官方 Google 登录…");
           const res = await api(`/api/accounts/antigravity/profiles/${pid}/wsl-login/start`, { method: "POST" });
           state.wslPendingLogins[pid] = { auth_url: res.auth_url };
+          const modalBody = $("modal-body");
+          const savedScroll = modalBody ? modalBody.scrollTop : 0;
           renderAccountPoolSlot(engine);
+          if (modalBody) modalBody.scrollTop = savedScroll;
+          const wslBox = slot.querySelector(`[data-wsl-login-box="${pid}"]`);
+          scrollIntoModalView(wslBox);
           slot.querySelector(`[data-wsl-code="${pid}"]`)?.focus();
           showToast(res.message || "请在浏览器授权后将授权码粘贴到卡片输入框", 5000);
         } else if (act === "wsl-reopen") {
@@ -2169,22 +2225,38 @@ function renderAccountPoolSlot(engine) {
           await api(`/api/accounts/antigravity/profiles/${pid}/wsl-login/cancel`, { method: "POST" }).catch(() => {});
           renderAccountPoolSlot(engine);
         } else if (act === "wsl-submit") {
+          const wslBox = slot.querySelector(`[data-wsl-login-box="${pid}"]`);
           const inp = slot.querySelector(`[data-wsl-code="${pid}"]`);
+          const hintEl = slot.querySelector(`[data-wsl-loading="${pid}"]`);
           const code = (inp?.value || "").trim();
           if (!code) {
             showToast("请先粘贴浏览器回调页的授权码或完整回调 URL");
+            inp?.focus();
             return;
           }
-          showToast("正在校验 Google OAuth 授权并写入独立密钥环…");
-          const res = await api(`/api/accounts/antigravity/profiles/${pid}/wsl-login/submit`, {
-            method: "POST",
-            body: JSON.stringify({ code }),
-          });
-          delete state.wslPendingLogins[pid];
-          if (res.pool) state.accountPools[engine] = res.pool;
-          await loadEngines(true);
-          renderAccountPoolSlot(engine);
-          showToast(`✅ WSL 2 独立账号${res.email ? `（${res.email}）` : ""}登录成功并已永久保存！`, 4200);
+          if (inp) inp.disabled = true;
+          wslBox?.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+          hintEl?.classList.remove("hidden");
+          scrollIntoModalView(hintEl || wslBox);
+          try {
+            const res = await api(`/api/accounts/antigravity/profiles/${pid}/wsl-login/submit`, {
+              method: "POST",
+              body: JSON.stringify({ code }),
+            });
+            // Immediately close the authorization box and display the newly signed-in account!
+            delete state.wslPendingLogins[pid];
+            if (res.pool) state.accountPools[engine] = res.pool;
+            renderAccountPoolSlot(engine);
+            renderEngineCards();
+            showToast(`✅ WSL 2 独立账号${res.email ? `（${res.email}）` : ""}登录成功并已永久保存！`, 4200);
+            loadEngines(true);
+            return;
+          } catch (subErr) {
+            if (inp) inp.disabled = false;
+            wslBox?.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+            hintEl?.classList.add("hidden");
+            throw subErr;
+          }
         } else if (act === "login") {
           const res = await api(`/api/accounts/${engine}/profiles/${pid}/login`, {
             method: "POST",
@@ -2194,14 +2266,14 @@ function renderAccountPoolSlot(engine) {
         } else if (act === "save-key") {
           const inp = slot.querySelector(`[data-key-input="${pid}"]`);
           const k = (inp?.value || "").trim();
-          if (!k) { btn.disabled = false; return; }
+          if (!k) return;
           const res = await api(`/api/accounts/${engine}/profiles/${pid}/login`, {
             method: "POST",
             body: JSON.stringify({ mode: "api_key", api_key: k }),
           });
           if (res.pool) state.accountPools[engine] = res.pool;
-          await loadEngines(true);
           renderAccountPoolSlot(engine);
+          loadEngines(true);
           showToast("已绑定 API Key 至该账号槽位");
         } else if (act === "test-gw") {
           const base = (slot.querySelector(`[data-gw-base="${pid}"]`)?.value || "").trim();
@@ -2219,7 +2291,6 @@ function renderAccountPoolSlot(engine) {
           const model = (slot.querySelector(`[data-gw-model="${pid}"]`)?.value || "").trim();
           if (!base || !key) {
             showToast("请填写中转网关地址与 API Key", "err");
-            btn.disabled = false;
             return;
           }
           const res = await api(`/api/accounts/${engine}/profiles/${pid}/login`, {
@@ -2227,13 +2298,13 @@ function renderAccountPoolSlot(engine) {
             body: JSON.stringify({ mode: "gateway", base_url: base, api_key: key, protocol: proto, model }),
           });
           if (res.pool) state.accountPools[engine] = res.pool;
-          await loadEngines(true);
           renderAccountPoolSlot(engine);
+          loadEngines(true);
           showToast("已接入 Sub2API / 中转网关（零干扰桌面端，已加入自动切换池）");
         } else if (act === "save-rename") {
           const inp = slot.querySelector(`[data-rename-input="${pid}"]`);
           const lbl = (inp?.value || "").trim();
-          if (!lbl) { btn.disabled = false; return; }
+          if (!lbl) return;
           const poolRes = await api(`/api/accounts/${engine}/profiles/${pid}`, {
             method: "PATCH",
             body: JSON.stringify({ label: lbl }),
@@ -2244,22 +2315,49 @@ function renderAccountPoolSlot(engine) {
         } else if (act === "logout") {
           const poolRes = await api(`/api/accounts/${engine}/profiles/${pid}/logout`, { method: "POST" });
           state.accountPools[engine] = poolRes;
-          await loadEngines(true);
           renderAccountPoolSlot(engine);
+          loadEngines(true);
           showToast("已退出该账号登录态");
         } else if (act === "delete") {
+          delete state.wslPendingLogins[pid];
           const poolRes = await api(`/api/accounts/${engine}/profiles/${pid}`, { method: "DELETE" });
           state.accountPools[engine] = poolRes;
-          await loadEngines(true);
           renderAccountPoolSlot(engine);
+          loadEngines(true);
           showToast("已删除该账号隔离配置");
         }
       } catch (e) {
         showToast(`操作失败：${e.message || e}`, "err");
       } finally {
-        btn.disabled = false;
+        restoreBtn();
       }
     };
+  });
+
+  // Enter-key shortcuts on inline inputs (WSL OAuth code / rename / API Key)
+  slot.querySelectorAll("[data-wsl-code]").forEach((inp) => {
+    inp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        slot.querySelector(`[data-acc-act="wsl-submit"][data-pid="${inp.dataset.wslCode}"]`)?.click();
+      }
+    });
+  });
+  slot.querySelectorAll("[data-rename-input]").forEach((inp) => {
+    inp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        slot.querySelector(`[data-acc-act="save-rename"][data-pid="${inp.dataset.renameInput}"]`)?.click();
+      }
+    });
+  });
+  slot.querySelectorAll("[data-key-input]").forEach((inp) => {
+    inp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        slot.querySelector(`[data-acc-act="save-key"][data-pid="${inp.dataset.keyInput}"]`)?.click();
+      }
+    });
   });
 }
 
@@ -2270,7 +2368,7 @@ async function openEngineModal(engine) {
     const info = state.engines[engine] || {};
     const title = isAgy ? "Antigravity 多账号池与无感切换" : "Codex 多账号池与无感切换";
     const summaryLine = isAgy
-      ? `运行状态：<strong>${info.ready ? "在线" : "离线"}</strong> · 共 ${(info.models || []).length} 个模型<div class="muted-text" style="margin-top:4px">主号复用本机官方登录；每个辅号支持 <strong>WSL 2 官方原生独立隔离（无限多 Pro 号永久常驻、零干扰桌面版）/ Google 账号登录 / 官方 API Key / Sub2API 或第三方中转</strong>。</div>`
+      ? `运行状态：<strong>${info.ready ? "在线" : "离线"}</strong> · 共 ${(info.models || []).length} 个模型<div class="muted-text" style="margin-top:4px">主号复用本机官方 Google 登录；每个辅号支持 <strong>WSL 2 官方原生独立隔离（无限多 Pro 号永久常驻、零干扰桌面版）/ 官方 API Key / Sub2API 或第三方中转</strong>。</div>`
       : `运行状态：<strong>${info.ready ? "在线" : "离线"}</strong> · Provider <code>${escapeHtml(info.provider || "-")}</code> · 共 ${(info.models || []).length} 个模型<div class="muted-text" style="margin-top:4px">主号与每个辅号均支持 <strong>ChatGPT 账号登录（独立 <code>CODEX_HOME</code> 文件隔离，不影响 Codex 桌面端）/ OpenAI API Key / Sub2API 或第三方中转</strong>。</div>`;
 
     openModal(title, `
@@ -2315,7 +2413,7 @@ async function openEngineModal(engine) {
     $("acc-btn-add").onclick = async () => {
       const btn = $("acc-btn-add");
       const label = ($("acc-new-label").value || "").trim();
-      btn.disabled = true;
+      const restore = setBtnLoading(btn, "添加中…");
       try {
         const res = await api(`/api/accounts/${engine}/profiles`, {
           method: "POST",
@@ -2325,28 +2423,38 @@ async function openEngineModal(engine) {
         if (res.pool) state.accountPools[engine] = res.pool;
         renderAccountPoolSlot(engine);
         renderEngineCards();
-        showToast("已添加新辅号槽位，请在卡片中任选「账号登录」「API Key」或「Sub2API / 中转」完成接入");
+        const newCard = $("acc-pool-slot")?.querySelector(`[data-prof-id="${res.profile_id}"]`);
+        scrollIntoModalView(newCard);
+        showToast(
+          isAgy
+            ? "已添加新辅号槽位，推荐点击卡片上的「🔒 独立登录 (WSL2)」零干扰常驻登录（也支持 API Key / 中转）"
+            : "已添加新辅号槽位，请在卡片中任选「ChatGPT 登录」「API Key」或「Sub2API / 中转」完成接入"
+        );
       } catch (e) {
         showToast(`添加账号失败：${e.message || e}`, "err");
       } finally {
-        btn.disabled = false;
+        restore();
       }
     };
+    $("acc-new-label").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        $("acc-btn-add")?.click();
+      }
+    });
     $("acc-btn-refresh-all").onclick = async () => {
       const btn = $("acc-btn-refresh-all");
-      btn.disabled = true;
-      btn.textContent = "检测额度中…";
+      const restore = setBtnLoading(btn, "检测额度中…");
       try {
         const pool = await api(`/api/accounts/${engine}/refresh`, { method: "POST" });
         state.accountPools[engine] = pool;
-        await loadEngines(true);
         renderAccountPoolSlot(engine);
+        await loadEngines(true);
         showToast("已刷新全部账号的登录态与剩余额度");
       } catch (e) {
         showToast(`刷新失败：${e.message || e}`, "err");
       } finally {
-        btn.disabled = false;
-        btn.textContent = "刷新全部账号额度";
+        restore();
       }
     };
     if (!isAgy && $("m-codex-sub2api")) {

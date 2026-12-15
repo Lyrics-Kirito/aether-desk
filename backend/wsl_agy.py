@@ -874,11 +874,12 @@ class WslAgyManager:
                     rootfs = await self._ensure_debian_rootfs()
                     sdir = self._sandbox_dir()
                     sdir.mkdir(parents=True, exist_ok=True)
+                    disk_note = "（不占 C 盘）" if not str(sdir).upper().startswith("C:") else "（位于星屿数据目录）"
                     await self._emit_progress(
                         running=True,
                         stage="import",
                         pct=34,
-                        detail=f"正在导入精简沙盒到 {sdir}（不占 C 盘）…",
+                        detail=f"正在导入精简沙盒到 {sdir}{disk_note}…",
                     )
                     rc_imp, out_imp, err_imp = await self._run_wsl(
                         ["--import", WSL_DISTRO_NAME, str(sdir), str(rootfs), "--version", "2"],

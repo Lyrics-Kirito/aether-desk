@@ -6,13 +6,13 @@
 
 [![Release](https://img.shields.io/github/v/release/Lyrics-Kirito/aether-desk?style=flat-square&color=8ea8ff&label=Latest%20Release)](https://github.com/Lyrics-Kirito/aether-desk/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-7bc7a4?style=flat-square)](#安装与上手)
-[![Stack](https://img.shields.io/badge/Core-Python%203.12%20%2B%20FastAPI%20%2B%20WebView2-4a90e2?style=flat-square)](#系统架构)
-[![Failover](https://img.shields.io/badge/Account%20Pool-5h%20%2F%20Weekly%20%2F%20API%20Balance%20Auto--Switch-9b7bf7?style=flat-square)](#2-v110-多账号池与多维额度余额智能切换)
-[![Update](https://img.shields.io/badge/Auto%20Update-180KB%20Micro%20Hot--Patch%20%2B%2024--Thread%20Swarm-d98b4e?style=flat-square)](#三层极速在线更新体系)
+[![WSL2 Isolation](https://img.shields.io/badge/Antigravity-WSL%202%20Native%20Multi--Account%20Sandbox-5b8def?style=flat-square)](#2-多账号池wsl-2-原生隔离与多维额度智能切换)
+[![Failover](https://img.shields.io/badge/Account%20Pool-5h%20%2F%20Weekly%20%2F%20API%20Balance%20Auto--Switch-9b7bf7?style=flat-square)](#2-多账号池wsl-2-原生隔离与多维额度智能切换)
+[![Update](https://img.shields.io/badge/Auto%20Update-195KB%20Micro%20Hot--Patch%20%2B%2024--Thread%20Swarm-d98b4e?style=flat-square)](#三层极速在线更新体系)
 
-**让 Codex、Antigravity、Claude Code、DeepSeek Harness 与豆包坐在同一个群聊里——共享上下文、自主分工、交叉核验、多账号无感接力、实时多人语音协作。**
+**让 Codex、Antigravity、Claude Code、DeepSeek Harness 与豆包坐在同一个群聊里——共享上下文、自主分工、交叉核验、多账号原生隔离无感接力、实时多人语音协作。**
 
-[立即下载 v1.1.0 安装包](https://github.com/Lyrics-Kirito/aether-desk/releases/latest) · [实机界面预览](#实机界面一览) · [多账号无缝切换](#2-v110-多账号池与多维额度余额智能切换) · [核心能力矩阵](#多维度核心能力全景) · [系统架构](#系统架构) · [版本演进](CHANGELOG.md)
+[立即下载 v1.1.2 安装包](https://github.com/Lyrics-Kirito/aether-desk/releases/latest) · [实机界面预览](#实机界面一览) · [WSL 2 原生多号隔离](#2-多账号池wsl-2-原生隔离与多维额度智能切换) · [核心能力矩阵](#多维度核心能力全景) · [系统架构](#系统架构) · [新电脑兼容速查](#安装与上手) · [版本演进](CHANGELOG.md)
 
 </div>
 
@@ -36,8 +36,8 @@
   <img src="docs/screenshots/dark-workspace.png" alt="星屿 · Aether 暗夜模式与代码接力" width="100%" />
 </p>
 
-### 3. 全新 `v1.1.0` 多账号池与多维额度/余额智能无缝切换
-> 每个主号与辅号均支持 **官方账号登录 / 官方 API Key / Sub2API 或第三方中转** 三大模式；独立判定 **5 小时短周期（兼容 Pro 与无 5h 限额的 Ultra）**、**周额度** 与 **API 余额**，支持自定义 **`★ 主账号`**、余量优先择优调度与退出/删除二次确认防误触。
+### 3. 多账号池、WSL 2 官方原生多号隔离与多维额度智能切换
+> 支持 **Codex 独立 `CODEX_HOME` 多账号文件隔离** 与 **Antigravity WSL 2 官方原生多号沙盒隔离**（无限官方 Pro/Ultra 账号永久常驻、免反代、零干扰本机桌面版），并同时保留 **官方 API Key** 与 **Sub2API / 第三方中转** 接入；独立判定 **5 小时短周期（兼容 Pro 与无 5h 限额的 Ultra）**、**周额度** 与 **API 余额**，支持自定义 **`★ 主账号`**、统一整页顺滑滚动、加载动效与退出/删除自动滚屏二次确认。
 
 <p align="center">
   <img src="docs/screenshots/account-pool.png" alt="多账号池与多维额度智能切换弹窗" width="100%" />
@@ -62,7 +62,7 @@
 |---|---|---|
 | **模型能力与工具** | 仅纯文本 API 对话，丢失原生工具与插件 | **直连本机官方 `codex.exe` / `agy.exe` 协议**，完整保留原生代码读写、终端执行、插件与各自独立权限 |
 | **账号续航与切换** | 额度耗尽需反复注销、重新验证、上下文全丢 | **多账号池 + 多维额度/余额自动接力**：5h / 周额度 / API 余额独立阈值，自动切至余量最高账号并续接最近 40 条上下文 |
-| **原生端隔离** | 外部调用常在官方客户端留下满屏杂乱对话 | **Codex `ephemeral` 线程 + `CODEX_HOME` 文件凭据隔离**，对话与辅号均不污染外部 Codex 桌面版 |
+| **原生端隔离** | 外部调用常在官方客户端留下满屏杂乱对话或覆盖登录态 | **Codex `ephemeral` + `CODEX_HOME` 文件隔离**；**Antigravity 内置 WSL 2 原生沙盒多用户密钥环隔离**，重启/热更不掉号、零污染桌面版 |
 | **多模型配合** | 手动复制粘贴给另一个模型审核 | **真群聊同席**：自然并行抢答、随时 `@` 点名、自主接力、一键交叉核验、**中途随时拉新模型进群读历史** |
 | **大文件处理** | 动辄触发模型 10MB/20MB 附件上限报错 | **智能附件路由**：小图原生多模态直传，大文件（100MB+）与本地文件夹**零拷贝路径直读** |
 | **语音协作** | 仅单模型文字转语音 | **动态 N 人实时语音舞台**：自动适配群人数、独立神经音色，内置 OpenAI Realtime & Gemini Live 原生音到音桥 |
@@ -77,30 +77,32 @@
 | 引擎 | 定位与专长 | 接入协议与登录方式 | 模型 / 权限粒度 |
 |---|---|---|---|
 | **Codex** | 工程编码、算法推导、代码重构、终端实测 | 本机 `codex.exe app-server --stdio`（独立 `CODEX_HOME` 多 ChatGPT 账号 / OpenAI API Key / Sub2API 中转，`ephemeral` 零污染隔离） | 独立模型、推理强度（含 Fast/Effort/持续）、原生审批与沙盒权限 |
-| **Antigravity** | 方案规划、深度调研、论文排版、多模态创作 | 本机 `agy.exe acp --stdio`（Google 原生账号 / 官方 Gemini API Key BYOK / Sub2API 或兼容中转，完整保留工具、MCP 与技能生态） | 独立模型、思考强度、原生权限模式 |
+| **Antigravity** | 方案规划、深度调研、论文排版、多模态创作 | 主号直连本机 `agy.exe acp --stdio`；辅号支持 **WSL 2 官方原生独立沙盒（无限 Pro/Ultra 常驻、免反代、零干扰桌面版）** / Gemini API Key BYOK / Sub2API 兼容中转 | 独立模型、思考强度、原生权限模式 |
 | **Claude Code** | 深度架构分析、精细代码审查与长上下文写作 | 原生 `claude login` CLI / Anthropic 官方 API / 兼容网关 | 独立配置默认模型、协议与在线连通实测 |
 | **DeepSeek Harness** | 深度思维链推理（R1 / V3）、逻辑校验 | 官方 API Key（国内直连自动绕过代理）/ 本地 CLI / 兼容网关 | 完整折叠展示 `reasoning_content` 思考链 |
 | **豆包（Doubao）** | 火山方舟 Seed / Pro 中文创作与快速应答 | 火山方舟官方接入点（`ep-...`）/ 兼容网关 | 独立模型切换与自定义 Base URL 实测 |
 
-### 2. `v1.1.0` 多账号池与多维额度/余额智能切换
+### 2. 多账号池、WSL 2 原生隔离与多维额度智能切换
 
-- **每个主号与辅号并列支持三大接入方式**：
-  1. **官方账号登录**（Google OAuth / ChatGPT OAuth）
-  2. **官方 API Key**（Gemini API Key BYOK / OpenAI API Key）
-  3. **Sub2API / 第三方兼容中转网关**（支持 `OpenAI 兼容`、`Gemini 原生`、`Anthropic 协议`、自定义覆盖模型、一键「测试连通」、毫秒级零重启流式接管）
+- **Antigravity WSL 2 官方原生多账号独立隔离沙盒（`v1.1.1+` 核心能力）**：
+  - **为什么需要它？** 官方 Windows 版 `agy.exe` 在同一 Windows 用户下共用全局凭据管理器槽位，导致直接登第二个号会覆盖本机 Antigravity 桌面版、重启后全槽串号；而第三方反代又容易触发严格封号风控。
+  - **星屿的原生解法**：在安装数据目录下（`<InstallDir>\data\wsl\Aether-Sandbox`，不占 C 盘）**一键自动部署**精简 Debian 12 沙盒与经 SHA512 校验的 Google 官方 Linux 版 `agy`：
+    - 每新增一个 Antigravity 辅号槽，自动分配独立 Linux 用户（`aether_<id>`）与按 UID 隔离的 `gnome-keyring` 密钥环——**支持无限个官方 Pro / Ultra 账号永久常驻，软件热更、重启电脑均不掉登录、绝不覆盖本机 Windows 桌面版**；
+    - **免防火墙多路复用代理桥（`WslProxyBridge`）**：单进程二进制复用通道，自动读取 Windows 系统代理（Clash / v2rayN 等）并透明桥接进 WSL，**免改 Windows 防火墙、免管理员权限、免改 `.wslconfig`、免开 TUN/Allow-LAN**；
+    - **无缝跨盘读写工作区**：自动双向映射 Windows 路径与 `/mnt/<drive>/...`，直接无障碍读写本机中文路径工作区与附件；
+    - **跨设备一键引导**：已有 WSL 2 的电脑点击「一键初始化隔离环境」全自动完成；未启用 WSL 2 的新电脑内置「一键启用 WSL 2」官方 UAC 引导（也可完全不开 WSL 2，不影响其余功能）；彻底卸载清除数据时自动注销沙盒无残留。
+- **全引擎多模式并列兼容**：
+  1. **Codex 主号 & 辅号**：全部支持 **ChatGPT 账号登录（`-c cli_auth_credentials_store="file"` + 独立 `CODEX_HOME`，100% 纯文件隔离零干扰 Codex 桌面版）**、**OpenAI API Key**、**Sub2API / 兼容中转**；
+  2. **Antigravity 主号 & 辅号**：主号直连本机 Windows 官方登录（或切换中转）；辅号专注提供 **🔒 独立登录 (WSL2)**、**官方 Gemini API Key (BYOK)** 与 **Sub2API / 第三方兼容中转**（自动隔离未配置辅号，绝不误读桌面版凭据）；
+  3. **兼容中转网关**：统一支持 `OpenAI 兼容`、`Gemini 原生`、`Anthropic 协议`、自定义覆盖模型、一键「测试连通」与毫秒级零重启流式接管。
 - **三维度独立阈值监控（自动适配 Pro 与 Ultra 差异）**：
   - **5 小时 / 短周期额度下限**（默认 `10%`）：对 Pro / Plus 等含短周期限额的订阅自动生效；对无 5h 限额的 **Ultra / Team** 订阅自动跳过、只判定周额度，绝不误切；
   - **周额度 / 长周期额度下限**（默认 `10%`）：覆盖全部含周/长周期配额的订阅账号；
   - **API / 中转余额下限**（默认 `$1.00`）：自动探测 Sub2API / OneAPI / NewAPI / OpenAI / DeepSeek 等主流接口的实时剩余余额并在侧边栏与账号卡片直观展示；
-  - 任一维度触达下限，或对话中途突发 `429` / `402` 限流与欠费错误，立即触发自动无缝切换并自动重试本轮回复。
-- **自定义 `★ 主账号` 与精准择优调度**：
-  - 支持将任意账号槽位手动设为 **`★ 主账号`**；
-  - 自动切换严格遵循：**按剩余额度/余额从高到低自动择优；当余量相同时优先使用 `★ 主账号`**（主号刷新恢复充足且不低于当前辅号时自动平滑切回）；同时随时保留一键 **`⚡ 立即无缝切换`** 手动热切；
-  - 切换后自动为新账号注入当前房间最近 **40 条完整群聊上下文**，在聊天流插入清晰的系统切换分割线，对话不断片。
-- **防误触与桌面端隔离说明**：
-  - **退出登录**与**删除槽位**均强制触发红色内联二次手动确认栏，杜绝误点；
-  - **Codex 辅号**强制启用 `-c cli_auth_credentials_store="file"` + 独立 `CODEX_HOME`，100% 纯文件隔离，绝不影响外部 Codex 桌面版；
-  - **Antigravity 辅号**保留直接 Google 登录按钮的同时坦诚提示：因 Antigravity 官方在 Windows 凭据管理器共用单一全局槽位，直接 Google 登录会同步更新本机 Antigravity 桌面版；若希望辅号 **0 干扰桌面版**，推荐把备用 Pro 号托管至 **Sub2API** 后填入「Sub2API / 中转」槽位，或绑定独立 Gemini API Key。
+  - 任一维度触达下限或遇 `429` / `402` 限流时支持自动无缝切换，也可关闭自动开关改用**纯手动按需热切**（防高频切换风控）。
+- **自定义 `★ 主账号`、丝滑交互与防误触**：
+  - 支持将任意槽位设为 **`★ 主账号`**（余量高者优先，同额优先主账号）；切号自动注入最近 **40 条完整群聊上下文**；
+  - 弹窗采用**整页统一平滑滚动**（无嵌套小滚框），点击独立登录、校验授权码、切换与刷新均带实时加载旋转指示；登录完成自动收起授权面板；点击「退出」或「删除」时**自动平滑滚屏至红色二次确认栏完全可见**，彻底防误触。
 
 ### 3. 群聊协作与上下文维度
 
@@ -152,7 +154,7 @@ flowchart TB
 
     subgraph ENGINES["独立认证与多引擎适配层"]
         E1["Codex Adapter<br/>codex.exe app-server (ephemeral + CODEX_HOME file 隔离)"]
-        E2["Antigravity Adapter<br/>agy.exe acp (OAuth / BYOK Gemini Key / Sub2API 中转流)"]
+        E2["Antigravity Adapter<br/>agy.exe acp + WSL 2 Aether-Sandbox 多用户密钥环 + WslProxyBridge"]
         E3["Claude Code / DeepSeek / 豆包<br/>原生 CLI / 官方 API / Sub2API 等兼容网关"]
     end
 
@@ -173,7 +175,7 @@ flowchart TB
 
 | 更新层级 | 产物文件 | 典型体积 | 触发条件 | 预计耗时 |
 |---|---|---:|---|---|
-| **Tier 1 · 极速微补丁** | `Aether-HotPatch-x.y.z.zip` | **~180 KB** | 常规前端界面与后端 Python 逻辑升级（`core_fingerprint` 一致，覆盖 95% 日常更新） | **下载 < 0.3s + 重启 ~2s** |
+| **Tier 1 · 极速微补丁** | `Aether-HotPatch-x.y.z.zip` | **~195 KB** | 常规前端界面与后端 Python 逻辑升级（`core_fingerprint` 一致，覆盖 95% 日常更新） | **下载 < 0.3s + 重启 ~2s** |
 | **Tier 2 · 增量核心包** | `Aether-Patch-x.y.z.zip` | **~9.5 MB** | 启动器 `launch.pyw` 变动但底层依赖不变（`deps_fingerprint` 一致） | **下载 ~2–4s + 重启 ~2s** |
 | **Tier 3 · 完整安装包** | `Aether-Setup-x.y.z.exe` | **~48.6 MB** | 全新电脑首次安装，或新增了 Python / C 扩展底层依赖 | **24 线程多源聚合满速 + 静默原地升级** |
 
@@ -186,20 +188,24 @@ flowchart TB
 
 ### 1. 一键安装（推荐）
 
-前往 [Releases 页面](https://github.com/Lyrics-Kirito/aether-desk/releases/latest) 下载最新版 **`Aether-Setup-1.1.0.exe`**，双击按向导选择安装路径即可：
-- 安装包已完整内嵌 Python 3.12 运行时与全部依赖，**无需安装任何开发环境**；
+前往 [Releases 页面](https://github.com/Lyrics-Kirito/aether-desk/releases/latest) 下载最新版 **`Aether-Setup-1.1.2.exe`**，双击按向导选择安装路径即可：
+- 安装包已完整内嵌 Python 3.12 运行时与全部依赖，**无需安装 Python、Node.js 或任何开发环境**；
 - 系统要求：**Windows 10 / 11（64 位）**，自带 Microsoft Edge WebView2 运行时；
-- 安装完成后会在安装目录下自动创建 `data\` 和 `workspace\`，并在桌面与开始菜单生成快捷方式和卸载入口。
+- 安装完成后会在安装目录下自动创建 `data\` 和 `workspace\`，并在桌面与开始菜单生成快捷方式和全中文卸载入口（彻底卸载并清除数据时自动注销 WSL 2 沙盒）。
 
 > **关于 Windows 11 首次运行安全提示说明**：
 > - 本项目为独立开源编译，尚未购买商业代码签名证书。若遇到蓝色 **SmartScreen** 弹窗，点击 **「更多信息」→「仍要运行」** 即可；
 > - 若全新 Windows 11 系统开启了严格的 **「智能应用控制（Smart App Control）」**（默认拦截所有未购商业签名的 `.exe` 且不提供运行按钮），可在 **Windows 安全中心 → 应用和浏览器控制 → 智能应用控制设置** 中关闭后再安装（Microsoft Defender 杀毒与标准 SmartScreen 防护仍正常生效）。
 
-### 2. 引擎与多账号配置建议
+### 2. 全新电脑兼容性与零门槛上手速查
 
-- **DeepSeek Harness / 豆包 / Claude Code**：安装完毕即可在左下角「伙伴与账号」点击配置 API Key 或中转网关，即刻入群协作；
-- **Codex**：装有本机 Codex 即可自动桥接主号；点击左侧 **Codex** 卡片可继续添加任意数量独立辅号（ChatGPT 独立文件隔离登录 / API Key / Sub2API 中转），绝不影响 Codex 桌面版；
-- **Antigravity**：装有本机 Antigravity 即可自动桥接主号并监控 5h / 周额度；如需为 Antigravity 挂接多个备用号且完全不影响本机桌面版，推荐点击 **Antigravity → `+ 添加新辅号`**，接入 **Sub2API / 兼容中转** 或 **Gemini API Key**，并设置 5h / 周 / 余额三项独立下限阈值与 `★ 主账号`。
+| 使用场景 | 需要额外装其他软件 / WSL 2 吗？ | 上手方式 |
+|---|---|---|
+| **软件本体 + DeepSeek / 豆包 / 各类 API Key / Sub2API 中转** | **零额外依赖（无需 WSL 2、无需 Python）** | 装完星屿直接打开，在左下角填入 Key 或中转地址即可开聊 |
+| **Antigravity 多官方 Pro/Ultra 账号常驻（WSL 2 原生隔离）** | 仅需启用 Windows 官方 WSL 2（**无需单独装 Antigravity 桌面版**） | 在 Antigravity 弹窗点「一键初始化隔离环境」自动装好官方 Linux `agy`，各辅号点「🔒 独立登录 (WSL2)」即可永久常驻 |
+| **Antigravity Windows 原生主号** | 需本机装有官方 Antigravity（含 `agy.exe`） | 启动自动桥接本机主号并监控 5h / 周额度，与辅号沙盒互不干扰 |
+| **Codex 多官方 ChatGPT 账号隔离** | 需本机装有官方 Codex CLI（`codex.exe`），**无需 WSL 2** | 左侧 Codex 卡片直接添加任意数量辅号，走独立 `CODEX_HOME` 文件隔离 |
+| **国内网络环境** | 需运行常用本地代理（如 Clash / v2rayN） | 星屿自动读取 Windows 系统代理，WSL 2 沙盒同步通过内置免防火墙代理桥直通 |
 
 ---
 
@@ -231,9 +237,10 @@ aether-desk/
 ├── backend/
 │   ├── server.py              # FastAPI HTTP & WebSocket 接口主服务
 │   ├── coordinator.py         # 多智能体并发协作、中途邀请、40 条上下文续接与自动故障转移
-│   ├── account_pool.py        # 多账号隔离池（OAuth / API Key / Sub2API 中转、5h/周/余额三维判定、★主账号调度）
+│   ├── account_pool.py        # 多账号隔离池（WSL2 隔离 / OAuth / API Key / Sub2API 中转、5h/周/余额三维判定、★主账号调度）
+│   ├── wsl_agy.py             # Antigravity WSL 2 原生沙盒管理、多用户密钥环隔离与免防火墙多路复用代理桥
 │   ├── codex_adapter.py       # Codex 原生 app-server JSON-RPC 适配（ephemeral + CODEX_HOME file 隔离）
-│   ├── agy_adapter.py         # Antigravity 原生 ACP 适配（模型/配额/权限/工具流）
+│   ├── agy_adapter.py         # Antigravity 原生 ACP 适配（Windows 本机 + WSL 2 双引擎无缝路由与路径转换）
 │   ├── extra_engines.py       # Claude Code / DeepSeek Harness / 豆包统一适配与连通实测
 │   ├── voice.py               # 按需懒加载神经语音 TTS & STT 引擎
 │   ├── live_realtime.py       # OpenAI Realtime + Gemini Live 原生音到音 WebSocket 桥
