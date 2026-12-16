@@ -24,6 +24,13 @@ def normalize_collab_mode(mode: str | None) -> str:
     return "natural"
 
 
+def normalize_thought_share(mode: str | None) -> str:
+    m = (mode or "").strip().lower()
+    if m in ("facts", "digest", "off"):
+        return m
+    return "facts"
+
+
 def normalize_relay_order(
     members: list[str], raw_order: list[str] | None = None
 ) -> list[str]:
@@ -65,6 +72,7 @@ class Store:
                     relay_order_json TEXT NOT NULL DEFAULT '[]',
                     workspace_dir TEXT NOT NULL DEFAULT '',
                     collab_mode TEXT NOT NULL DEFAULT 'natural', -- 'natural' | 'relay'
+                    thought_share TEXT NOT NULL DEFAULT 'facts', -- 'facts' | 'digest' | 'off'
                     blind_proposal INTEGER NOT NULL DEFAULT 0,
                     codex_thread_id TEXT DEFAULT NULL,
                     agy_session_id TEXT DEFAULT NULL,
@@ -124,6 +132,11 @@ class Store:
             if "relay_order_json" not in cols:
                 cur.execute(
                     "ALTER TABLE rooms ADD COLUMN relay_order_json TEXT NOT NULL DEFAULT '[]'"
+                )
+                self._conn.commit()
+            if "thought_share" not in cols:
+                cur.execute(
+                    "ALTER TABLE rooms ADD COLUMN thought_share TEXT NOT NULL DEFAULT 'facts'"
                 )
                 self._conn.commit()
 
@@ -193,6 +206,7 @@ class Store:
         d["members"] = members
         d["relay_order"] = normalize_relay_order(members, raw_relay)
         d["collab_mode"] = normalize_collab_mode(d.get("collab_mode"))
+        d["thought_share"] = normalize_thought_share(d.get("thought_share"))
         d["blind_proposal"] = bool(d.get("blind_proposal", 0))
         return d
 
@@ -227,6 +241,7 @@ class Store:
         relay_order: list[str] | None = None,
         workspace_dir: str = "",
         collab_mode: str = "natural",
+        thought_share: str = "facts",
         codex_model: str = "gpt-6.3-astra-fast",
         codex_effort: str = "medium",
         codex_approval: str = "never",
@@ -245,6 +260,7 @@ class Store:
             else:
                 members = ["codex", "antigravity"]
         norm_mode = normalize_collab_mode(collab_mode)
+        norm_share = normalize_thought_share(thought_share)
         norm_relay = normalize_relay_order(members, relay_order)
         if not workspace_dir:
             workspace_dir = str(get_default_workspace_dir())
@@ -253,9 +269,9 @@ class Store:
                 """
                 INSERT INTO rooms (
                     id, title, kind, members_json, relay_order_json, workspace_dir, collab_mode,
-                    codex_model, codex_effort, codex_approval, codex_sandbox,
+                    thought_share, codex_model, codex_effort, codex_approval, codex_sandbox,
                     agy_model, agy_effort, agy_mode, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     rid,
@@ -265,6 +281,7 @@ class Store:
                     json.dumps(norm_relay),
                     workspace_dir,
                     norm_mode,
+                    norm_share,
                     codex_model,
                     codex_effort,
                     codex_approval,
@@ -287,6 +304,7 @@ class Store:
             "relay_order",
             "workspace_dir",
             "collab_mode",
+            "thought_share",
             "blind_proposal",
             "codex_thread_id",
             "agy_session_id",
@@ -331,6 +349,9 @@ class Store:
                 elif k == "collab_mode":
                     sets.append("collab_mode = ?")
                     vals.append(normalize_collab_mode(v))
+                elif k == "thought_share":
+                    sets.append("thought_share = ?")
+                    vals.append(normalize_thought_share(v))
                 elif k == "blind_proposal":
                     sets.append("blind_proposal = ?")
                     vals.append(1 if v else 0)

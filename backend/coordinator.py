@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import subprocess
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -14,7 +15,7 @@ from .account_pool import AccountPoolManager, is_quota_error_text
 from .agy_adapter import AntigravityAdapter
 from .codex_adapter import CodexAdapter
 from .extra_engines import EXTRA_SPECS, ExtraEngineManager
-from .store import Store, normalize_collab_mode, normalize_relay_order
+from .store import Store, normalize_collab_mode, normalize_relay_order, normalize_thought_share
 
 CIRCLED_NUMS = ("①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧")
 
@@ -59,6 +60,8 @@ class Coordinator:
         self._room_tasks: dict[str, asyncio.Task[None]] = {}
         self._engine_tasks: dict[str, dict[str, asyncio.Task[None]]] = {}
         self._engine_queues: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        self._pending_queue: dict[str, list[dict[str, Any]]] = {}
+        self._engine_live_state: dict[str, dict[str, dict[str, Any]]] = {}
         self._relay_tasks: dict[str, asyncio.Task[None]] = {}
         self._relay_queues: dict[str, list[dict[str, Any]]] = {}
         self._pending_approvals: dict[str, asyncio.Future[str]] = {}
@@ -175,8 +178,31 @@ class Coordinator:
         return sorted(self._active_engines.get(room_id, set()))
 
     def get_room_queued(self, room_id: str) -> dict[str, int]:
-        qs = self._engine_queues.get(room_id, {})
-        return {eng: len(items) for eng, items in qs.items() if items}
+        counts: dict[str, int] = {}
+        for eng, items in self._engine_queues.get(room_id, {}).items():
+            if items:
+                counts[eng] = counts.get(eng, 0) + len(items)
+        for qit in self._pending_queue.get(room_id, []):
+            for eng in qit.get("targets") or []:
+                counts[eng] = counts.get(eng, 0) + 1
+        return counts
+
+    def get_room_queue_items(self, room_id: str) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for qit in self._pending_queue.get(room_id, []):
+            targs = list(qit.get("targets") or [])
+            out.append(
+                {
+                    "id": qit["id"],
+                    "targets": targs,
+                    "content": qit.get("content") or "",
+                    "posted": bool(qit.get("posted_msg_id")),
+                    "is_relay": bool(qit.get("relay_order")),
+                    "can_steer_codex": ("codex" in targs and self._is_engine_running(room_id, "codex")),
+                    "created_at": qit.get("created_at") or 0.0,
+                }
+            )
+        return out
 
     def _is_engine_running(self, room_id: str, engine: str) -> bool:
         t = self._engine_tasks.get(room_id, {}).get(engine)
@@ -189,8 +215,125 @@ class Coordinator:
                 "room_id": room_id,
                 "engines": self.get_room_busy(room_id),
                 "queued": self.get_room_queued(room_id),
+                "queue_items": self.get_room_queue_items(room_id),
             }
         )
+
+    async def _ensure_queue_item_posted(
+        self, room_id: str, qit: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Materialize a queued user message into SQLite & chat stream right when it starts executing."""
+        existing_id = qit.get("posted_msg_id")
+        if existing_id:
+            existing = self.store.get_message(existing_id)
+            if existing:
+                return existing
+        msg_meta: dict[str, Any] = {}
+        if qit.get("fast_live"):
+            msg_meta["live"] = True
+        if qit.get("reply_meta"):
+            msg_meta["reply_to"] = qit["reply_meta"]
+        user_msg = self.store.add_message(
+            room_id=room_id,
+            sender="user",
+            kind="chat",
+            content=str(qit.get("content") or ""),
+            attachments=list(qit.get("attachments") or []),
+            meta=msg_meta,
+            status="done",
+        )
+        qit["posted_msg_id"] = user_msg["id"]
+        await self.broadcast({"type": "message_created", "message": user_msg})
+        return user_msg
+
+    async def update_queue_item(
+        self, room_id: str, item_id: str, new_content: str
+    ) -> dict[str, Any] | None:
+        txt = (new_content or "").strip()
+        if not txt:
+            return None
+        for qit in self._pending_queue.get(room_id, []):
+            if qit["id"] == item_id:
+                qit["content"] = txt
+                if qit.get("posted_msg_id"):
+                    upd = self.store.update_message(qit["posted_msg_id"], content=txt)
+                    if upd:
+                        await self.broadcast({"type": "message_updated", "message": upd})
+                await self._broadcast_busy_state(room_id)
+                return next(
+                    (x for x in self.get_room_queue_items(room_id) if x["id"] == item_id),
+                    None,
+                )
+        return None
+
+    async def delete_queue_item(self, room_id: str, item_id: str) -> bool:
+        qlist = self._pending_queue.get(room_id, [])
+        for i, qit in enumerate(qlist):
+            if qit["id"] == item_id:
+                qlist.pop(i)
+                await self._broadcast_busy_state(room_id)
+                return True
+        return False
+
+    async def steer_queue_item(
+        self, room_id: str, item_id: str, engine: str = "codex"
+    ) -> dict[str, Any]:
+        """Immediately steer a running Codex turn using a queued item (without disturbing other running peers)."""
+        room = self.store.get_room(room_id)
+        if not room:
+            return {"ok": False, "error": "会话不存在"}
+        qlist = self._pending_queue.get(room_id, [])
+        idx = next((i for i, q in enumerate(qlist) if q["id"] == item_id), -1)
+        if idx < 0:
+            return {"ok": False, "error": "该排队消息已开始执行或已撤回"}
+        qit = qlist[idx]
+        if engine not in (qit.get("targets") or []):
+            return {"ok": False, "error": f"该消息的目标不包含 {ENGINE_LABELS.get(engine, engine)}"}
+
+        user_msg = await self._ensure_queue_item_posted(room_id, qit)
+        steer_text = str(qit.get("content") or "")
+        if qit.get("reply_meta"):
+            steer_text = f"{self._format_reply_context_block(qit['reply_meta'])}\n\n{steer_text}".strip()
+
+        # If target already became idle before click, launch it directly!
+        if not self._is_engine_running(room_id, engine):
+            qit["targets"] = [t for t in qit["targets"] if t != engine]
+            if not qit["targets"]:
+                qlist.pop(idx)
+            await self._broadcast_busy_state(room_id)
+            await self._dispatch_engine_job(
+                room_id,
+                engine,
+                {
+                    "role_directive": str(qit.get("role_directive") or ""),
+                    "override_readonly": False,
+                    "phase_label": "",
+                    "fast_live": False,
+                    "allow_handoff": True,
+                    "handoff_rounds": 2,
+                    "steer_text": "",
+                },
+            )
+            return {"ok": True, "mode": "started", "message": user_msg}
+
+        if engine == "codex" and room.get("codex_thread_id"):
+            steered = await self.codex.steer_thread(room["codex_thread_id"], steer_text)
+            if steered:
+                qit["targets"] = [t for t in qit["targets"] if t != engine]
+                if not qit["targets"]:
+                    qlist.pop(idx)
+                await self._broadcast_busy_state(room_id)
+                div = self.store.add_message(
+                    room_id=room_id,
+                    sender="system",
+                    kind="divider",
+                    content="已将排队消息实时引导注入正在运行中的 Codex（其余成员不受影响）。",
+                )
+                await self.broadcast({"type": "message_created", "message": div})
+                return {"ok": True, "mode": "steered", "message": user_msg}
+            return {"ok": False, "error": "Codex 当前节点暂不支持实时插话，已继续保留在队列中待本轮完成后自动执行。"}
+
+        return {"ok": False, "error": f"{ENGINE_LABELS.get(engine, engine)} 当前不支持运行中插话，将在本轮完成后自动执行。"}
 
     async def handle_user_message(
         self,
@@ -205,13 +348,118 @@ class Coordinator:
         if not room:
             raise ValueError("Room not found")
 
-        msg_meta: dict[str, Any] = {}
+        members = list(room["members"])
+        reply_meta = self._build_reply_meta(room_id, reply_to)
+
+        # In real-time live voice barge-in mode, interrupt active speech for snappy turn-taking
+        if live_mode and self.get_room_busy(room_id):
+            await self.stop_room(room_id)
+
+        explicit_targets = (
+            [m for m in forced_targets if m in members]
+            if forced_targets
+            else self.parse_mentions(text, members)
+        )
+        busy_set = {m for m in members if self._is_engine_running(room_id, m)}
+        active_relay = self._relay_tasks.get(room_id)
+        relay_running = bool(active_relay and not active_relay.done())
+
+        # Smart Busy-Avoidance Routing (免打扰运行中成员):
+        # - Single member room -> that member;
+        # - Explicit @mention or explicit targets -> exact requested targets;
+        # - Group chat with NO @ when SOME are busy & SOME are idle -> auto-route ONLY to IDLE members!
+        # - Group chat with NO @ when ALL are busy -> queue cleanly into editable pre-send queue!
+        if len(members) == 1:
+            effective_targets = [members[0]]
+        elif explicit_targets:
+            effective_targets = [m for m in members if m in explicit_targets]
+        else:
+            idle_members = [m for m in members if m not in busy_set]
+            effective_targets = idle_members if (idle_members and busy_set) else list(members)
+
+        live_hint = (
+            "【实时语音通话模式】用户正通过麦克风与你实时口头对话。请用自然亲切、口语化的中文回复，精炼控制在 2~4 句话内（避免朗读不便的 Markdown 表格、星号或大段代码）；如果群里还有另一位伙伴，你们各抒己见、不必客套重复。"
+            if live_mode
+            else ""
+        )
+        collab = normalize_collab_mode(room.get("collab_mode"))
+        blind = bool(room.get("blind_proposal", False))
+
+        # Relay Mode (multi-target group message in 接力串联)
+        if not live_mode and collab == "relay" and len(effective_targets) >= 2:
+            full_order = normalize_relay_order(members, room.get("relay_order"))
+            order = [e for e in full_order if e in effective_targets] or list(effective_targets)
+            if relay_running or any(e in busy_set for e in order):
+                # Hold in editable pre-send queue until current relay / busy members finish!
+                qit = {
+                    "id": uuid.uuid4().hex[:10],
+                    "targets": list(order),
+                    "relay_order": list(order),
+                    "content": text,
+                    "attachments": list(attachments or []),
+                    "reply_meta": reply_meta,
+                    "role_directive": "",
+                    "fast_live": False,
+                    "posted_msg_id": None,
+                    "created_at": time.time(),
+                }
+                self._pending_queue.setdefault(room_id, []).append(qit)
+                await self._broadcast_busy_state(room_id)
+                return {"queued": True, "id": qit["id"], "targets": list(order)}
+            msg_meta: dict[str, Any] = {"reply_to": reply_meta} if reply_meta else {}
+            user_msg = self.store.add_message(
+                room_id=room_id,
+                sender="user",
+                kind="chat",
+                content=text,
+                attachments=attachments,
+                meta=msg_meta,
+                status="done",
+            )
+            await self.broadcast({"type": "message_created", "message": user_msg})
+            rtask = asyncio.create_task(self._relay_lane_runner(room_id, {"order": order}))
+            self._relay_tasks[room_id] = rtask
+            self._room_tasks[room_id] = rtask
+            return user_msg
+
+        # Natural Parallel / Single-Member / Explicit @Mention
+        idle_now = [e for e in effective_targets if e not in busy_set]
+        busy_now = [e for e in effective_targets if e in busy_set]
+
+        if len(effective_targets) == 1 and explicit_targets:
+            role_dir = f"{live_hint}\n用户直接 @ 了你，请直接回应并完成要求。".strip()
+        else:
+            role_dir = live_hint or (
+                "独立回复用户的消息（盲写模式，先给出你的独立观点或方案）。"
+                if blind
+                else ""
+            )
+
+        # Pure-busy target(s): hold in editable/withdrawable/steerable pre-send queue!
+        if not idle_now and busy_now:
+            qit = {
+                "id": uuid.uuid4().hex[:10],
+                "targets": list(busy_now),
+                "content": text,
+                "attachments": list(attachments or []),
+                "reply_meta": reply_meta,
+                "role_directive": role_dir,
+                "fast_live": live_mode,
+                "allow_handoff": (not live_mode) and len(members) > 1,
+                "handoff_rounds": 1 if live_mode else 2,
+                "posted_msg_id": None,
+                "created_at": time.time(),
+            }
+            self._pending_queue.setdefault(room_id, []).append(qit)
+            await self._broadcast_busy_state(room_id)
+            return {"queued": True, "id": qit["id"], "targets": list(busy_now)}
+
+        # At least 1 target is IDLE -> post user_msg immediately and run idle targets at T=0ms!
+        msg_meta = {}
         if live_mode:
             msg_meta["live"] = True
-        reply_meta = self._build_reply_meta(room_id, reply_to)
         if reply_meta:
             msg_meta["reply_to"] = reply_meta
-
         user_msg = self.store.add_message(
             room_id=room_id,
             sender="user",
@@ -223,20 +471,32 @@ class Coordinator:
         )
         await self.broadcast({"type": "message_created", "message": user_msg})
 
-        # In real-time live voice barge-in mode, interrupt active speech for snappy turn-taking
-        if live_mode and self.get_room_busy(room_id):
-            await self.stop_room(room_id)
+        # If user ALSO explicitly requested any busy target(s) alongside idle ones (e.g. @全体 or [+加入排队]):
+        if busy_now:
+            qit = {
+                "id": uuid.uuid4().hex[:10],
+                "targets": list(busy_now),
+                "content": text,
+                "attachments": list(attachments or []),
+                "reply_meta": reply_meta,
+                "role_directive": role_dir,
+                "fast_live": live_mode,
+                "allow_handoff": (not live_mode) and len(members) > 1,
+                "handoff_rounds": 1 if live_mode else 2,
+                "posted_msg_id": user_msg["id"],
+                "created_at": time.time(),
+            }
+            self._pending_queue.setdefault(room_id, []).append(qit)
+            await self._broadcast_busy_state(room_id)
 
-        # Non-destructive multi-agent dispatch:
-        # - Idle targeted engines start IMMEDIATELY at T=0ms without touching any other running engine!
-        # - Busy Codex natively receives live real-time steering (`turn/steer`) without interrupting peers!
-        # - Busy Antigravity / other engines queue the follow-up cleanly and auto-run as soon as they finish!
-        wait_task = await self._dispatch_room_turn(
+        wait_task = await self._dispatch_targets_parallel(
             room_id,
-            user_msg,
-            forced_targets,
-            live_mode=live_mode,
-            reply_meta=reply_meta,
+            idle_now,
+            role_directive=role_dir,
+            steer_text="",
+            fast_live=live_mode,
+            allow_handoff=(not live_mode) and len(members) > 1,
+            handoff_rounds=1 if live_mode else 2,
         )
         if wait_task is not None:
             self._room_tasks[room_id] = wait_task
@@ -251,11 +511,20 @@ class Coordinator:
             elif engine == "antigravity" and room.get("agy_session_id"):
                 await self.agy.cancel_session(room["agy_session_id"])
         self._engine_queues.get(room_id, {}).pop(engine, None)
+        # Remove this engine from pending queue items (drop empty items)
+        qlist = self._pending_queue.get(room_id, [])
+        for qit in list(qlist):
+            if engine in (qit.get("targets") or []):
+                qit["targets"] = [t for t in qit["targets"] if t != engine]
+                if not qit["targets"]:
+                    qlist.remove(qit)
         t = self._engine_tasks.get(room_id, {}).pop(engine, None)
         if t and not t.done():
             t.cancel()
         self._dismiss_pending_approvals(room_id, engine)
         self._active_engines.get(room_id, set()).discard(engine)
+        if room_id in self._engine_live_state and engine in self._engine_live_state[room_id]:
+            self._engine_live_state[room_id][engine]["status"] = "idle"
         await self._broadcast_busy_state(room_id)
 
     async def stop_room(self, room_id: str) -> None:
@@ -267,6 +536,7 @@ class Coordinator:
             if room.get("agy_session_id"):
                 await self.agy.cancel_session(room["agy_session_id"])
         self._engine_queues.pop(room_id, None)
+        self._pending_queue.pop(room_id, None)
         self._relay_queues.pop(room_id, None)
         rt = self._relay_tasks.pop(room_id, None)
         if rt and not rt.done():
@@ -280,6 +550,8 @@ class Coordinator:
             wt.cancel()
         self._dismiss_pending_approvals(room_id)
         self._active_engines.pop(room_id, None)
+        for st in self._engine_live_state.get(room_id, {}).values():
+            st["status"] = "idle"
         await self._broadcast_busy_state(room_id)
 
     async def _set_engine_busy(self, room_id: str, engine: str, busy: bool) -> None:
@@ -297,12 +569,65 @@ class Coordinator:
             s.add(eng)
         await self._broadcast_busy_state(room_id)
 
+    @staticmethod
+    def _extract_thought_digest(thinking: str, max_chars: int = 280) -> str:
+        """Pure-local 0ms thought digest extractor (zero extra LLM cost, zero latency!)."""
+        raw = (thinking or "").strip()
+        if not raw:
+            return ""
+        # Prefer structured bold headlines (e.g. Codex **...**) when present
+        headers = [h.strip() for h in re.findall(r"\*\*([^*]{4,80})\*\*", raw) if h.strip()]
+        if headers:
+            dedup: list[str] = []
+            for h in headers:
+                if h not in dedup:
+                    dedup.append(h)
+            joined = " → ".join(dedup[-5:])
+            if len(joined) >= 24:
+                return joined[:max_chars] + ("…" if len(joined) > max_chars else "")
+        compact = re.sub(r"\s+", " ", raw).strip()
+        if len(compact) <= max_chars:
+            return compact
+        # Combine opening direction + closing conclusion for maximum signal-to-noise
+        half = max_chars // 2 - 4
+        return f"{compact[:half].rstrip()} … {compact[-half:].lstrip()}"
+
+    def _build_peer_facts_block(self, room: dict[str, Any], engine: str) -> str:
+        """Pure-fact 1~2 line per peer status (ZERO subjective thinking noise) to prevent file conflicts
+        and smoothly align parallel subtasks for later synthesis."""
+        room_states = self._engine_live_state.get(room["id"], {})
+        lines: list[str] = []
+        for peer in room["members"]:
+            if peer == engine:
+                continue
+            st = room_states.get(peer)
+            if not st:
+                continue
+            is_running = self._is_engine_running(room["id"], peer)
+            parts: list[str] = []
+            steps = st.get("steps") or []
+            if steps:
+                done_cnt = sum(1 for s in steps if s.get("status") == "done")
+                active = next((s.get("title") for s in steps if s.get("status") == "in_progress"), "")
+                parts.append(f"进度 {done_cnt}/{len(steps)}" + (f"（{active}）" if active else ""))
+            elif st.get("focus") and is_running:
+                parts.append(str(st["focus"])[:48])
+            touched = st.get("touched_files") or []
+            if touched:
+                parts.append("涉及文件: " + "、".join(touched[-5:]))
+            if parts:
+                tag = "运行中" if is_running else "最近"
+                lines.append(f"- {ENGINE_LABELS.get(peer, peer)} [{tag}]：{'；'.join(parts)}")
+        return "\n".join(lines)
+
     def _build_incremental_prompt(
         self,
         room: dict[str, Any],
         engine: str,
         role_directive: str,
         extra_attachments: list[dict[str, Any]] | None = None,
+        *,
+        override_readonly: bool = False,
     ) -> tuple[str, list[dict[str, Any]], int]:
         """Collect ONLY messages added since this engine last saw the room.
         Stateless extra engines & restarted ephemeral Codex threads automatically receive recent room history from SQLite."""
@@ -332,6 +657,7 @@ class Coordinator:
         my_name = ENGINE_LABELS.get(engine, engine)
         peers = [ENGINE_LABELS.get(m, m) for m in room["members"] if m != engine]
         peer_name = "、".join(peers) if peers else "其他伙伴"
+        share_mode = normalize_thought_share(room.get("thought_share"))
 
         lines: list[str] = []
         if need_full_intro:
@@ -345,6 +671,24 @@ class Coordinator:
                 f"4. **引用回复**：当用户消息附带 `[被引用内容]`（或 `[被引用思考过程]`）时，请优先结合该条历史发言针对性回应或开展后续工作。\n"
                 f"5. **进度同步**：处理复杂多步任务时，善用原生步骤/进度工具回报阶段进展，正文保持聚焦结论与关键发现。"
             )
+
+        # Pure-fact live peer status (when thought_share != 'off' & multi-member room)
+        if share_mode != "off" and len(room["members"]) > 1:
+            facts_blk = self._build_peer_facts_block(room, engine)
+            if facts_blk:
+                lines.append(f"### 同席伙伴实时态势（纯事实，防冲突/便统合）\n{facts_blk}")
+
+        # Optional 0ms local thought digest ONLY when share_mode == 'digest' AND NOT blind cross-review!
+        digest_eligible_ids: set[str] = set()
+        if share_mode == "digest" and not override_readonly and len(room["members"]) > 1:
+            peer_ai_with_think = [
+                m["id"]
+                for m in msgs
+                if m.get("kind") == "chat"
+                and m.get("sender") not in ("user", "system", engine)
+                and (m.get("thinking") or "").strip()
+            ]
+            digest_eligible_ids = set(peer_ai_with_think[-3:])
 
         collected_atts: list[dict[str, Any]] = []
         transcript_lines: list[str] = []
@@ -367,6 +711,10 @@ class Coordinator:
                     transcript_lines.append(f"[{who}]{qblock}")
             elif body:
                 transcript_lines.append(f"[{who}]: {body}")
+            if m["id"] in digest_eligible_ids:
+                dig = self._extract_thought_digest(m.get("thinking", ""), max_chars=280)
+                if dig:
+                    transcript_lines.append(f"> [{who} 思绪摘要]: {dig}")
             if m.get("attachments"):
                 collected_atts.extend(m["attachments"])
 
@@ -517,7 +865,7 @@ class Coordinator:
                 pass
 
         prompt_text, attachments, latest_seq = self._build_incremental_prompt(
-            room, engine, role_directive, extra_attachments
+            room, engine, role_directive, extra_attachments, override_readonly=override_readonly
         )
 
         if engine == "codex":
@@ -588,12 +936,25 @@ class Coordinator:
                 }
             )
 
+        live_rec = self._engine_live_state.setdefault(room_id, {}).setdefault(
+            engine, {"status": "running", "focus": "", "steps": [], "touched_files": [], "updated_at": time.time()}
+        )
+        live_rec["status"] = "running"
+        live_rec["updated_at"] = time.time()
+
         async def on_tool(tc: dict[str, Any]) -> None:
             m = await ensure_msg_created()
             tid = tc.get("id") or uuid.uuid4().hex[:8]
             if tid not in tools_map:
                 tools_order.append(tid)
             tools_map[tid] = tc
+            # Record edited/written file basenames for pure-fact peer coordination
+            tname = str(tc.get("name") or "")
+            ttype = str(tc.get("type") or "")
+            if ttype == "fileChange" or tname.startswith(("修改 ", "编辑 ", "写入")):
+                fn = tname.split(" ", 1)[1].strip() if " " in tname else ""
+                if fn and fn not in live_rec["touched_files"]:
+                    live_rec["touched_files"] = (live_rec["touched_files"] + [fn])[-8:]
             ordered = [tools_map[i] for i in tools_order]
             await self.broadcast(
                 {
@@ -608,8 +969,11 @@ class Coordinator:
             m = await ensure_msg_created()
             if "focus" in patch:
                 progress_state["focus"] = str(patch["focus"] or "").strip()
+                live_rec["focus"] = progress_state["focus"]
             if "steps" in patch and isinstance(patch["steps"], list):
                 progress_state["steps"] = list(patch["steps"])
+                live_rec["steps"] = list(patch["steps"])
+            live_rec["updated_at"] = time.time()
             await self.broadcast(
                 {
                     "type": "message_progress",
@@ -899,6 +1263,8 @@ class Coordinator:
             final_thinking = "".join(thinking_buf).strip()
             status = "error"
         finally:
+            live_rec["status"] = "idle"
+            live_rec["updated_at"] = time.time()
             self._dismiss_pending_approvals(room_id, engine)
             await self._set_engine_busy(room_id, engine, False)
             if self.account_pool and engine in ("antigravity", "codex"):
@@ -1042,27 +1408,49 @@ class Coordinator:
                                     },
                                 )
 
-                # Drain any follow-ups queued for THIS engine while it was busy
+                # Drain any follow-ups queued for THIS engine (both user editable _pending_queue & internal _engine_queues)
+                next_jobs: list[dict[str, Any]] = []
+                pq = self._pending_queue.get(room_id, [])
+                for qit in list(pq):
+                    if qit.get("relay_order"):
+                        continue
+                    if engine in (qit.get("targets") or []):
+                        await self._ensure_queue_item_posted(room_id, qit)
+                        qit["targets"] = [t for t in qit["targets"] if t != engine]
+                        if not qit["targets"]:
+                            pq.remove(qit)
+                        next_jobs.append(
+                            {
+                                "role_directive": str(qit.get("role_directive") or ""),
+                                "override_readonly": False,
+                                "phase_label": "",
+                                "fast_live": bool(qit.get("fast_live", False)),
+                                "allow_handoff": bool(qit.get("allow_handoff", True)),
+                                "handoff_rounds": int(qit.get("handoff_rounds", 2)),
+                                "steer_text": "",
+                            }
+                        )
                 q = self._engine_queues.get(room_id, {}).get(engine)
                 if q:
-                    batched = list(q)
+                    next_jobs.extend(list(q))
                     q.clear()
+
+                if next_jobs:
                     await self._broadcast_busy_state(room_id)
-                    # Latest directive/flags win (incremental prompt automatically reads ALL queued messages!)
                     directives = [
                         str(j.get("role_directive") or "").strip()
-                        for j in batched
+                        for j in next_jobs
                         if str(j.get("role_directive") or "").strip()
                     ]
                     merged_dir = "\n".join(dict.fromkeys(directives))
-                    last = batched[-1]
+                    last = next_jobs[-1]
                     current_job = {
                         "role_directive": merged_dir,
                         "override_readonly": bool(last.get("override_readonly", False)),
                         "phase_label": str(last.get("phase_label", "")),
                         "fast_live": bool(last.get("fast_live", False)),
-                        "allow_handoff": any(bool(j.get("allow_handoff")) for j in batched),
-                        "handoff_rounds": max(int(j.get("handoff_rounds", 0)) for j in batched),
+                        "allow_handoff": any(bool(j.get("allow_handoff")) for j in next_jobs),
+                        "handoff_rounds": max(int(j.get("handoff_rounds", 0)) for j in next_jobs),
                         "steer_text": "",
                     }
                 else:
@@ -1074,6 +1462,27 @@ class Coordinator:
             if eng_map and eng_map.get(engine) is cur_task:
                 eng_map.pop(engine, None)
             await self._broadcast_busy_state(room_id)
+            # Check if a queued relay item can now start once all its members are idle
+            await self._maybe_start_pending_relay(room_id)
+
+    async def _maybe_start_pending_relay(self, room_id: str) -> None:
+        active_relay = self._relay_tasks.get(room_id)
+        if active_relay and not active_relay.done():
+            return
+        pq = self._pending_queue.get(room_id, [])
+        for i, qit in enumerate(pq):
+            order = qit.get("relay_order")
+            if not order:
+                continue
+            if any(self._is_engine_running(room_id, eng) for eng in order):
+                return
+            pq.pop(i)
+            await self._ensure_queue_item_posted(room_id, qit)
+            await self._broadcast_busy_state(room_id)
+            rtask = asyncio.create_task(self._relay_lane_runner(room_id, {"order": list(order)}))
+            self._relay_tasks[room_id] = rtask
+            self._room_tasks[room_id] = rtask
+            return
 
     async def _dispatch_targets_parallel(
         self,
@@ -1337,6 +1746,16 @@ class Coordinator:
                 rq = self._relay_queues.get(room_id)
                 if rq and completed_all:
                     current = rq.pop(0)
+                elif completed_all:
+                    pq = self._pending_queue.get(room_id, [])
+                    nxt_idx = next((i for i, q in enumerate(pq) if q.get("relay_order")), -1)
+                    if nxt_idx >= 0:
+                        qit = pq.pop(nxt_idx)
+                        await self._ensure_queue_item_posted(room_id, qit)
+                        await self._broadcast_busy_state(room_id)
+                        current = {"order": list(qit["relay_order"])}
+                    else:
+                        current = None
                 else:
                     current = None
         except asyncio.CancelledError:

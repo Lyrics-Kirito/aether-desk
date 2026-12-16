@@ -61,6 +61,12 @@
           <option value="relay">接力串联</option>
         </select>
 
+        <select id="select-thought-share" class="header-select" title="成员间思考与态势共享策略（交叉评审始终严格盲评）">
+          <option value="facts">纯净 · 同步态势</option>
+          <option value="digest">思绪摘要共享</option>
+          <option value="off">完全隔离</option>
+        </select>
+
         <button id="btn-cross-review" class="icon-btn" title="全员并行交叉评审（同步只读独立找漏洞）">
           <svg class="svg-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
         </button>
@@ -246,6 +252,8 @@
               <button id="btn-stop-top" class="typing-stop" title="中止当前会话中全部正在运行的伙伴">全部中止</button>
             </div>
 
+            <div id="pending-queue-strip" class="pending-queue-strip hidden"></div>
+
             <div id="mention-popup" class="mention-popup hidden"></div>
 
             <div class="composer-card">
@@ -256,6 +264,7 @@
                 rows="2"
                 placeholder="发消息给星屿… 输入 @ 可指定伙伴或引用工作区文件，支持拖拽与 Ctrl+V 贴图"
               ></textarea>
+              <div id="routing-preview-bar" class="routing-preview-bar hidden"></div>
               <div class="composer-toolbar">
                 <div class="toolbar-left">
                   <button id="btn-attach-file" class="tool-icon-btn" title="添加本地文件（支持 100MB+ 零拷贝直读）">
@@ -271,10 +280,7 @@
                   <div id="at-chips-slot" class="at-chips-slot"></div>
                 </div>
                 <div class="toolbar-right">
-                  <button id="btn-stop" class="send-circle stop hidden" title="中止全部正在运行的伙伴">
-                    <svg class="svg-14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
-                  </button>
-                  <button id="btn-send" class="send-circle" title="发送 / 随时补充引导或指派空闲伙伴 (Enter)">
+                  <button id="btn-send" class="send-circle" title="发送 (Enter)">
                     <svg class="svg-16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
                   </button>
                 </div>

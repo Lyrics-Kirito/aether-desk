@@ -2315,3 +2315,149 @@ body:not(.light) .acc-badge.primary {
   align-items: center;
   gap: 6px;
 }
+
+/* ---------- Live Routing Preview & Editable Pre-Send Queue Strip ---------- */
+
+.routing-preview-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 5px 12px 4px;
+  border-top: 1px dashed var(--border-hairline);
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.route-label { font-weight: 500; color: var(--text-secondary); }
+.route-sep { opacity: 0.5; }
+.route-muted { color: var(--text-muted); }
+
+.route-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 8px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 500;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+.route-pill.now {
+  background: var(--codex-soft);
+  border-color: color-mix(in srgb, var(--codex-tint) 42%, transparent);
+  color: var(--codex-tint);
+}
+
+.route-pill.queued {
+  background: var(--agy-soft);
+  border-color: color-mix(in srgb, var(--agy-tint) 42%, transparent);
+  color: var(--agy-tint);
+}
+
+.route-pill.clickable {
+  cursor: pointer;
+  transition: opacity 0.14s, background 0.14s;
+}
+.route-pill.clickable:hover { opacity: 0.85; }
+
+.route-add-btn {
+  padding: 1px 7px;
+  border-radius: 99px;
+  border: 1px dashed var(--border-subtle);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+  transition: border-color 0.14s, color 0.14s, background 0.14s;
+}
+.route-add-btn:hover {
+  border-color: var(--agy-tint);
+  color: var(--agy-tint);
+  background: var(--agy-soft);
+}
+
+.pending-queue-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 6px;
+}
+
+.queue-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--agy-tint) 30%, var(--border-subtle));
+  background: color-mix(in srgb, var(--agy-soft) 36%, var(--bg-elevated));
+  font-size: 12px;
+}
+
+.queue-tag {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--agy-tint);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.queue-text {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-primary);
+}
+
+.queue-edit-input {
+  flex: 1;
+  min-width: 120px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-focus);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-size: 12px;
+  outline: none;
+}
+
+.queue-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.queue-btn {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+
+.queue-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
+.queue-btn.primary { background: var(--accent-primary); color: var(--accent-primary-ink); border-color: transparent; }
+.queue-btn.steer {
+  border-color: color-mix(in srgb, var(--codex-tint) 48%, transparent);
+  background: var(--codex-soft);
+  color: var(--codex-tint);
+  font-weight: 600;
+}
+.queue-btn.steer:hover { filter: brightness(1.06); }
+.queue-btn.danger { padding: 0 4px; border-color: transparent; background: transparent; color: var(--text-muted); }
+.queue-btn.danger:hover { background: rgba(239, 68, 68, 0.14); color: #ef4444; }

@@ -18,6 +18,8 @@ const SVG = {
   chevRight: `<svg class="svg-12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>`,
   close: `<svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>`,
   refresh: `<svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>`,
+  send: `<svg class="svg-16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>`,
+  stop: `<svg class="svg-14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>`,
 };
 
 // Extensible 5-agent registry (all support native login + official API + Sub2API/compatible gateway!)
@@ -125,6 +127,9 @@ const state = {
   pendingApprovals: [],
   busyEngines: [],
   queuedEngines: {},
+  queueItems: [],
+  extraQueuedTargets: new Set(),
+  editingQueueId: null,
   soundEnabled: true,
   ws: null,
   navHistory: [],
@@ -429,6 +434,7 @@ function handleWsEvent(evt) {
       if (evt.room_id === state.activeRoomId) {
         state.busyEngines = evt.engines || [];
         state.queuedEngines = evt.queued || {};
+        if (Array.isArray(evt.queue_items)) state.queueItems = evt.queue_items;
         renderBusyBar();
       }
       break;
@@ -749,6 +755,9 @@ async function selectRoom(roomId, fromHistory = false) {
   state.messages = data.messages || [];
   state.busyEngines = data.busy_engines || [];
   state.queuedEngines = data.queued_engines || {};
+  state.queueItems = data.queue_items || [];
+  state.extraQueuedTargets.clear();
+  state.editingQueueId = null;
   state.pendingReply = null;
   renderPendingReply();
   renderRoomList();
@@ -896,8 +905,210 @@ function renderRoomHeader() {
   const modeVal = r.collab_mode === "relay" || r.collab_mode === "pipeline" ? "relay" : "natural";
   $("select-collab-mode").value = modeVal;
   $("select-collab-mode").classList.toggle("hidden", !isGroup);
+  const shareSel = $("select-thought-share");
+  if (shareSel) {
+    shareSel.value = ["facts", "digest", "off"].includes(r.thought_share) ? r.thought_share : "facts";
+    shareSel.classList.toggle("hidden", !isGroup);
+  }
   $("btn-cross-review").classList.toggle("hidden", !isGroup);
   renderRelayOrderBar();
+  renderRoutingPreview();
+}
+
+const DRAFT_MENTION_PATTERNS = {
+  codex: /@(?:codex|gpt)\b/i,
+  antigravity: /@(?:antigravity|agy|gemini)\b/i,
+  claude: /@(?:claude|claude\s*code)\b/i,
+  deepseek: /@(?:deepseek|ds|深度求索)\b/i,
+  doubao: /@(?:doubao|豆包)/i,
+};
+const DRAFT_MENTION_ALL_RE = /@(?:全体|all|everyone|both)\b/i;
+
+function parseDraftMentions(text, members) {
+  const s = String(text || "");
+  if (DRAFT_MENTION_ALL_RE.test(s)) return [...members];
+  return members.filter((m) => DRAFT_MENTION_PATTERNS[m] && DRAFT_MENTION_PATTERNS[m].test(s));
+}
+
+function isStopActionMode() {
+  const hasDraft = Boolean(($("composer-input")?.value || "").trim() || state.pendingAttachments.length);
+  return (state.busyEngines || []).length > 0 && !hasDraft;
+}
+
+function updateComposerActionBtn() {
+  const btn = $("btn-send");
+  if (!btn) return;
+  const stopMode = isStopActionMode();
+  btn.classList.toggle("stop", stopMode);
+  btn.innerHTML = stopMode ? SVG.stop : SVG.send;
+  btn.title = stopMode
+    ? "中止全部正在运行的伙伴（输入文字将自动切换为发送）"
+    : "发送 (Enter)";
+}
+
+function renderRoutingPreview() {
+  const bar = $("routing-preview-bar");
+  if (!bar) return;
+  const r = state.activeRoom;
+  const busySet = new Set(state.busyEngines || []);
+  // Prune any extra queued toggles that are no longer busy
+  for (const id of [...state.extraQueuedTargets]) {
+    if (!busySet.has(id)) state.extraQueuedTargets.delete(id);
+  }
+  if (!r || r.members.length <= 1 || busySet.size === 0) {
+    bar.classList.add("hidden");
+    bar.innerHTML = "";
+    return;
+  }
+
+  const members = r.members;
+  const draft = $("composer-input")?.value || "";
+  const explicit = parseDraftMentions(draft, members);
+  const idleMems = members.filter((m) => !busySet.has(m));
+  const busyMems = members.filter((m) => busySet.has(m));
+
+  bar.classList.remove("hidden");
+  if (explicit.length > 0) {
+    const chips = explicit.map((m) => {
+      const am = agentMeta(m);
+      const isB = busySet.has(m);
+      return `<span class="route-pill ${isB ? "queued" : "now"}">${isB ? "⏳" : "✓"} ${escapeHtml(am.name)} · ${isB ? "完成后排队" : "立即"}</span>`;
+    }).join("");
+    const untouched = members.filter((m) => !explicit.includes(m)).map((m) => agentMeta(m).name);
+    bar.innerHTML = `
+      <span class="route-label">将发给：</span>
+      ${chips}
+      ${untouched.length ? `<span class="route-muted">${escapeHtml(untouched.join("、"))} 不受打扰</span>` : ""}
+    `;
+    return;
+  }
+
+  if (idleMems.length > 0) {
+    const idleChips = idleMems.map((m) => `<span class="route-pill now">✓ ${escapeHtml(agentMeta(m).name)} · 立即</span>`).join("");
+    const busyControls = busyMems.map((m) => {
+      const am = agentMeta(m);
+      const included = state.extraQueuedTargets.has(m);
+      if (included) {
+        return `<button type="button" class="route-pill queued clickable" data-toggle-extra="${escapeHtml(m)}" title="点击取消排队，改回免打扰">⏳ ${escapeHtml(am.name)} · 完成后排队 ×</button>`;
+      }
+      return `<span class="route-muted">${escapeHtml(am.name)} 工作中已免打扰</span><button type="button" class="route-add-btn" data-toggle-extra="${escapeHtml(m)}" title="将本次消息同时加入 ${escapeHtml(am.name)} 的待发队列（不打断当前任务）">+ 加入排队</button>`;
+    }).join("");
+    bar.innerHTML = `<span class="route-label">将发给：</span>${idleChips}<span class="route-sep">·</span>${busyControls}`;
+    bar.querySelectorAll("[data-toggle-extra]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const id = el.dataset.toggleExtra;
+        if (state.extraQueuedTargets.has(id)) state.extraQueuedTargets.delete(id);
+        else state.extraQueuedTargets.add(id);
+        renderRoutingPreview();
+        $("composer-input")?.focus();
+      });
+    });
+    return;
+  }
+
+  // All members busy
+  bar.innerHTML = `
+    <span class="route-label">将发给：</span>
+    <span class="route-pill queued">⏳ 全员完成后自动排队</span>
+    <span class="route-muted">不打断当前任务，发出后可在上方随时编辑、撤回或一键实时引导</span>
+  `;
+}
+
+function renderPendingQueueStrip() {
+  const strip = $("pending-queue-strip");
+  if (!strip) return;
+  const items = state.queueItems || [];
+  if (!items.length) {
+    strip.classList.add("hidden");
+    strip.innerHTML = "";
+    return;
+  }
+  strip.classList.remove("hidden");
+  strip.innerHTML = items.map((it) => {
+    const names = (it.targets || []).map((id) => agentMeta(id).name).join(" · ");
+    const tag = it.is_relay ? `待接力（${names}）` : `待 ${names}`;
+    const isEditing = state.editingQueueId === it.id;
+    if (isEditing) {
+      return `
+        <div class="queue-item editing" data-qid="${escapeHtml(it.id)}">
+          <span class="queue-tag">⏳ ${escapeHtml(tag)}</span>
+          <input type="text" class="queue-edit-input" data-qedit-input="${escapeHtml(it.id)}" value="${escapeHtml(it.content)}" />
+          <div class="queue-acts">
+            <button type="button" class="queue-btn primary" data-qsave="${escapeHtml(it.id)}">保存</button>
+            <button type="button" class="queue-btn" data-qcancel="${escapeHtml(it.id)}">取消</button>
+          </div>
+        </div>`;
+    }
+    return `
+      <div class="queue-item" data-qid="${escapeHtml(it.id)}">
+        <span class="queue-tag">⏳ ${escapeHtml(tag)}</span>
+        <span class="queue-text" title="${escapeHtml(it.content)}">${escapeHtml(it.content)}</span>
+        <div class="queue-acts">
+          ${it.can_steer_codex ? `<button type="button" class="queue-btn steer" data-qsteer="${escapeHtml(it.id)}" title="立即通过 Codex 原生实时引导注入当前轮次（不影响其他伙伴）">⚡ 实时引导</button>` : ""}
+          <button type="button" class="queue-btn" data-qedit="${escapeHtml(it.id)}" title="修改排队消息内容">编辑</button>
+          <button type="button" class="queue-btn danger" data-qdel="${escapeHtml(it.id)}" title="撤回这条排队消息">${SVG.close}</button>
+        </div>
+      </div>`;
+  }).join("");
+
+  strip.querySelectorAll("[data-qedit]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.editingQueueId = btn.dataset.qedit;
+      renderPendingQueueStrip();
+      const inp = strip.querySelector(`[data-qedit-input="${CSS.escape(state.editingQueueId)}"]`);
+      if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+    });
+  });
+  strip.querySelectorAll("[data-qcancel]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.editingQueueId = null;
+      renderPendingQueueStrip();
+    });
+  });
+  const saveEdit = async (qid) => {
+    const inp = strip.querySelector(`[data-qedit-input="${CSS.escape(qid)}"]`);
+    const txt = (inp?.value || "").trim();
+    if (!txt) { showToast("排队消息内容不能为空"); return; }
+    state.editingQueueId = null;
+    try {
+      await api(`/api/rooms/${state.activeRoomId}/queue/${qid}`, {
+        method: "PATCH",
+        body: JSON.stringify({ content: txt }),
+      });
+    } catch (err) {
+      showToast("修改失败：" + err.message);
+    }
+  };
+  strip.querySelectorAll("[data-qsave]").forEach((btn) => {
+    btn.addEventListener("click", () => saveEdit(btn.dataset.qsave));
+  });
+  strip.querySelectorAll("[data-qedit-input]").forEach((inp) => {
+    inp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); saveEdit(inp.dataset.qeditInput); }
+      else if (e.key === "Escape") { e.stopPropagation(); state.editingQueueId = null; renderPendingQueueStrip(); }
+    });
+  });
+  strip.querySelectorAll("[data-qdel]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        await api(`/api/rooms/${state.activeRoomId}/queue/${btn.dataset.qdel}`, { method: "DELETE" });
+      } catch (err) {
+        showToast("撤回失败：" + err.message);
+      }
+    });
+  });
+  strip.querySelectorAll("[data-qsteer]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        await api(`/api/rooms/${state.activeRoomId}/queue/${btn.dataset.qsteer}/steer`, {
+          method: "POST",
+          body: JSON.stringify({ engine: "codex" }),
+        });
+      } catch (err) {
+        showToast(err.message || "实时引导失败");
+      }
+    });
+  });
 }
 
 function renderBusyBar() {
@@ -905,11 +1116,10 @@ function renderBusyBar() {
   const qMap = state.queuedEngines || {};
   const busy = busyList.length > 0;
   $("busy-bar").classList.toggle("hidden", !busy);
-  $("btn-stop").classList.toggle("hidden", !busy);
-  // NEVER hide #btn-send while agents are busy! User can always send follow-ups,
-  // steer busy agents, or assign new tasks to idle agents independently!
-  $("btn-send").classList.remove("hidden");
   $("btn-stop-top").textContent = busyList.length > 1 ? "全部中止" : "中止";
+  updateComposerActionBtn();
+  renderRoutingPreview();
+  renderPendingQueueStrip();
   if (!busy) {
     const pills = $("busy-pills");
     if (pills) pills.innerHTML = "";
@@ -928,7 +1138,7 @@ function renderBusyBar() {
         <button class="busy-eng-stop" type="button" data-stop-eng="${escapeHtml(eng)}" title="仅中止 ${escapeHtml(am.name)}">${SVG.close}</button>
       </span>
     `;
-  }).join("") + `<span class="busy-hint-text">可随时发消息引导或 @ 空闲伙伴执行下一步</span>`;
+  }).join("");
   pills.querySelectorAll("[data-stop-eng]").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -1392,7 +1602,12 @@ function renderApprovals() {
 
 function renderPendingAttachments() {
   const box = $("pending-attachments");
-  if (!state.pendingAttachments.length) { box.classList.add("hidden"); box.innerHTML = ""; return; }
+  if (!state.pendingAttachments.length) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    updateComposerActionBtn();
+    return;
+  }
   box.classList.remove("hidden");
   box.innerHTML = state.pendingAttachments.map((a, idx) => `
     <span class="pending-att-pill" title="${escapeHtml(a.path)}">
@@ -1404,6 +1619,7 @@ function renderPendingAttachments() {
     state.pendingAttachments.splice(Number(b.dataset.rmAtt), 1);
     renderPendingAttachments();
   }));
+  updateComposerActionBtn();
 }
 
 async function attachLocalPath(path) {
@@ -3428,6 +3644,8 @@ function autoGrowInput() {
   const inp = $("composer-input");
   inp.style.height = "auto";
   inp.style.height = Math.min(200, Math.max(44, inp.scrollHeight)) + "px";
+  updateComposerActionBtn();
+  renderRoutingPreview();
 }
 
 async function sendCurrentMessage() {
@@ -3439,17 +3657,35 @@ async function sendCurrentMessage() {
   const replyPayload = state.pendingReply
     ? { msg_id: state.pendingReply.msg_id, include_thinking: !!state.pendingReply.include_thinking }
     : null;
+
+  // Compute explicit targets ONLY when user toggled [+ 加入排队] without manually typing @
+  let explicitTargets = null;
+  const r = state.activeRoom;
+  if (r && r.members.length > 1 && state.extraQueuedTargets.size > 0) {
+    const manualMentions = parseDraftMentions(content, r.members);
+    if (manualMentions.length === 0) {
+      const busySet = new Set(state.busyEngines || []);
+      const idleMems = r.members.filter((m) => !busySet.has(m));
+      const extras = [...state.extraQueuedTargets].filter((m) => r.members.includes(m));
+      explicitTargets = [...new Set([...idleMems, ...extras])];
+    }
+  }
+
   input.value = "";
   autoGrowInput();
   state.pendingAttachments = [];
+  state.extraQueuedTargets.clear();
   renderPendingAttachments();
   clearPendingReply();
   hideMentionPopup();
+  updateComposerActionBtn();
+  renderRoutingPreview();
   await api(`/api/rooms/${state.activeRoomId}/messages`, {
     method: "POST",
     body: JSON.stringify({
       content,
       attachments: atts,
+      targets: explicitTargets,
       live_mode: state.live.active,
       reply_to: replyPayload,
     }),
@@ -3721,7 +3957,7 @@ function wireEvents() {
     }
   };
 
-  // Collab mode, Cross review, Sound
+  // Collab mode, Thought share, Cross review, Sound
   $("select-collab-mode").onchange = async (e) => {
     if (!state.activeRoomId) return;
     const val = e.target.value;
@@ -3731,6 +3967,15 @@ function wireEvents() {
     }
     await api(`/api/rooms/${state.activeRoomId}`, { method: "PATCH", body: JSON.stringify({ collab_mode: val, emit_divider: false }) });
   };
+  const shareSel = $("select-thought-share");
+  if (shareSel) {
+    shareSel.onchange = async (e) => {
+      if (!state.activeRoomId) return;
+      const val = e.target.value;
+      if (state.activeRoom) state.activeRoom.thought_share = val;
+      await api(`/api/rooms/${state.activeRoomId}`, { method: "PATCH", body: JSON.stringify({ thought_share: val, emit_divider: false }) });
+    };
+  }
   $("btn-cross-review").onclick = () => {
     if (state.activeRoomId) api(`/api/rooms/${state.activeRoomId}/cross-review`, { method: "POST" });
   };
@@ -3820,10 +4065,12 @@ function wireEvents() {
   };
   $("btn-voice").onclick = toggleComposerVoice;
 
-  // Send & Stop (never kill long tasks accidentally via Escape key!)
-  $("btn-send").onclick = sendCurrentMessage;
+  // Unified Morphing Send / Stop Button (Antigravity-style: ■ when busy & empty, ↑ when typing!)
   const doStopAll = () => state.activeRoomId && api(`/api/rooms/${state.activeRoomId}/stop`, { method: "POST", body: JSON.stringify({}) });
-  $("btn-stop").onclick = doStopAll;
+  $("btn-send").onclick = () => {
+    if (isStopActionMode()) doStopAll();
+    else sendCurrentMessage();
+  };
   $("btn-stop-top").onclick = doStopAll;
 
   const inp = $("composer-input");
@@ -3837,7 +4084,11 @@ function wireEvents() {
       }
     }
   });
-  inp.addEventListener("input", handleMentionAutocomplete);
+  inp.addEventListener("input", () => {
+    updateComposerActionBtn();
+    renderRoutingPreview();
+    handleMentionAutocomplete();
+  });
   inp.addEventListener("paste", async (e) => {
     for (const item of e.clipboardData?.items || []) {
       if (item.kind === "file") { const f = item.getAsFile(); if (f) await uploadFileObj(f); }

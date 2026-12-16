@@ -501,6 +501,7 @@ class CreateRoomRequest(BaseModel):
     relay_order: list[str] | None = None
     workspace_dir: str = ""
     collab_mode: str = "natural"
+    thought_share: str = "facts"
 
 
 @app.get("/api/rooms")
@@ -528,6 +529,7 @@ async def api_create_room(req: CreateRoomRequest) -> dict[str, Any]:
         relay_order=req.relay_order,
         workspace_dir=req.workspace_dir.strip(),
         collab_mode=req.collab_mode,
+        thought_share=req.thought_share,
     )
     await hub.broadcast({"type": "rooms_updated"})
     return {"room": room}
@@ -548,6 +550,7 @@ class UpdateRoomRequest(BaseModel):
     relay_order: list[str] | None = None
     workspace_dir: str | None = None
     collab_mode: str | None = None
+    thought_share: str | None = None
     blind_proposal: bool | None = None
     codex_model: str | None = None
     codex_effort: str | None = None
@@ -692,6 +695,7 @@ def api_list_messages(room_id: str) -> dict[str, Any]:
         "checklist": store.list_checklist(room_id),
         "busy_engines": coordinator.get_room_busy(room_id),
         "queued_engines": coordinator.get_room_queued(room_id),
+        "queue_items": coordinator.get_room_queue_items(room_id),
     }
 
 
@@ -707,7 +711,7 @@ class SendMessageRequest(BaseModel):
 async def api_send_message(room_id: str, req: SendMessageRequest) -> dict[str, Any]:
     if not req.content.strip() and not req.attachments:
         raise HTTPException(400, "Empty message")
-    msg = await coordinator.handle_user_message(
+    res = await coordinator.handle_user_message(
         room_id,
         req.content,
         req.attachments,
@@ -715,7 +719,42 @@ async def api_send_message(room_id: str, req: SendMessageRequest) -> dict[str, A
         live_mode=req.live_mode,
         reply_to=req.reply_to,
     )
-    return {"message": msg}
+    return {"message": res}
+
+
+class UpdateQueueItemRequest(BaseModel):
+    content: str
+
+
+class SteerQueueItemRequest(BaseModel):
+    engine: str = "codex"
+
+
+@app.patch("/api/rooms/{room_id}/queue/{item_id}")
+async def api_update_queue_item(room_id: str, item_id: str, req: UpdateQueueItemRequest) -> dict[str, Any]:
+    item = await coordinator.update_queue_item(room_id, item_id, req.content)
+    if not item:
+        raise HTTPException(404, "Queue item not found")
+    return {"ok": True, "item": item}
+
+
+@app.delete("/api/rooms/{room_id}/queue/{item_id}")
+async def api_delete_queue_item(room_id: str, item_id: str) -> dict[str, Any]:
+    ok = await coordinator.delete_queue_item(room_id, item_id)
+    if not ok:
+        raise HTTPException(404, "Queue item not found")
+    return {"ok": True}
+
+
+@app.post("/api/rooms/{room_id}/queue/{item_id}/steer")
+async def api_steer_queue_item(
+    room_id: str, item_id: str, req: SteerQueueItemRequest | None = None
+) -> dict[str, Any]:
+    eng = (req.engine or "codex").strip() if req else "codex"
+    res = await coordinator.steer_queue_item(room_id, item_id, eng)
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error") or "无法立即引导该排队消息")
+    return res
 
 
 class StopRoomRequest(BaseModel):
