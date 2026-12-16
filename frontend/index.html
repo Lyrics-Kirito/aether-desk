@@ -56,18 +56,48 @@
           <span>Live 通话</span>
         </button>
 
-        <select id="select-collab-mode" class="header-select" title="群聊协作方式">
-          <option value="natural">自然并行</option>
-          <option value="relay">接力串联</option>
-        </select>
+        <div id="wrap-collab-mode" class="hdr-dropdown">
+          <button id="select-collab-mode" class="hdr-trigger" type="button" data-value="natural" title="群聊协作方式（点击查看说明并切换）">
+            <span id="lbl-collab-mode">自然并行</span>
+            <svg class="svg-12 hdr-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <div id="menu-collab-mode" class="hdr-menu hidden" role="menu">
+            <div class="hdr-menu-head">群聊协作方式</div>
+            <button type="button" class="hdr-opt active" data-collab-opt="natural">
+              <div class="hdr-opt-top"><span class="hdr-opt-title">自然并行</span><span class="hdr-opt-badge">默认</span><span class="hdr-opt-check">✓</span></div>
+              <div class="hdr-opt-desc">全员同步思考、谁快谁先答；部分伙伴在忙时，不敲 @ 默认只发给空闲伙伴，互不打扰。</div>
+            </button>
+            <button type="button" class="hdr-opt" data-collab-opt="relay">
+              <div class="hdr-opt-top"><span class="hdr-opt-title">接力串联</span><span class="hdr-opt-check">✓</span></div>
+              <div class="hdr-opt-desc">严格按顶部自定顺序 ① → ② → ③ 依次发言，后一位承接、补充并审校前一位的产出。</div>
+            </button>
+            <div class="hdr-menu-foot">💡 随时可点右侧「交叉评审」图标让全员同步只读盲评找漏洞</div>
+          </div>
+        </div>
 
-        <select id="select-thought-share" class="header-select" title="成员间思考与态势共享策略（交叉评审始终严格盲评）">
-          <option value="facts">纯净 · 同步态势</option>
-          <option value="digest">思绪摘要共享</option>
-          <option value="off">完全隔离</option>
-        </select>
+        <div id="wrap-thought-share" class="hdr-dropdown">
+          <button id="select-thought-share" class="hdr-trigger" type="button" data-value="facts" title="伙伴间思考与态势共享策略（点击查看说明并切换）">
+            <span id="lbl-thought-share">纯净 · 同步态势</span>
+            <svg class="svg-12 hdr-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <div id="menu-thought-share" class="hdr-menu hidden" role="menu">
+            <div class="hdr-menu-head">思考与态势共享策略</div>
+            <button type="button" class="hdr-opt active" data-thought-opt="facts">
+              <div class="hdr-opt-top"><span class="hdr-opt-title">纯净 · 同步态势</span><span class="hdr-opt-badge">推荐</span><span class="hdr-opt-check">✓</span></div>
+              <div class="hdr-opt-desc">不互相灌入主观思绪，仅同步 1～2 行客观步骤进度与改动文件，既保思考干净又防文件冲突、方便统合。</div>
+            </button>
+            <button type="button" class="hdr-opt" data-thought-opt="digest">
+              <div class="hdr-opt-top"><span class="hdr-opt-title">思绪摘要共享</span><span class="hdr-opt-check">✓</span></div>
+              <div class="hdr-opt-desc">在事实态势基础上，纯本地 0ms 提取伙伴近期思考要点（≤280字）供借鉴；交叉评审时自动屏蔽保证独立盲评。</div>
+            </button>
+            <button type="button" class="hdr-opt" data-thought-opt="off">
+              <div class="hdr-opt-top"><span class="hdr-opt-title">完全隔离</span><span class="hdr-opt-check">✓</span></div>
+              <div class="hdr-opt-desc">不注入任何伙伴态势或思绪摘要，各位伙伴彻底独立思考、仅查看公开群聊发言。</div>
+            </button>
+          </div>
+        </div>
 
-        <button id="btn-cross-review" class="icon-btn" title="全员并行交叉评审（同步只读独立找漏洞）">
+        <button id="btn-cross-review" class="icon-btn" title="全员并行交叉评审：所有伙伴同时以只读权限独立审查最新产出，自动屏蔽思绪摘要确保盲评不盲从">
           <svg class="svg-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
         </button>
 

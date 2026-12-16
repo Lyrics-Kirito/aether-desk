@@ -945,6 +945,13 @@ class CodexAdapter:
         if ev and not ev.is_set():
             ev.set()
 
+    def get_active_thread_id(self, room_id: str) -> str | None:
+        """Return the actively running Codex threadId for a room (works even on Turn #1!)."""
+        for tid, h in self._turn_handlers.items():
+            if h.get("room_id") == room_id and h.get("turn_id"):
+                return tid
+        return None
+
     async def steer_thread(self, thread_id: str, text: str) -> bool:
         handler = self._turn_handlers.get(thread_id)
         if not handler or not handler.get("turn_id"):

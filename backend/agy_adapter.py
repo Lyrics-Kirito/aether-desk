@@ -82,6 +82,13 @@ class AntigravityAdapter:
     def is_session_loaded(self, session_id: str | None) -> bool:
         return bool(session_id and session_id in self._session_cwds)
 
+    def get_active_session_id(self, room_id: str) -> str | None:
+        """Return the currently running ACP sessionId for a room (works even on Turn #1!)."""
+        for sid, h in self._session_handlers.items():
+            if h.get("room_id") == room_id:
+                return sid
+        return None
+
     def _build_env(self) -> dict[str, str]:
         env = _get_windows_proxy_env()
         if self._profile_env:
@@ -788,6 +795,16 @@ class AntigravityAdapter:
         eff_auto_approve = (mode == "full-auto") if auto_approve is None else bool(auto_approve)
         self._session_auto_approve[session_id] = eff_auto_approve
 
+        # Unlimited endurance for multi-hour / 24h+ autonomous tasks (just like native Antigravity):
+        # Never impose an artificial wall-clock or idle timeout; only check every 2s that the ACP
+        # child process is still alive. User can manually stop anytime via Stop button (session/cancel),
+        # or steer live mid-turn via steer_session() (overlapping session/prompt handoff!).
+        req_id = self._next_id
+        self._next_id += 1
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._pending[req_id] = fut
+
         handler_entry: dict[str, Any] = {
             "room_id": room_id,
             "auto_approve": eff_auto_approve,
@@ -798,19 +815,15 @@ class AntigravityAdapter:
             "on_tool": on_tool,
             "on_progress": on_progress,
             "on_usage": _wrap_usage,
+            "steer_futs": [],
+            "active_req_ids": [req_id],
         }
         self._session_handlers[session_id] = handler_entry
 
-        # Unlimited endurance for multi-hour / 24h+ autonomous tasks (just like native Antigravity):
-        # Never impose an artificial wall-clock or idle timeout; only check every 2s that the ACP
-        # child process is still alive. User can manually stop anytime via Stop button (session/cancel).
-        req_id = self._next_id
-        self._next_id += 1
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
-        self._pending[req_id] = fut
         completed_cleanly = False
         prompt_res: dict[str, Any] = {}
+        current_req_id = req_id
+        current_fut = fut
         try:
             await self._send_raw(
                 {
@@ -822,26 +835,38 @@ class AntigravityAdapter:
             )
             while True:
                 try:
-                    resp = await asyncio.wait_for(asyncio.shield(fut), timeout=2.0)
-                    break
+                    resp = await asyncio.wait_for(asyncio.shield(current_fut), timeout=2.0)
                 except asyncio.TimeoutError:
                     if self._proc is None or self._proc.returncode is not None:
                         raise RuntimeError("Antigravity ACP 子进程意外退出，请重试。")
                     continue
-            if "error" in resp and resp["error"] is not None:
-                err = resp["error"]
-                msg = err.get("message") if isinstance(err, dict) else str(err)
-                raise RuntimeError(f"Antigravity ACP session/prompt error: {msg}")
-            prompt_res = resp.get("result") or {}
-            if prompt_res.get("usage"):
-                usage_holder.update(prompt_res["usage"])
+                self._pending.pop(current_req_id, None)
+                if "error" in resp and resp["error"] is not None:
+                    if not handler_entry["steer_futs"]:
+                        err = resp["error"]
+                        msg = err.get("message") if isinstance(err, dict) else str(err)
+                        raise RuntimeError(f"Antigravity ACP session/prompt error: {msg}")
+                else:
+                    res_obj = resp.get("result") or {}
+                    if res_obj:
+                        prompt_res = res_obj
+                        if res_obj.get("usage"):
+                            usage_holder.update(res_obj["usage"])
+                # Seamless live-steering handoff: if steer_session() injected a mid-turn
+                # overlapping session/prompt, ACP resolves the previous prompt immediately and
+                # continues streaming the combined work under the new Future!
+                if handler_entry["steer_futs"]:
+                    current_req_id, current_fut = handler_entry["steer_futs"].pop(0)
+                    continue
+                break
             completed_cleanly = True
         except BaseException:
             if not completed_cleanly:
                 await self.cancel_session(session_id)
             raise
         finally:
-            self._pending.pop(req_id, None)
+            for rid in handler_entry.get("active_req_ids", []):
+                self._pending.pop(rid, None)
             self._session_handlers.pop(session_id, None)
 
         return {
@@ -851,6 +876,48 @@ class AntigravityAdapter:
             "usage": usage_holder,
             "status": prompt_res.get("stopReason") or "end_turn",
         }
+
+    async def steer_session(self, session_id: str, text: str) -> bool:
+        """Inject live mid-turn user guidance into a running Antigravity ACP session.
+        Empirically verified on `agy acp`: sending an overlapping `session/prompt` on the active
+        sessionId delivers the guidance mid-turn so Antigravity continues its current work while
+        incorporating the new request (or stops if instructed), matching native Antigravity Desktop."""
+        clean = (text or "").strip()
+        if not session_id or not clean:
+            return False
+        handler = self._session_handlers.get(session_id)
+        if not handler or not self._proc or self._proc.returncode is not None:
+            return False
+        req_id = self._next_id
+        self._next_id += 1
+        loop = asyncio.get_running_loop()
+        new_fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._pending[req_id] = new_fut
+        pair = (req_id, new_fut)
+        handler["steer_futs"].append(pair)
+        handler["active_req_ids"].append(req_id)
+        try:
+            await self._send_raw(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": session_id,
+                        "prompt": [{"type": "text", "text": clean}],
+                    },
+                }
+            )
+            if handler.get("touch"):
+                handler["touch"]()
+            return True
+        except Exception:
+            self._pending.pop(req_id, None)
+            try:
+                handler["steer_futs"].remove(pair)
+            except ValueError:
+                pass
+            return False
 
     async def cancel_session(self, session_id: str) -> None:
         if not session_id:

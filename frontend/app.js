@@ -130,6 +130,9 @@ const state = {
   queueItems: [],
   extraQueuedTargets: new Set(),
   editingQueueId: null,
+  openSteerPopoverId: null,
+  steerPickerChecks: {},
+  openHeaderMenu: null,
   soundEnabled: true,
   ws: null,
   navHistory: [],
@@ -747,6 +750,14 @@ async function selectRoom(roomId, fromHistory = false) {
     state.navIndex = state.navHistory.length - 1;
   }
   updateNavButtons();
+  const prevRoomId = state.activeRoomId;
+  const prevEditId = state.editingQueueId;
+  if (prevRoomId && prevEditId && prevRoomId !== roomId) {
+    api(`/api/rooms/${prevRoomId}/queue/${prevEditId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ editing: false }),
+    }).catch(() => {});
+  }
   state.activeRoomId = roomId;
   const r = state.rooms.find((x) => x.id === roomId);
   if (r) r.unread_count = 0;
@@ -758,6 +769,8 @@ async function selectRoom(roomId, fromHistory = false) {
   state.queueItems = data.queue_items || [];
   state.extraQueuedTargets.clear();
   state.editingQueueId = null;
+  state.openSteerPopoverId = null;
+  closeHeaderMenus();
   state.pendingReply = null;
   renderPendingReply();
   renderRoomList();
@@ -903,16 +916,60 @@ function renderRoomHeader() {
     : "查看或管理当前群聊成员";
   $("active-workspace").textContent = r.workspace_dir;
   const modeVal = r.collab_mode === "relay" || r.collab_mode === "pipeline" ? "relay" : "natural";
-  $("select-collab-mode").value = modeVal;
-  $("select-collab-mode").classList.toggle("hidden", !isGroup);
-  const shareSel = $("select-thought-share");
-  if (shareSel) {
-    shareSel.value = ["facts", "digest", "off"].includes(r.thought_share) ? r.thought_share : "facts";
-    shareSel.classList.toggle("hidden", !isGroup);
-  }
+  const shareVal = ["facts", "digest", "off"].includes(r.thought_share) ? r.thought_share : "facts";
+  renderHeaderModeControls(isGroup, modeVal, shareVal);
   $("btn-cross-review").classList.toggle("hidden", !isGroup);
   renderRelayOrderBar();
   renderRoutingPreview();
+}
+
+const COLLAB_MODE_LABELS = {
+  natural: { label: "自然并行", tip: "全员同步思考、谁快谁先答；有成员忙碌时默认自动避让只发给空闲伙伴" },
+  relay: { label: "接力串联", tip: "严格按顶部自定义顺序依次发言，后一位承接并审校前一位产出" },
+};
+const THOUGHT_SHARE_LABELS = {
+  facts: { label: "纯净 · 同步态势", tip: "不互灌主观思绪，仅同步 1～2 行客观步骤进度与涉及文件，防冲突便统合" },
+  digest: { label: "思绪摘要共享", tip: "纯本地 0ms 共享伙伴近期推理要点（≤280字），交叉评审时自动屏蔽" },
+  off: { label: "完全隔离", tip: "不同步任何实时态势或思绪摘要，各位伙伴彻底独立思考" },
+};
+
+function closeHeaderMenus() {
+  state.openHeaderMenu = null;
+  $("menu-collab-mode")?.classList.add("hidden");
+  $("menu-thought-share")?.classList.add("hidden");
+  $("select-collab-mode")?.classList.remove("open");
+  $("select-thought-share")?.classList.remove("open");
+}
+
+function renderHeaderModeControls(isGroup, modeVal, shareVal) {
+  const cw = $("wrap-collab-mode");
+  const sw = $("wrap-thought-share");
+  if (cw) cw.classList.toggle("hidden", !isGroup);
+  if (sw) sw.classList.toggle("hidden", !isGroup);
+
+  const cm = COLLAB_MODE_LABELS[modeVal] || COLLAB_MODE_LABELS.natural;
+  const cBtn = $("select-collab-mode");
+  if (cBtn) {
+    cBtn.dataset.value = modeVal;
+    cBtn.title = `协作方式：${cm.label} — ${cm.tip}（点击切换）`;
+  }
+  const cLbl = $("lbl-collab-mode");
+  if (cLbl) cLbl.textContent = cm.label;
+  document.querySelectorAll("[data-collab-opt]").forEach((opt) => {
+    opt.classList.toggle("active", opt.dataset.collabOpt === modeVal);
+  });
+
+  const sm = THOUGHT_SHARE_LABELS[shareVal] || THOUGHT_SHARE_LABELS.facts;
+  const sBtn = $("select-thought-share");
+  if (sBtn) {
+    sBtn.dataset.value = shareVal;
+    sBtn.title = `思绪策略：${sm.label} — ${sm.tip}（点击切换）`;
+  }
+  const sLbl = $("lbl-thought-share");
+  if (sLbl) sLbl.textContent = sm.label;
+  document.querySelectorAll("[data-thought-opt]").forEach((opt) => {
+    opt.classList.toggle("active", opt.dataset.thoughtOpt === shareVal);
+  });
 }
 
 const DRAFT_MENTION_PATTERNS = {
@@ -1010,28 +1067,75 @@ function renderRoutingPreview() {
   bar.innerHTML = `
     <span class="route-label">将发给：</span>
     <span class="route-pill queued">⏳ 全员完成后自动排队</span>
-    <span class="route-muted">不打断当前任务，发出后可在上方随时编辑、撤回或一键实时引导</span>
+    <span class="route-muted">默认做完当前任务再读；发出后可在上方编辑、撤回或点「⚡ 实时引导」插队</span>
   `;
 }
 
-function renderPendingQueueStrip() {
+async function setQueueItemEditingLock(qid, editing) {
+  if (!state.activeRoomId || !qid) return;
+  try {
+    await api(`/api/rooms/${state.activeRoomId}/queue/${qid}`, {
+      method: "PATCH",
+      body: JSON.stringify({ editing: Boolean(editing) }),
+    });
+  } catch {}
+}
+
+async function triggerQueueSteer(qid, engines) {
+  if (!state.activeRoomId || !qid) return;
+  state.openSteerPopoverId = null;
+  try {
+    await api(`/api/rooms/${state.activeRoomId}/queue/${qid}/steer`, {
+      method: "POST",
+      body: JSON.stringify({ engines }),
+    });
+  } catch (err) {
+    showToast(err.message || "实时引导失败");
+    renderPendingQueueStrip();
+  }
+}
+
+function renderPendingQueueStrip(forceRebuild = false) {
   const strip = $("pending-queue-strip");
   if (!strip) return;
   const items = state.queueItems || [];
   if (!items.length) {
+    state.editingQueueId = null;
+    state.openSteerPopoverId = null;
     strip.classList.add("hidden");
     strip.innerHTML = "";
     return;
   }
+
+  // Never clobber an active focused inline edit input when background room_busy events arrive!
+  if (!forceRebuild && state.editingQueueId) {
+    const activeInp = strip.querySelector(`[data-qedit-input="${CSS.escape(state.editingQueueId)}"]`);
+    if (activeInp && items.some((x) => x.id === state.editingQueueId)) {
+      return;
+    }
+  }
+  if (state.openSteerPopoverId && !items.some((x) => x.id === state.openSteerPopoverId)) {
+    state.openSteerPopoverId = null;
+  }
+
   strip.classList.remove("hidden");
-  strip.innerHTML = items.map((it) => {
+  const hintHtml = `
+    <div class="queue-header-hint">
+      <span>⏳ <strong>排队</strong>：等伙伴做完当前任务再读取 · <strong>⚡ 实时引导</strong>：立即插队边做边读（不丢原任务）</span>
+    </div>`;
+
+  const rowsHtml = items.map((it) => {
     const names = (it.targets || []).map((id) => agentMeta(id).name).join(" · ");
     const tag = it.is_relay ? `待接力（${names}）` : `待 ${names}`;
+    const startedNames = (it.started_targets || []).map((id) => agentMeta(id).name).join("、");
+    const startedBadge = startedNames ? `<span class="queue-started-note">${escapeHtml(startedNames)} 已开始</span>` : "";
     const isEditing = state.editingQueueId === it.id;
+
     if (isEditing) {
       return `
         <div class="queue-item editing" data-qid="${escapeHtml(it.id)}">
           <span class="queue-tag">⏳ ${escapeHtml(tag)}</span>
+          <span class="queue-lock-badge" title="编辑期间已暂停自动发送，保存或取消后恢复">编辑锁定中</span>
           <input type="text" class="queue-edit-input" data-qedit-input="${escapeHtml(it.id)}" value="${escapeHtml(it.content)}" />
           <div class="queue-acts">
             <button type="button" class="queue-btn primary" data-qsave="${escapeHtml(it.id)}">保存</button>
@@ -1039,31 +1143,86 @@ function renderPendingQueueStrip() {
           </div>
         </div>`;
     }
+
+    const steerable = Array.isArray(it.steerable_engines)
+      ? it.steerable_engines
+      : it.can_steer_codex
+      ? ["codex"]
+      : [];
+    const nonSteerable = (it.targets || []).filter((e) => !steerable.includes(e));
+
+    let steerHtml = "";
+    if (steerable.length === 1) {
+      const sEng = steerable[0];
+      const sName = agentMeta(sEng).name;
+      steerHtml = `<button type="button" class="queue-btn steer" data-qsteer-one="${escapeHtml(it.id)}" data-qsteer-eng="${escapeHtml(sEng)}" title="立即插队引导运行中的 ${escapeHtml(sName)}：边做手头任务边读取此消息，不丢原进度">⚡ 实时引导 ${escapeHtml(sName)}</button>`;
+    } else if (steerable.length >= 2) {
+      const popOpen = state.openSteerPopoverId === it.id;
+      if (!state.steerPickerChecks[it.id]) {
+        state.steerPickerChecks[it.id] = new Set(steerable);
+      }
+      const checkedSet = state.steerPickerChecks[it.id];
+      const allNames = steerable.map((e) => agentMeta(e).name).join(" + ");
+      const popHtml = popOpen
+        ? `
+          <div class="steer-popover" data-steer-pop="${escapeHtml(it.id)}">
+            <button type="button" class="steer-pop-all" data-qsteer-all="${escapeHtml(it.id)}">⚡ 全部立即引导（${escapeHtml(allNames)}）</button>
+            <div class="steer-pop-sub">或只引导选中的运行中伙伴：</div>
+            <div class="steer-pop-list">
+              ${steerable.map((e) => `
+                <label class="steer-pop-row">
+                  <input type="checkbox" data-qsteer-chk="${escapeHtml(it.id)}" value="${escapeHtml(e)}" ${checkedSet.has(e) ? "checked" : ""} />
+                  <span>${escapeHtml(agentMeta(e).name)}</span>
+                </label>`).join("")}
+              ${nonSteerable.map((e) => `
+                <div class="steer-pop-row muted">${escapeHtml(agentMeta(e).name)} · 单轮引擎，本轮完成后自动执行</div>`).join("")}
+            </div>
+            <div class="steer-pop-foot">
+              <span class="steer-pop-tip">边做边读，不丢当前进度</span>
+              <button type="button" class="queue-btn primary" data-qsteer-sel="${escapeHtml(it.id)}">引导所选</button>
+            </div>
+          </div>`
+        : "";
+      steerHtml = `
+        <div class="queue-steer-wrap">
+          <button type="button" class="queue-btn steer" data-qsteer-toggle="${escapeHtml(it.id)}" title="选择实时引导单个、多个或全部运行中的伙伴">⚡ 实时引导 ▾</button>
+          ${popHtml}
+        </div>`;
+    }
+
     return `
       <div class="queue-item" data-qid="${escapeHtml(it.id)}">
         <span class="queue-tag">⏳ ${escapeHtml(tag)}</span>
+        ${startedBadge}
         <span class="queue-text" title="${escapeHtml(it.content)}">${escapeHtml(it.content)}</span>
         <div class="queue-acts">
-          ${it.can_steer_codex ? `<button type="button" class="queue-btn steer" data-qsteer="${escapeHtml(it.id)}" title="立即通过 Codex 原生实时引导注入当前轮次（不影响其他伙伴）">⚡ 实时引导</button>` : ""}
-          <button type="button" class="queue-btn" data-qedit="${escapeHtml(it.id)}" title="修改排队消息内容">编辑</button>
+          ${steerHtml}
+          <button type="button" class="queue-btn" data-qedit="${escapeHtml(it.id)}" title="修改排队消息内容（编辑期间不会自动抢发）">编辑</button>
           <button type="button" class="queue-btn danger" data-qdel="${escapeHtml(it.id)}" title="撤回这条排队消息">${SVG.close}</button>
         </div>
       </div>`;
   }).join("");
 
+  strip.innerHTML = hintHtml + rowsHtml;
+
   strip.querySelectorAll("[data-qedit]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.editingQueueId = btn.dataset.qedit;
-      renderPendingQueueStrip();
-      const inp = strip.querySelector(`[data-qedit-input="${CSS.escape(state.editingQueueId)}"]`);
+      const qid = btn.dataset.qedit;
+      state.editingQueueId = qid;
+      state.openSteerPopoverId = null;
+      setQueueItemEditingLock(qid, true);
+      renderPendingQueueStrip(true);
+      const inp = strip.querySelector(`[data-qedit-input="${CSS.escape(qid)}"]`);
       if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
     });
   });
+  const cancelEdit = (qid) => {
+    state.editingQueueId = null;
+    setQueueItemEditingLock(qid, false);
+    renderPendingQueueStrip(true);
+  };
   strip.querySelectorAll("[data-qcancel]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.editingQueueId = null;
-      renderPendingQueueStrip();
-    });
+    btn.addEventListener("click", () => cancelEdit(btn.dataset.qcancel));
   });
   const saveEdit = async (qid) => {
     const inp = strip.querySelector(`[data-qedit-input="${CSS.escape(qid)}"]`);
@@ -1073,10 +1232,11 @@ function renderPendingQueueStrip() {
     try {
       await api(`/api/rooms/${state.activeRoomId}/queue/${qid}`, {
         method: "PATCH",
-        body: JSON.stringify({ content: txt }),
+        body: JSON.stringify({ content: txt, editing: false }),
       });
     } catch (err) {
       showToast("修改失败：" + err.message);
+      renderPendingQueueStrip(true);
     }
   };
   strip.querySelectorAll("[data-qsave]").forEach((btn) => {
@@ -1085,7 +1245,7 @@ function renderPendingQueueStrip() {
   strip.querySelectorAll("[data-qedit-input]").forEach((inp) => {
     inp.addEventListener("keydown", (e) => {
       if (e.key === "Enter") { e.preventDefault(); saveEdit(inp.dataset.qeditInput); }
-      else if (e.key === "Escape") { e.stopPropagation(); state.editingQueueId = null; renderPendingQueueStrip(); }
+      else if (e.key === "Escape") { e.stopPropagation(); cancelEdit(inp.dataset.qeditInput); }
     });
   });
   strip.querySelectorAll("[data-qdel]").forEach((btn) => {
@@ -1097,16 +1257,45 @@ function renderPendingQueueStrip() {
       }
     });
   });
-  strip.querySelectorAll("[data-qsteer]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      try {
-        await api(`/api/rooms/${state.activeRoomId}/queue/${btn.dataset.qsteer}/steer`, {
-          method: "POST",
-          body: JSON.stringify({ engine: "codex" }),
-        });
-      } catch (err) {
-        showToast(err.message || "实时引导失败");
+  strip.querySelectorAll("[data-qsteer-one]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      triggerQueueSteer(btn.dataset.qsteerOne, [btn.dataset.qsteerEng]);
+    });
+  });
+  strip.querySelectorAll("[data-qsteer-toggle]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeHeaderMenus();
+      const qid = btn.dataset.qsteerToggle;
+      state.openSteerPopoverId = state.openSteerPopoverId === qid ? null : qid;
+      renderPendingQueueStrip(true);
+    });
+  });
+  strip.querySelectorAll("[data-steer-pop]").forEach((pop) => {
+    pop.addEventListener("click", (e) => e.stopPropagation());
+  });
+  strip.querySelectorAll("[data-qsteer-chk]").forEach((chk) => {
+    chk.addEventListener("change", () => {
+      const qid = chk.dataset.qsteerChk;
+      if (!state.steerPickerChecks[qid]) state.steerPickerChecks[qid] = new Set();
+      if (chk.checked) state.steerPickerChecks[qid].add(chk.value);
+      else state.steerPickerChecks[qid].delete(chk.value);
+    });
+  });
+  strip.querySelectorAll("[data-qsteer-all]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      triggerQueueSteer(btn.dataset.qsteerAll, ["all"]);
+    });
+  });
+  strip.querySelectorAll("[data-qsteer-sel]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const qid = btn.dataset.qsteerSel;
+      const chosen = [...(state.steerPickerChecks[qid] || [])];
+      if (!chosen.length) {
+        showToast("请至少勾选一位要引导的伙伴");
+        return;
       }
+      triggerQueueSteer(qid, chosen);
     });
   });
 }
@@ -1397,6 +1586,20 @@ function buildMessageEl(m) {
 
   if (isUser) {
     const liveTag = m.meta?.live ? `<span class="msg-badge" style="margin-right:6px">语音</span>` : "";
+    const tEngs = m.meta?.is_targeted && Array.isArray(m.meta?.target_engines) ? m.meta.target_engines : [];
+    let targetRowHtml = "";
+    if (tEngs.length) {
+      const chips = tEngs.map((id) => {
+        const am = agentMeta(id);
+        return `<span class="msg-target-chip chip-${am.cls}">${escapeHtml(am.name)}</span>`;
+      }).join("");
+      targetRowHtml = `
+        <div class="msg-target-row" title="仅由标注的伙伴执行本条请求；群内其他伙伴可见该消息作为背景参考，但不会代为执行">
+          <span class="msg-target-label">定向给</span>
+          ${chips}
+          <span class="msg-target-note">其他伙伴仅可见</span>
+        </div>`;
+    }
     const rt = m.meta?.reply_to;
     let quoteChipHtml = "";
     if (rt && rt.msg_id) {
@@ -1409,7 +1612,7 @@ function buildMessageEl(m) {
     }
     row.innerHTML = `
       <div class="msg-col">
-        <div class="msg-bubble">${quoteChipHtml}<div class="msg-content">${liveTag}${contentHtml}</div>${attHtml}</div>
+        <div class="msg-bubble">${targetRowHtml}${quoteChipHtml}<div class="msg-content">${liveTag}${contentHtml}</div>${attHtml}</div>
         <div class="msg-actions">
           <button class="msg-act-btn" data-copy-msg>${SVG.copy}<span>复制</span></button>
           <button class="msg-act-btn" data-reply-msg>${SVG.reply}<span>引用</span></button>
@@ -3957,25 +4160,74 @@ function wireEvents() {
     }
   };
 
-  // Collab mode, Thought share, Cross review, Sound
-  $("select-collab-mode").onchange = async (e) => {
-    if (!state.activeRoomId) return;
-    const val = e.target.value;
-    if (state.activeRoom) {
-      state.activeRoom.collab_mode = val;
-      renderRelayOrderBar();
+  // Self-explaining Collab Mode & Thought Share Popovers, Cross review, Sound
+  const toggleHeaderMenu = (kind) => {
+    const next = state.openHeaderMenu === kind ? null : kind;
+    closeHeaderMenus();
+    state.openSteerPopoverId = null;
+    if (next === "collab") {
+      state.openHeaderMenu = "collab";
+      $("menu-collab-mode")?.classList.remove("hidden");
+      $("select-collab-mode")?.classList.add("open");
+    } else if (next === "thought") {
+      state.openHeaderMenu = "thought";
+      $("menu-thought-share")?.classList.remove("hidden");
+      $("select-thought-share")?.classList.add("open");
     }
-    await api(`/api/rooms/${state.activeRoomId}`, { method: "PATCH", body: JSON.stringify({ collab_mode: val, emit_divider: false }) });
   };
-  const shareSel = $("select-thought-share");
-  if (shareSel) {
-    shareSel.onchange = async (e) => {
-      if (!state.activeRoomId) return;
-      const val = e.target.value;
-      if (state.activeRoom) state.activeRoom.thought_share = val;
+  $("select-collab-mode")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleHeaderMenu("collab");
+  });
+  $("select-thought-share")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleHeaderMenu("thought");
+  });
+  $("menu-collab-mode")?.addEventListener("click", (e) => e.stopPropagation());
+  $("menu-thought-share")?.addEventListener("click", (e) => e.stopPropagation());
+
+  document.querySelectorAll("[data-collab-opt]").forEach((opt) => {
+    opt.addEventListener("click", async () => {
+      const val = opt.dataset.collabOpt;
+      closeHeaderMenus();
+      if (!state.activeRoomId || !val) return;
+      if (state.activeRoom) {
+        state.activeRoom.collab_mode = val;
+        renderHeaderModeControls(state.activeRoom.members.length > 1, val, state.activeRoom.thought_share || "facts");
+        renderRelayOrderBar();
+      }
+      await api(`/api/rooms/${state.activeRoomId}`, { method: "PATCH", body: JSON.stringify({ collab_mode: val, emit_divider: false }) });
+    });
+  });
+  document.querySelectorAll("[data-thought-opt]").forEach((opt) => {
+    opt.addEventListener("click", async () => {
+      const val = opt.dataset.thoughtOpt;
+      closeHeaderMenus();
+      if (!state.activeRoomId || !val) return;
+      if (state.activeRoom) {
+        state.activeRoom.thought_share = val;
+        const mVal = state.activeRoom.collab_mode === "relay" || state.activeRoom.collab_mode === "pipeline" ? "relay" : "natural";
+        renderHeaderModeControls(state.activeRoom.members.length > 1, mVal, val);
+      }
       await api(`/api/rooms/${state.activeRoomId}`, { method: "PATCH", body: JSON.stringify({ thought_share: val, emit_divider: false }) });
-    };
-  }
+    });
+  });
+  document.addEventListener("click", () => {
+    if (state.openHeaderMenu) closeHeaderMenus();
+    if (state.openSteerPopoverId) {
+      state.openSteerPopoverId = null;
+      renderPendingQueueStrip(true);
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (state.openHeaderMenu) closeHeaderMenus();
+      if (state.openSteerPopoverId) {
+        state.openSteerPopoverId = null;
+        renderPendingQueueStrip(true);
+      }
+    }
+  });
   $("btn-cross-review").onclick = () => {
     if (state.activeRoomId) api(`/api/rooms/${state.activeRoomId}/cross-review`, { method: "POST" });
   };

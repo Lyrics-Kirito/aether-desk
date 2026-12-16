@@ -723,16 +723,20 @@ async def api_send_message(room_id: str, req: SendMessageRequest) -> dict[str, A
 
 
 class UpdateQueueItemRequest(BaseModel):
-    content: str
+    content: str | None = None
+    editing: bool | None = None
 
 
 class SteerQueueItemRequest(BaseModel):
-    engine: str = "codex"
+    engine: str | None = None
+    engines: list[str] | None = None
 
 
 @app.patch("/api/rooms/{room_id}/queue/{item_id}")
 async def api_update_queue_item(room_id: str, item_id: str, req: UpdateQueueItemRequest) -> dict[str, Any]:
-    item = await coordinator.update_queue_item(room_id, item_id, req.content)
+    item = await coordinator.update_queue_item(
+        room_id, item_id, req.content, editing=req.editing
+    )
     if not item:
         raise HTTPException(404, "Queue item not found")
     return {"ok": True, "item": item}
@@ -750,8 +754,9 @@ async def api_delete_queue_item(room_id: str, item_id: str) -> dict[str, Any]:
 async def api_steer_queue_item(
     room_id: str, item_id: str, req: SteerQueueItemRequest | None = None
 ) -> dict[str, Any]:
-    eng = (req.engine or "codex").strip() if req else "codex"
-    res = await coordinator.steer_queue_item(room_id, item_id, eng)
+    eng = (req.engine or "").strip() or None if req else None
+    engs = list(req.engines) if (req and req.engines) else None
+    res = await coordinator.steer_queue_item(room_id, item_id, engine=eng, engines=engs)
     if not res.get("ok"):
         raise HTTPException(400, res.get("error") or "无法立即引导该排队消息")
     return res
