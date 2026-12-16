@@ -12,7 +12,7 @@
 
 **让 Codex、Antigravity、Claude Code、Muse、DeepSeek Harness 与豆包坐在同一个群聊里——共享上下文、自主分工、交叉核验、多账号原生隔离无感接力、实时多人语音协作。**
 
-[立即下载 v1.5.1 安装包](https://github.com/Lyrics-Kirito/aether-desk/releases/latest) · [实机界面预览](#实机界面一览) · [WSL 2 原生多号隔离](#2-多账号池wsl-2-原生隔离与多维额度智能切换) · [核心能力矩阵](#多维度核心能力全景) · [系统架构](#系统架构) · [新电脑兼容速查](#安装与上手) · [版本演进](CHANGELOG.md)
+[立即下载 v1.6.0 安装包](https://github.com/Lyrics-Kirito/aether-desk/releases/latest) · [实机界面预览](#实机界面一览) · [六大引擎多账号隔离](#2-多账号池wsl-2-原生隔离与多维额度智能切换) · [核心能力矩阵](#多维度核心能力全景) · [系统架构](#系统架构) · [新电脑兼容速查](#安装与上手) · [版本演进](CHANGELOG.md)
 
 </div>
 
@@ -36,8 +36,8 @@
   <img src="docs/screenshots/dark-workspace.png" alt="星屿 · Aether 暗夜模式与代码接力" width="100%" />
 </p>
 
-### 3. 多账号池、WSL 2 官方原生多号隔离与多维额度智能切换
-> 支持 **Codex 独立 `CODEX_HOME` 多账号文件隔离** 与 **Antigravity WSL 2 官方原生多号沙盒隔离**（无限官方 Pro/Ultra 账号永久常驻、免反代、零干扰本机桌面版），并同时保留 **官方 API Key** 与 **Sub2API / 第三方中转** 接入；独立判定 **5 小时短周期（兼容 Pro 与无 5h 限额的 Ultra）**、**周额度** 与 **API 余额**，支持自定义 **`★ 主账号`**、统一整页顺滑滚动、加载动效与退出/删除自动滚屏二次确认。
+### 3. 全六大引擎统一多账号池、实时进度 CLI 安装与无感切换
+> **全部 6 位智能体均已接入统一多账号管理池**：Codex（`CODEX_HOME` 文件隔离）、Claude Code（`CLAUDE_CONFIG_DIR` 独立目录隔离）、Muse（`XDG_CONFIG_HOME / MUSE_AUTH_PATH` 独立隔离）、DeepSeek Harness（自动实测官方 `/user/balance` 人民币/美元余额）与豆包（独立方舟接入点池）**全部在 Windows 原生零 WSL 2 多号常驻**；Antigravity 则通过内置 **WSL 2 官方原生沙盒**实现无限多 Pro/Ultra 账号零干扰桌面版隔离。四大官方 OAuth CLI（Antigravity / Codex / Claude Code / Muse）均支持**弹窗内一键安装/更新，实时显示文件总大小（MB）、进度条、下载速度与剩余时间（ETA）**；全引擎统一支持 5h/周额度与 API 余额多维自动切换、`★ 主账号` 置顶优先、切号不停工自动续跑与退出/删除二次确认。
 
 <p align="center">
   <img src="docs/screenshots/account-pool.png" alt="多账号池与多维额度智能切换弹窗" width="100%" />
@@ -92,10 +92,13 @@
     - **免防火墙多路复用代理桥（`WslProxyBridge`）**：单进程二进制复用通道，自动读取 Windows 系统代理（Clash / v2rayN 等）并透明桥接进 WSL，**免改 Windows 防火墙、免管理员权限、免改 `.wslconfig`、免开 TUN/Allow-LAN**；
     - **无缝跨盘读写工作区**：自动双向映射 Windows 路径与 `/mnt/<drive>/...`，直接无障碍读写本机中文路径工作区与附件；
     - **跨设备一键引导**：已有 WSL 2 的电脑点击「一键初始化隔离环境」全自动完成；未启用 WSL 2 的新电脑内置「一键启用 WSL 2」官方 UAC 引导（也可完全不开 WSL 2，不影响其余功能）；彻底卸载清除数据时自动注销沙盒无残留。
-- **全引擎多模式并列兼容**：
-  1. **Codex 主号 & 辅号**：全部支持 **ChatGPT 账号登录（`-c cli_auth_credentials_store="file"` + 独立 `CODEX_HOME`，100% 纯文件隔离零干扰 Codex 桌面版）**、**OpenAI API Key**、**Sub2API / 兼容中转**；
-  2. **Antigravity 主号 & 辅号**：主号直连本机 Windows 官方登录（或切换中转）；辅号专注提供 **🔒 独立登录 (WSL2)**、**官方 Gemini API Key (BYOK)** 与 **Sub2API / 第三方兼容中转**（自动隔离未配置辅号，绝不误读桌面版凭据）；
-  3. **兼容中转网关**：统一支持 `OpenAI 兼容`、`Gemini 原生`、`Anthropic 协议`、自定义覆盖模型、一键「测试连通」与毫秒级零重启流式接管。
+- **全六大引擎统一多账号隔离方案（无需千篇一律装 WSL 2）**：
+  1. **Codex（Windows 原生）**：每个槽位独立 `CODEX_HOME` + `-c cli_auth_credentials_store="file"` 纯文件隔离，支持 ChatGPT 账号 / OpenAI API Key / Sub2API 中转，零干扰 Codex 桌面端；
+  2. **Claude Code（Windows 原生）**：每个辅号槽位独立 `CLAUDE_CONFIG_DIR` 目录隔离（无需 WSL 2），支持多 Claude Pro/Max 账号同时在线、Anthropic API Key 与 Sub2API 中转；
+  3. **Muse（Windows 原生）**：每个辅号槽位独立 `XDG_CONFIG_HOME` + `MUSE_AUTH_PATH` 隔离（无需 WSL 2），支持多 Meta 官方账号同时在线、Meta Model API Key 与 Sub2API 中转，并自动探测 `muse usage` 配额；
+  4. **DeepSeek Harness & 豆包（Windows 原生）**：多组官方 API Key（DeepSeek 自动直连实测 `/user/balance` 人民币/美元实时余额，豆包每槽支持独立方舟 `ep-...` 接入点）+ Sub2API / 兼容中转池，低于余额下限或遇 402/429 自动无缝切换；
+  5. **Antigravity（内置 WSL 2 沙盒）**：仅 Antigravity 因官方 Windows `agy.exe` 硬编码共享全局凭据管理器而采用内置 WSL 2 沙盒实现无限官方 Pro/Ultra 多号零干扰常驻，主号直连桌面版，辅号同时保留 BYOK Gemini API Key 与 Sub2API 中转；
+  6. **四大官方 CLI 弹窗内一键安装（实时大小 / 进度条 / 网速 / ETA）**：当本机未检测到 `agy.exe`、`codex.exe`、`claude.exe` 或 `Muse Code CLI` 时，直接在弹窗顶部一键下载官方校验包（支持取消、SHA-256/512 校验与随时更新重装），全程实时展示已下载/总大小（MB）、百分比进度条、实时网速与预计剩余时间，装完自动拉起官方登录。
 - **三维度独立阈值监控（自动适配 Pro 与 Ultra 差异）**：
   - **5 小时 / 短周期额度下限**（默认 `10%`）：对 Pro / Plus 等含短周期限额的订阅自动生效；对无 5h 限额的 **Ultra / Team** 订阅自动跳过、只判定周额度，绝不误切；
   - **周额度 / 长周期额度下限**（默认 `10%`）：覆盖全部含周/长周期配额的订阅账号；

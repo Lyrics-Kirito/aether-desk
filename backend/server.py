@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from .account_pool import SUPPORTED_ENGINES, AccountPoolManager
+from .account_pool import EXTRA_POOL_ENGINES, SUPPORTED_ENGINES, AccountPoolManager
 from .agy_adapter import AntigravityAdapter
 from .attachments import (
     inspect_local_path,
@@ -22,6 +22,7 @@ from .attachments import (
     reveal_in_explorer,
     save_uploaded_bytes,
 )
+from .cli_installer import INSTALLABLE_CLI_ENGINES, CliInstallerManager
 from .codex_adapter import CodexAdapter
 from .coordinator import Coordinator
 from .extra_engines import EXTRA_SPECS, ExtraEngineManager
@@ -94,11 +95,46 @@ class ConnectionHub:
 
 hub = ConnectionHub()
 extra_engines.set_event_broadcast(hub.broadcast)
-account_pool = AccountPoolManager(store, agy, codex, hub.broadcast)
+account_pool = AccountPoolManager(store, agy, codex, hub.broadcast, extra=extra_engines)
 coordinator = Coordinator(
     store, codex, agy, hub.broadcast, extra=extra_engines, account_pool=account_pool
 )
 updater = AutoUpdater(store, hub.broadcast)
+
+
+async def _before_cli_replace(engine: str) -> None:
+    if engine == "antigravity":
+        await agy.stop()
+    elif engine == "codex":
+        await codex.stop()
+
+
+async def _after_cli_installed(engine: str, cli_exe: str, auto_login: bool, profile_id: str) -> None:
+    if engine == "antigravity":
+        await agy.restart()
+    elif engine == "codex":
+        await codex.restart()
+    elif engine in ("claude", "muse"):
+        extra_engines.save_config(engine, {"cli_path": cli_exe, "native_detached": False})
+        extra_engines._native_auth_cache.pop(engine, None)
+    if auto_login:
+        try:
+            pid = profile_id or "default"
+            if engine == "antigravity" and pid != "default":
+                pid = "default"
+            await account_pool.start_profile_login(engine, pid)
+        except Exception:
+            pass
+    await account_pool.probe_profile(engine, profile_id or "default", save=True)
+    await account_pool._broadcast_pool(engine)
+    await hub.broadcast({"type": "engine_auth_updated", "engine": engine})
+
+
+cli_installer = CliInstallerManager(
+    hub.broadcast,
+    on_before_replace=_before_cli_replace,
+    on_installed=_after_cli_installed,
+)
 
 
 @app.on_event("startup")
@@ -125,8 +161,7 @@ async def _warmup() -> None:
         return_exceptions=True,
     )
     await asyncio.gather(
-        account_pool.refresh_all_profiles("antigravity"),
-        account_pool.refresh_all_profiles("codex"),
+        *(account_pool.refresh_all_profiles(eng) for eng in SUPPORTED_ENGINES),
         return_exceptions=True,
     )
 
@@ -169,6 +204,7 @@ async def engines_status(refresh: bool = False) -> dict[str, Any]:
         "antigravity": a_stat,
         **extras,
         "account_pools": account_pool.get_all_pools_view(),
+        "cli_installers": cli_installer.get_all_states(),
         "pending_approvals": coordinator.list_pending_approvals(),
     }
 
@@ -399,11 +435,21 @@ async def login_account_profile(engine: str, profile_id: str, req: ProfileLoginR
                 model=req.model or "",
             )
         if req.mode == "api_key":
+            if engine in EXTRA_POOL_ENGINES:
+                return await account_pool.login_extra_profile_api_key(
+                    engine,
+                    profile_id,
+                    api_key=req.api_key or "",
+                    base_url=req.base_url or "",
+                    protocol=req.protocol or "",
+                    model=req.model or "",
+                )
             if not (req.api_key or "").strip():
                 raise ValueError("请输入有效的 API Key")
             if engine == "antigravity":
                 return await account_pool.login_agy_profile_api_key(profile_id, req.api_key or "")
-            return await account_pool.login_codex_profile_api_key(profile_id, req.api_key or "")
+            if engine == "codex":
+                return await account_pool.login_codex_profile_api_key(profile_id, req.api_key or "")
         if req.mode == "wsl_oauth" and engine == "antigravity":
             return await account_pool.start_agy_wsl_login(profile_id)
         if req.mode == "follow_desktop" and engine == "antigravity" and profile_id == "default":
@@ -417,13 +463,48 @@ async def login_account_profile(engine: str, profile_id: str, req: ProfileLoginR
 async def test_account_profile_gateway(engine: str, profile_id: str, req: ProfileLoginRequest) -> dict[str, Any]:
     if engine not in SUPPORTED_ENGINES:
         raise HTTPException(404, f"Unsupported engine: {engine}")
-    return await account_pool.test_gateway_profile(
+    return await account_pool.test_profile_connection(
         engine,
         profile_id,
+        mode=req.mode or "gateway",
         base_url=req.base_url or "",
         api_key=req.api_key or "",
-        protocol=req.protocol or "openai",
+        protocol=req.protocol or "",
+        model=req.model or "",
     )
+
+
+# ---------- Unified Official CLI Installer (Byte-Level Progress / Size / Speed / ETA) ----------
+
+class CliInstallRequest(BaseModel):
+    auto_login: bool = True
+    profile_id: str = "default"
+
+
+@app.get("/api/cli/install/state")
+async def get_cli_install_states() -> dict[str, Any]:
+    return {"installers": cli_installer.get_all_states()}
+
+
+@app.post("/api/cli/install/{engine}")
+async def start_cli_install(engine: str, req: CliInstallRequest | None = None) -> dict[str, Any]:
+    if engine not in INSTALLABLE_CLI_ENGINES:
+        raise HTTPException(404, f"Unsupported CLI installer engine: {engine}")
+    try:
+        return await cli_installer.start_install(
+            engine,
+            auto_login=req.auto_login if req else True,
+            profile_id=(req.profile_id if req else "default") or "default",
+        )
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/cli/install/{engine}/cancel")
+async def cancel_cli_install(engine: str) -> dict[str, Any]:
+    if engine not in INSTALLABLE_CLI_ENGINES:
+        raise HTTPException(404, f"Unsupported CLI installer engine: {engine}")
+    return await cli_installer.cancel_install(engine)
 
 
 @app.post("/api/accounts/{engine}/profiles/{profile_id}/logout")

@@ -29,6 +29,7 @@ import httpx
 from .agy_adapter import AntigravityAdapter, find_agy_exe
 from .attachments import format_attachments_for_prompt
 from .codex_adapter import CodexAdapter, _get_windows_proxy_env, find_codex_exe
+from .extra_engines import EXTRA_SPECS, ExtraEngineManager, _find_cli
 from .paths import get_data_dir
 from .store import Store
 from .wsl_agy import WslAgyManager
@@ -36,7 +37,16 @@ from .wsl_agy import WslAgyManager
 BroadcastFn = Callable[[dict[str, Any]], Awaitable[None]]
 
 POOL_SETTING_KEY = "account_pool_v1"
-SUPPORTED_ENGINES = ("antigravity", "codex")
+SUPPORTED_ENGINES = ("antigravity", "codex", "claude", "muse", "deepseek", "doubao")
+EXTRA_POOL_ENGINES = ("claude", "muse", "deepseek", "doubao")
+ENGINE_FRIENDLY_NAMES: dict[str, str] = {
+    "antigravity": "Antigravity",
+    "codex": "Codex",
+    "claude": "Claude Code",
+    "muse": "Muse",
+    "deepseek": "DeepSeek Harness",
+    "doubao": "豆包",
+}
 
 QUOTA_ERROR_RE = re.compile(
     r"(?:402|429|payment[\s_-]?required|resource[_\s-]?exhausted|rate[\s_-]?limit|"
@@ -56,7 +66,9 @@ def is_quota_error_text(text: str) -> bool:
     return bool(text and QUOTA_ERROR_RE.search(text))
 
 
-def _default_engine_state() -> dict[str, Any]:
+def _default_engine_state(engine: str = "codex") -> dict[str, Any]:
+    default_auth = "api_key" if engine in ("deepseek", "doubao") else "oauth"
+    default_cur = "¥" if engine in ("deepseek", "doubao") else "$"
     return {
         "active_id": "default",
         "primary_id": "default",
@@ -70,7 +82,7 @@ def _default_engine_state() -> dict[str, Any]:
                 "id": "default",
                 "label": "主账号（系统默认）",
                 "is_default": True,
-                "auth_type": "oauth",
+                "auth_type": default_auth,
                 "wsl_user": "",
                 "created_at": time.time(),
                 "last_email": "",
@@ -83,7 +95,7 @@ def _default_engine_state() -> dict[str, Any]:
                 "last_group_pcts": {},
                 "last_group_buckets": {},
                 "last_balance": None,
-                "last_balance_currency": "$",
+                "last_balance_currency": default_cur,
                 "last_checked_at": 0.0,
                 "cooldown_until": 0.0,
             }
@@ -92,7 +104,7 @@ def _default_engine_state() -> dict[str, Any]:
 
 
 class AccountPoolManager:
-    """Manages multiple simultaneously signed-in profiles for Antigravity and Codex."""
+    """Manages multiple simultaneously signed-in profiles & seamless auto-failover for ALL 6 agents."""
 
     def __init__(
         self,
@@ -101,42 +113,107 @@ class AccountPoolManager:
         codex: CodexAdapter,
         broadcast: BroadcastFn,
         wsl_mgr: WslAgyManager | None = None,
+        extra: ExtraEngineManager | None = None,
     ) -> None:
         self.store = store
         self.agy = agy
         self.codex = codex
+        self.extra = extra
         self.broadcast = broadcast
         self.wsl_mgr = wsl_mgr or WslAgyManager(broadcast)
         self.agy.set_wsl_manager(self.wsl_mgr)
-        self._locks: dict[str, asyncio.Lock] = {
-            "antigravity": asyncio.Lock(),
-            "codex": asyncio.Lock(),
-        }
+        self._locks: dict[str, asyncio.Lock] = {eng: asyncio.Lock() for eng in SUPPORTED_ENGINES}
         self._post_refresh_ts: dict[str, float] = {}
         self._bg_refresh_ts: dict[str, float] = {}
         self._last_switch_info: dict[str, dict[str, Any]] = {}
         self._login_watchers: dict[str, asyncio.Task[None]] = {}
         self._state: dict[str, dict[str, Any]] = self._load_state()
-        # Apply persisted active profiles to adapters right away before startup warmup
-        self._sync_adapter_profile_config("antigravity")
-        self._sync_adapter_profile_config("codex")
+        # Apply persisted active profiles to all adapters right away before startup warmup
+        for eng in SUPPORTED_ENGINES:
+            self._sync_adapter_profile_config(eng)
 
     # ---------- Persistence & Profile Paths ----------
+
+    def _migrate_legacy_extra_engine(self, engine: str) -> dict[str, Any]:
+        """One-time lossless migration from single-account `engine_cfg_{engine}` into pool 'default' slot."""
+        st = _default_engine_state(engine)
+        saved = self.store.get_setting(f"engine_cfg_{engine}", {}) or {}
+        if not isinstance(saved, dict) or not saved:
+            return st
+        spec = EXTRA_SPECS.get(engine, {})
+        prof = st["profiles"][0]
+        mode = str(saved.get("auth_mode") or "unconfigured")
+        key = str(saved.get("api_key") or "").strip()
+        base = str(saved.get("base_url") or spec.get("default_base_url") or "").strip()
+        proto = str(saved.get("protocol") or spec.get("protocol") or "openai").strip()
+        model = str(saved.get("model") or "").strip()
+        custom_models = list(saved.get("custom_models") or [])
+
+        if mode == "gateway" and key and base:
+            gf = self._gateway_file(engine, "default")
+            gf.write_text(
+                json.dumps(
+                    {"base_url": base, "api_key": key, "protocol": proto, "model": model},
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            host = (urlparse(base).netloc or base).strip()
+            masked = f"{key[:5]}...{key[-4:]}" if len(key) > 10 else "已配密钥"
+            prof["auth_type"] = "gateway"
+            prof["last_signed_in"] = True
+            prof["last_email"] = f"{host} ({masked})"
+            prof["last_plan"] = f"Sub2API / 中转 ({proto.upper()})" + (f" · {model}" if model else "")
+        elif mode == "api_key" and key:
+            af = self._api_config_file(engine, "default")
+            af.write_text(
+                json.dumps(
+                    {
+                        "base_url": base or spec.get("default_base_url", ""),
+                        "api_key": key,
+                        "protocol": proto,
+                        "model": model,
+                        "custom_models": custom_models,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            host = (urlparse(base).netloc or base).strip()
+            masked = f"{key[:5]}...{key[-4:]}" if len(key) > 10 else "已配密钥"
+            prof["auth_type"] = "api_key"
+            prof["last_signed_in"] = True
+            prof["last_email"] = f"{host} ({masked})" if host else f"API Key ({masked})"
+            prof["last_plan"] = f"{ENGINE_FRIENDLY_NAMES.get(engine, engine)} 官方 API" + (f" · {model}" if model else "")
+        elif mode == "cli" and engine in ("claude", "muse"):
+            prof["auth_type"] = "oauth"
+            prof["last_signed_in"] = bool(saved.get("last_native_logged_in", True))
+            prof["last_plan"] = f"{spec.get('account_label') or '官方账号'}"
+        return st
 
     def _load_state(self) -> dict[str, dict[str, Any]]:
         raw = self.store.get_setting(POOL_SETTING_KEY)
         state: dict[str, dict[str, Any]] = {}
+        migrated_any = False
         for eng in SUPPORTED_ENGINES:
             eng_raw = raw.get(eng) if isinstance(raw, dict) else None
             if not isinstance(eng_raw, dict):
-                state[eng] = _default_engine_state()
+                if eng in EXTRA_POOL_ENGINES:
+                    state[eng] = self._migrate_legacy_extra_engine(eng)
+                    migrated_any = True
+                else:
+                    state[eng] = _default_engine_state(eng)
                 continue
             profs = eng_raw.get("profiles")
             if not isinstance(profs, list) or not profs:
-                profs = _default_engine_state()["profiles"]
+                profs = _default_engine_state(eng)["profiles"]
             # Ensure default profile always exists at index 0
             if not any(isinstance(p, dict) and p.get("id") == "default" for p in profs):
-                profs.insert(0, _default_engine_state()["profiles"][0])
+                profs.insert(0, _default_engine_state(eng)["profiles"][0])
+            default_auth = "api_key" if eng in ("deepseek", "doubao") else "oauth"
+            default_cur = "¥" if eng in ("deepseek", "doubao") else "$"
             clean_profs: list[dict[str, Any]] = []
             for p in profs:
                 if not isinstance(p, dict) or not p.get("id"):
@@ -146,7 +223,7 @@ class AccountPoolManager:
                         "id": str(p["id"]),
                         "label": str(p.get("label") or ("主账号（系统默认）" if p["id"] == "default" else p["id"])),
                         "is_default": bool(p["id"] == "default"),
-                        "auth_type": str(p.get("auth_type") or "oauth"),
+                        "auth_type": str(p.get("auth_type") or default_auth),
                         "wsl_user": str(p.get("wsl_user") or ""),
                         "created_at": float(p.get("created_at") or time.time()),
                         "last_email": str(p.get("last_email") or ""),
@@ -159,7 +236,7 @@ class AccountPoolManager:
                         "last_group_pcts": dict(p.get("last_group_pcts") or {}),
                         "last_group_buckets": dict(p.get("last_group_buckets") or {}),
                         "last_balance": float(p["last_balance"]) if isinstance(p.get("last_balance"), (int, float)) else None,
-                        "last_balance_currency": str(p.get("last_balance_currency") or "$"),
+                        "last_balance_currency": str(p.get("last_balance_currency") or default_cur),
                         "last_checked_at": float(p.get("last_checked_at") or 0.0),
                         "cooldown_until": float(p.get("cooldown_until") or 0.0),
                     }
@@ -197,6 +274,8 @@ class AccountPoolManager:
                 "api_balance_threshold": round(bal_th, 2),
                 "profiles": clean_profs,
             }
+        if migrated_any:
+            self.store.set_setting(POOL_SETTING_KEY, state)
         return state
 
     def _save_state(self) -> None:
@@ -226,6 +305,23 @@ class AccountPoolManager:
             pass
         return None
 
+    def _api_config_file(self, engine: str, profile_id: str) -> Path:
+        d = get_data_dir() / "profiles" / engine / profile_id
+        d.mkdir(parents=True, exist_ok=True)
+        return d / "api_config.json"
+
+    def _read_api_config(self, engine: str, profile_id: str) -> dict[str, Any] | None:
+        af = get_data_dir() / "profiles" / engine / profile_id / "api_config.json"
+        if not af.is_file():
+            return None
+        try:
+            data = json.loads(af.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and (data.get("api_key") or "").strip():
+                return data
+        except Exception:
+            pass
+        return None
+
     def get_active_gateway_config(self, engine: str) -> dict[str, Any] | None:
         if engine not in SUPPORTED_ENGINES:
             return None
@@ -244,6 +340,11 @@ class AccountPoolManager:
             return bool(re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", host))
         except Exception:
             return False
+
+    @classmethod
+    def _is_domestic_url(cls, url: str) -> bool:
+        low = (url or "").lower()
+        return cls._is_ip_or_local(url) or any(h in low for h in ("api.deepseek.com", "volces.com"))
 
     def _read_agy_byok_key(self, profile_id: str) -> str:
         if profile_id == "default":
@@ -272,6 +373,17 @@ class AccountPoolManager:
             return ov
         if engine == "codex":
             return {"CODEX_HOME": str(pdir)}
+        if engine == "claude":
+            # Officially supported by Claude Code CLI: 100% isolated credentials & config on Windows!
+            return {"CLAUDE_CONFIG_DIR": str(pdir)}
+        if engine == "muse":
+            # Officially supported by Meta Muse Code CLI (`muse-launcher.ps1` / `muse-bin`): 100% isolated on Windows!
+            muse_cfg_dir = pdir / "muse"
+            muse_cfg_dir.mkdir(parents=True, exist_ok=True)
+            return {
+                "XDG_CONFIG_HOME": str(pdir),
+                "MUSE_AUTH_PATH": str(muse_cfg_dir / "auth.json"),
+            }
         return {}
 
     @staticmethod
@@ -300,6 +412,75 @@ class AccountPoolManager:
             self.agy.configure_profile(active_id, overrides, wsl_user=wsl_user)
         elif engine == "codex":
             self.codex.configure_profile(active_id, overrides)
+        elif engine in EXTRA_POOL_ENGINES and self.extra is not None:
+            self.extra.configure_profile(engine, active_id, overrides)
+            p = self._find_profile(engine, active_id)
+            if not p:
+                return
+            spec = EXTRA_SPECS[engine]
+            cur_cfg = self.extra.get_config(engine)
+            atype = p.get("auth_type") or ("api_key" if engine in ("deepseek", "doubao") else "oauth")
+            gw = self._read_gateway_config(engine, active_id) if atype == "gateway" else None
+            apicfg = self._read_api_config(engine, active_id) if atype == "api_key" else None
+
+            if atype == "gateway" and gw:
+                upd: dict[str, Any] = {
+                    "auth_mode": "gateway",
+                    "api_key": gw["api_key"],
+                    "base_url": gw["base_url"],
+                    "protocol": gw.get("protocol") or "openai",
+                    "native_detached": False,
+                }
+                if (gw.get("model") or "").strip():
+                    upd["model"] = str(gw["model"]).strip()
+                self.extra.save_config(engine, upd)
+            elif atype == "api_key" and apicfg:
+                upd = {
+                    "auth_mode": "api_key",
+                    "api_key": apicfg["api_key"],
+                    "base_url": apicfg.get("base_url") or spec["default_base_url"],
+                    "protocol": apicfg.get("protocol") or spec["protocol"],
+                    "native_detached": False,
+                }
+                if (apicfg.get("model") or "").strip():
+                    upd["model"] = str(apicfg["model"]).strip()
+                if apicfg.get("custom_models"):
+                    upd["custom_models"] = list(apicfg["custom_models"])
+                self.extra.save_config(engine, upd)
+            elif engine in ("claude", "muse") and atype == "oauth":
+                cli_exe = _find_cli(spec["cli_candidates"], cur_cfg.get("cli_path", ""), engine=engine)
+                if p.get("last_signed_in") and cli_exe:
+                    self.extra.save_config(
+                        engine,
+                        {
+                            "auth_mode": "cli",
+                            "cli_path": cli_exe,
+                            "api_key": "",
+                            "native_detached": False,
+                            "last_native_logged_in": True,
+                        },
+                    )
+                elif p.get("last_checked_at", 0.0) > 0.0 or not p.get("is_default"):
+                    self.extra.save_config(
+                        engine,
+                        {
+                            "auth_mode": "unconfigured",
+                            "api_key": "",
+                            "native_detached": bool(not p.get("last_signed_in") and p.get("is_default")),
+                            "last_native_logged_in": False,
+                        },
+                    )
+            else:
+                if p.get("last_checked_at", 0.0) > 0.0 or not p.get("is_default") or cur_cfg.get("auth_mode") != "unconfigured":
+                    self.extra.save_config(
+                        engine,
+                        {
+                            "auth_mode": "unconfigured",
+                            "api_key": "",
+                            "native_detached": True,
+                            "last_native_logged_in": False,
+                        },
+                    )
 
     def _find_profile(self, engine: str, profile_id: str) -> dict[str, Any] | None:
         for p in self._state[engine]["profiles"]:
@@ -333,16 +514,24 @@ class AccountPoolManager:
                 has_api_or_gw = True
             in_cooldown = float(p.get("cooldown_until") or 0.0) > now
             gw = self._read_gateway_config(engine, p["id"])
+            apicfg = self._read_api_config(engine, p["id"]) if engine in EXTRA_POOL_ENGINES else None
+            spec = EXTRA_SPECS.get(engine, {})
+            default_auth = "api_key" if engine in ("deepseek", "doubao") else "oauth"
+            default_cur = "¥" if engine in ("deepseek", "doubao") else "$"
             item = {
                 "id": p["id"],
                 "label": p["label"],
                 "is_default": p["is_default"],
                 "is_primary": p["id"] == primary_id,
-                "auth_type": p.get("auth_type") or ("gateway" if gw else "oauth"),
+                "auth_type": p.get("auth_type") or ("gateway" if gw else default_auth),
                 "wsl_user": str(p.get("wsl_user") or ""),
                 "gateway_base_url": str(gw.get("base_url") or "") if gw else "",
-                "gateway_protocol": str(gw.get("protocol") or "openai") if gw else "openai",
+                "gateway_protocol": str(gw.get("protocol") or spec.get("protocol") or "openai") if gw else (spec.get("protocol") or "openai"),
                 "gateway_model": str(gw.get("model") or "") if gw else "",
+                "api_base_url": str(apicfg.get("base_url") or spec.get("default_base_url") or "") if apicfg else str(spec.get("default_base_url") or ""),
+                "api_protocol": str(apicfg.get("protocol") or spec.get("protocol") or "openai") if apicfg else str(spec.get("protocol") or "openai"),
+                "api_model": str(apicfg.get("model") or spec.get("default_model") or "") if apicfg else str(spec.get("default_model") or ""),
+                "has_api_key": bool(apicfg and (apicfg.get("api_key") or "").strip()),
                 "active": p["id"] == active_id,
                 "signed_in": bool(p.get("last_signed_in")),
                 "email": p.get("last_email") or "",
@@ -353,7 +542,7 @@ class AccountPoolManager:
                 "group_pcts": dict(p.get("last_group_pcts") or {}),
                 "group_buckets": dict(p.get("last_group_buckets") or {}),
                 "balance": p.get("last_balance"),
-                "balance_currency": p.get("last_balance_currency") or "$",
+                "balance_currency": p.get("last_balance_currency") or default_cur,
                 "usage": list(p.get("last_usage") or []),
                 "checked_at": float(p.get("last_checked_at") or 0.0),
                 "in_cooldown": in_cooldown,
@@ -451,16 +640,21 @@ class AccountPoolManager:
             raise ValueError(f"Unsupported engine: {engine}")
         st = self._state[engine]
         idx = len(st["profiles"]) + 1
-        clean_label = (label or "").strip()[:40] or (
-            f"Antigravity 辅号 #{idx - 1}" if engine == "antigravity" else f"Codex 辅号 #{idx - 1}"
-        )
+        eng_title = ENGINE_FRIENDLY_NAMES.get(engine, engine)
+        clean_label = (label or "").strip()[:40] or f"{eng_title} 辅号 #{idx - 1}"
         pid = f"p_{uuid.uuid4().hex[:8]}"
         self._profile_dir(engine, pid)  # ensure directory exists
+        default_auth = (
+            "wsl_oauth"
+            if engine == "antigravity"
+            else ("api_key" if engine in ("deepseek", "doubao") else "oauth")
+        )
+        default_cur = "¥" if engine in ("deepseek", "doubao") else "$"
         prof = {
             "id": pid,
             "label": clean_label,
             "is_default": False,
-            "auth_type": "wsl_oauth" if engine == "antigravity" else "oauth",
+            "auth_type": default_auth,
             "wsl_user": "",
             "created_at": time.time(),
             "last_email": "",
@@ -473,7 +667,7 @@ class AccountPoolManager:
             "last_group_pcts": {},
             "last_group_buckets": {},
             "last_balance": None,
-            "last_balance_currency": "$",
+            "last_balance_currency": default_cur,
             "last_checked_at": 0.0,
             "cooldown_until": 0.0,
         }
@@ -730,9 +924,10 @@ class AccountPoolManager:
         if not root:
             return None, "$"
         verify_ssl = not self._is_ip_or_local(root)
+        trust_env = not self._is_domestic_url(root)
         headers = {"Authorization": f"Bearer {api_key.strip()}"}
         try:
-            async with httpx.AsyncClient(timeout=5.0, verify=verify_ssl, trust_env=True) as client:
+            async with httpx.AsyncClient(timeout=5.0, verify=verify_ssl, trust_env=trust_env) as client:
                 # 1. OpenAI / OneAPI / NewAPI / Sub2API standard billing subscription + usage
                 try:
                     sub_r = await client.get(f"{root}/v1/dashboard/billing/subscription", headers=headers)
@@ -793,6 +988,87 @@ class AccountPoolManager:
         except Exception:
             pass
         return None, "$"
+
+    @classmethod
+    def _parse_muse_usage(
+        cls, raw_text: str
+    ) -> tuple[list[dict[str, Any]], dict[str, int], dict[str, dict[str, int | None]], int | None, int | None, int | None, str]:
+        """Parse `muse usage` output for any 5h/weekly remaining percentages and optional account email."""
+        rows: list[dict[str, Any]] = []
+        rem_vals: list[int] = []
+        short_pct: int | None = None
+        weekly_pct: int | None = None
+        email = ""
+        m_em = re.search(r"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})", raw_text or "")
+        if m_em:
+            email = m_em.group(1)
+        for line in (raw_text or "").splitlines():
+            clean = line.strip()
+            if not clean:
+                continue
+            m = PCT_RE.search(clean)
+            if not m:
+                continue
+            raw_pct = float(m.group(1))
+            low = clean.lower()
+            is_used = ("used" in low or "已用" in low) and ("remain" not in low and "left" not in low and "剩余" not in low)
+            pct = max(0, min(100, int(round(100.0 - raw_pct if is_used else raw_pct))))
+            wkind = cls._classify_window_kind(clean)
+            wlabel = "5小时周期" if wkind == "short" else "周/长周期"
+            if wkind == "short":
+                short_pct = pct if short_pct is None else min(short_pct, pct)
+            else:
+                weekly_pct = pct if weekly_pct is None else min(weekly_pct, pct)
+            rem_vals.append(pct)
+            rows.append(
+                {
+                    "group": "Muse",
+                    "window": wlabel,
+                    "window_kind": wkind,
+                    "remaining": f"{pct}%",
+                    "pct": pct,
+                    "resets_at": "",
+                }
+            )
+        min_pct = min(rem_vals) if rem_vals else None
+        gpcts = {"muse": min_pct} if min_pct is not None else {}
+        gbuckets = {"muse": {"short": short_pct, "weekly": weekly_pct}} if rem_vals else {}
+        return rows, gpcts, gbuckets, min_pct, short_pct, weekly_pct, email
+
+    async def _probe_deepseek_balance(self, api_key: str, base_url: str = "") -> tuple[float | None, str]:
+        """Query DeepSeek official `/user/balance` API (direct domestic connection bypassing system proxy)."""
+        root = (base_url or "https://api.deepseek.com").rstrip("/")
+        for suf in ("/v1/chat/completions", "/chat/completions", "/v1"):
+            if root.endswith(suf):
+                root = root[: -len(suf)]
+                break
+        if not root:
+            root = "https://api.deepseek.com"
+        verify_ssl = not self._is_ip_or_local(root)
+        trust_env = not self._is_domestic_url(root)
+        try:
+            async with httpx.AsyncClient(timeout=6.0, verify=verify_ssl, trust_env=trust_env) as client:
+                r = await client.get(
+                    f"{root}/user/balance",
+                    headers={"Authorization": f"Bearer {api_key.strip()}", "Accept": "application/json"},
+                )
+                if r.status_code == 200:
+                    d = r.json()
+                    infos = d.get("balance_infos")
+                    if isinstance(infos, list) and infos:
+                        # Prefer CNY when present, otherwise first entry
+                        chosen = next((x for x in infos if str(x.get("currency") or "").upper() == "CNY"), infos[0])
+                        cur = str(chosen.get("currency") or "CNY").upper()
+                        sym = "¥" if cur == "CNY" else "$"
+                        val = float(chosen.get("total_balance") or 0.0)
+                        if d.get("is_available") is False:
+                            val = 0.0
+                        return round(max(0.0, val), 2), sym
+                    if d.get("is_available") is False:
+                        return 0.0, "¥"
+        except Exception:
+            pass
+        return None, "¥"
 
     async def _probe_codex_rpc_oneshot(
         self, env: dict[str, str], profile_id: str = "default", timeout: float = 10.0
@@ -880,6 +1156,8 @@ class AccountPoolManager:
             if bal is not None and bal > float(self._state[engine].get("api_balance_threshold", 1.0)):
                 p["cooldown_until"] = 0.0
             p["last_checked_at"] = now
+            if engine in EXTRA_POOL_ENGINES and self._state[engine]["active_id"] == profile_id:
+                self._sync_adapter_profile_config(engine)
             if save:
                 self._save_state()
             return p
@@ -1066,6 +1344,175 @@ class AccountPoolManager:
                 p["last_balance"] = None
             p["last_checked_at"] = now
 
+        elif engine in EXTRA_POOL_ENGINES:
+            spec = EXTRA_SPECS[engine]
+            apicfg = self._read_api_config(engine, profile_id)
+            if p.get("auth_type") == "api_key" or engine in ("deepseek", "doubao"):
+                if apicfg and (apicfg.get("api_key") or "").strip():
+                    k = apicfg["api_key"].strip()
+                    base = str(apicfg.get("base_url") or spec["default_base_url"]).strip()
+                    mdl = str(apicfg.get("model") or "").strip()
+                    host = (urlparse(base).netloc or base).strip()
+                    masked = f"{k[:5]}...{k[-4:]}" if len(k) > 10 else "已配密钥"
+                    bal: float | None = None
+                    sym = "¥" if engine in ("deepseek", "doubao") else "$"
+                    if engine == "deepseek" or "api.deepseek.com" in base.lower():
+                        bal, sym = await self._probe_deepseek_balance(k, base)
+                    elif base != spec["default_base_url"]:
+                        bal, sym = await self._probe_gateway_balance(base, k, str(apicfg.get("protocol") or spec["protocol"]))
+                    p["auth_type"] = "api_key"
+                    p["last_signed_in"] = True
+                    p["last_email"] = f"{host} ({masked})" if host else f"API Key ({masked})"
+                    p["last_plan"] = f"{ENGINE_FRIENDLY_NAMES.get(engine, engine)} 官方 API" + (f" · {mdl}" if mdl else "")
+                    p["last_usage"] = []
+                    p["last_group_pcts"] = {}
+                    p["last_group_buckets"] = {}
+                    p["last_min_pct"] = None
+                    p["last_short_pct"] = None
+                    p["last_weekly_pct"] = None
+                    p["last_balance"] = bal
+                    p["last_balance_currency"] = sym
+                    if bal is not None and bal > float(self._state[engine].get("api_balance_threshold", 1.0)):
+                        p["cooldown_until"] = 0.0
+                else:
+                    p["last_signed_in"] = False
+                    p["last_email"] = ""
+                    p["last_plan"] = "待配置（点击「API Key」或「Sub2API / 中转」接入）"
+                    p["last_usage"] = []
+                    p["last_group_pcts"] = {}
+                    p["last_group_buckets"] = {}
+                    p["last_min_pct"] = None
+                    p["last_short_pct"] = None
+                    p["last_weekly_pct"] = None
+                    p["last_balance"] = None
+                p["last_checked_at"] = now
+
+            elif engine == "claude":
+                cli_exe = _find_cli(spec["cli_candidates"], "", engine="claude")
+                pdir = self._profile_dir("claude", profile_id)
+                # Fast-skip cold 11s `claude auth status` on brand-new empty isolated backup folders!
+                empty_backup = False
+                if pdir is not None:
+                    non_meta = [
+                        f for f in pdir.iterdir()
+                        if f.name not in ("gateway.json", "api_config.json")
+                    ]
+                    empty_backup = len(non_meta) == 0
+                if not cli_exe:
+                    p["last_signed_in"] = False
+                    p["last_email"] = ""
+                    p["last_plan"] = "尚未安装 Claude Code CLI（上方可一键安装）"
+                    p["last_usage"] = []
+                    p["last_group_pcts"] = {}
+                    p["last_group_buckets"] = {}
+                    p["last_min_pct"] = None
+                    p["last_short_pct"] = None
+                    p["last_weekly_pct"] = None
+                    p["last_balance"] = None
+                elif empty_backup:
+                    p["last_signed_in"] = False
+                    p["last_email"] = ""
+                    p["last_plan"] = "独立隔离目录（未登录，点击「Claude 官方登录」即可独立授权）"
+                    p["last_usage"] = []
+                    p["last_group_pcts"] = {}
+                    p["last_group_buckets"] = {}
+                    p["last_min_pct"] = None
+                    p["last_short_pct"] = None
+                    p["last_weekly_pct"] = None
+                    p["last_balance"] = None
+                else:
+                    rc, out, _ = await self._run_cmd([cli_exe, "auth", "status"], env=env, timeout=25.0)
+                    signed_in = False
+                    email_val = ""
+                    plan_val = ""
+                    if out:
+                        lb, rb = out.find("{"), out.rfind("}")
+                        if lb >= 0 and rb > lb:
+                            try:
+                                d = json.loads(out[lb : rb + 1])
+                                if isinstance(d, dict) and d.get("loggedIn"):
+                                    signed_in = True
+                                    email_val = str(d.get("email") or d.get("accountEmail") or "")
+                                    sub_t = str(d.get("subscriptionType") or d.get("plan") or d.get("authMethod") or "OAuth")
+                                    iso_tag = " · 独立目录隔离" if profile_id != "default" else ""
+                                    plan_val = f"Claude 官方账号 ({sub_t}){iso_tag}"
+                            except Exception:
+                                pass
+                    p["last_signed_in"] = signed_in
+                    p["last_email"] = email_val or ("Claude OAuth 已登录" if signed_in else "")
+                    p["last_plan"] = plan_val if signed_in else "未登录（点击「Claude 官方登录」授权）"
+                    p["last_usage"] = []
+                    p["last_group_pcts"] = {}
+                    p["last_group_buckets"] = {}
+                    p["last_min_pct"] = None
+                    p["last_short_pct"] = None
+                    p["last_weekly_pct"] = None
+                    p["last_balance"] = None
+                    if signed_in:
+                        p["cooldown_until"] = 0.0
+                p["last_checked_at"] = now
+
+            elif engine == "muse":
+                cli_exe = _find_cli(spec["cli_candidates"], "", engine="muse")
+                pdir = self._profile_dir("muse", profile_id)
+                empty_backup = bool(pdir is not None and not (pdir / "muse" / "auth.json").is_file())
+                if not cli_exe:
+                    p["last_signed_in"] = False
+                    p["last_email"] = ""
+                    p["last_plan"] = "尚未安装 Muse Code CLI（上方可一键安装）"
+                    p["last_usage"] = []
+                    p["last_group_pcts"] = {}
+                    p["last_group_buckets"] = {}
+                    p["last_min_pct"] = None
+                    p["last_short_pct"] = None
+                    p["last_weekly_pct"] = None
+                    p["last_balance"] = None
+                elif empty_backup:
+                    p["last_signed_in"] = False
+                    p["last_email"] = ""
+                    p["last_plan"] = "独立隔离目录（未登录，点击「Meta 官方登录」即可独立授权）"
+                    p["last_usage"] = []
+                    p["last_group_pcts"] = {}
+                    p["last_group_buckets"] = {}
+                    p["last_min_pct"] = None
+                    p["last_short_pct"] = None
+                    p["last_weekly_pct"] = None
+                    p["last_balance"] = None
+                else:
+                    rc, out, err = await self._run_cmd([cli_exe, "usage"], env=env, timeout=12.0)
+                    comb = f"{out}\n{err}".strip()
+                    low = comb.lower()
+                    signed_in = rc == 0 and ("not logged in" not in low) and ("run muse login" not in low)
+                    p["last_signed_in"] = signed_in
+                    if signed_in:
+                        rows, gpcts, gbuckets, min_pct, short_pct, weekly_pct, em = self._parse_muse_usage(comb)
+                        iso_tag = " · 独立目录隔离" if profile_id != "default" else ""
+                        p["last_email"] = em or "Meta 官方账号已登录"
+                        p["last_plan"] = f"Meta Muse 官方账号{iso_tag}"
+                        p["last_usage"] = rows
+                        p["last_group_pcts"] = gpcts
+                        p["last_group_buckets"] = gbuckets
+                        p["last_min_pct"] = min_pct
+                        p["last_short_pct"] = short_pct
+                        p["last_weekly_pct"] = weekly_pct
+                        p["last_balance"] = None
+                        if self._evaluate_profile_health(engine, p)["healthy"]:
+                            p["cooldown_until"] = 0.0
+                    else:
+                        p["last_email"] = ""
+                        p["last_plan"] = "未登录（点击「Meta 官方登录」授权）"
+                        p["last_usage"] = []
+                        p["last_group_pcts"] = {}
+                        p["last_group_buckets"] = {}
+                        p["last_min_pct"] = None
+                        p["last_short_pct"] = None
+                        p["last_weekly_pct"] = None
+                        p["last_balance"] = None
+                p["last_checked_at"] = now
+
+            if self._state[engine]["active_id"] == profile_id:
+                self._sync_adapter_profile_config(engine)
+
         if save:
             self._save_state()
         return p
@@ -1094,12 +1541,15 @@ class AccountPoolManager:
             p = await self.probe_profile(engine, profile_id, save=True)
             await self._broadcast_pool(engine)
             if p and p.get("last_signed_in"):
-                # If this is currently the active profile, restart adapter to pick up fresh credentials
+                # If this is currently the active profile, restart/sync adapter to pick up fresh credentials
                 if self._state[engine]["active_id"] == profile_id:
+                    self._sync_adapter_profile_config(engine)
                     if engine == "antigravity":
                         await self.agy.restart()
-                    else:
+                    elif engine == "codex":
                         await self.codex.restart()
+                    elif engine in EXTRA_POOL_ENGINES:
+                        await self.broadcast({"type": "engine_auth_updated", "engine": engine})
                 await self.broadcast(
                     {
                         "type": "account_login_completed",
@@ -1258,7 +1708,8 @@ class AccountPoolManager:
         if not p:
             raise ValueError("未找到对应账号槽位")
         clean_base = (base_url or "").strip().rstrip("/")
-        clean_key = (api_key or "").strip()
+        saved_gw = self._read_gateway_config(engine, profile_id) or {}
+        clean_key = (api_key or saved_gw.get("api_key") or "").strip()
         if not clean_base or not clean_key:
             raise ValueError("请填写中转网关地址（Base URL）与 API Key")
         if not clean_base.startswith(("http://", "https://")):
@@ -1280,11 +1731,112 @@ class AccountPoolManager:
             ),
             encoding="utf-8",
         )
+        af = get_data_dir() / "profiles" / engine / profile_id / "api_config.json"
+        if af.is_file():
+            af.unlink(missing_ok=True)
         p["auth_type"] = "gateway"
         p["cooldown_until"] = 0.0
         await self.probe_profile(engine, profile_id, save=True)
+        if self._state[engine]["active_id"] == profile_id:
+            self._sync_adapter_profile_config(engine)
+            await self.broadcast({"type": "engine_auth_updated", "engine": engine})
         await self._broadcast_pool(engine)
         return {"ok": True, "pool": self.get_pool_view(engine)}
+
+    async def login_extra_profile_api_key(
+        self,
+        engine: str,
+        profile_id: str,
+        *,
+        api_key: str,
+        base_url: str = "",
+        protocol: str = "",
+        model: str = "",
+    ) -> dict[str, Any]:
+        """Configure an isolated official API Key profile for Claude / Muse / DeepSeek / Doubao."""
+        if engine not in EXTRA_POOL_ENGINES:
+            raise ValueError(f"Unsupported extra engine: {engine}")
+        p = self._find_profile(engine, profile_id)
+        if not p:
+            raise ValueError("未找到对应账号槽位")
+        spec = EXTRA_SPECS[engine]
+        saved_api = self._read_api_config(engine, profile_id) or {}
+        clean_key = (api_key or saved_api.get("api_key") or "").strip()
+        if not clean_key:
+            raise ValueError("请输入有效的 API Key")
+        clean_base = (base_url or spec["default_base_url"]).strip().rstrip("/")
+        if not clean_base.startswith(("http://", "https://")):
+            clean_base = "https://" + clean_base
+        proto = (protocol or spec["protocol"]).strip().lower()
+        if proto not in ("openai", "anthropic"):
+            proto = spec["protocol"]
+        clean_model = (model or "").strip()
+
+        # Smart diagnosis for UUID pasted into DeepSeek official URL
+        is_uuid = bool(re.match(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", clean_key))
+        if "api.deepseek.com" in clean_base.lower() and is_uuid:
+            raise ValueError(
+                "密钥格式不匹配：你填入的是 36 位 UUID（通常是火山方舟/豆包 API Key），"
+                "而 DeepSeek 官方 Key 以 sk- 开头。若使用火山方舟托管 DeepSeek，请将地址改为 https://ark.cn-beijing.volces.com/api/v3。"
+            )
+
+        af = self._api_config_file(engine, profile_id)
+        af.write_text(
+            json.dumps(
+                {
+                    "api_key": clean_key,
+                    "base_url": clean_base,
+                    "protocol": proto,
+                    "model": clean_model,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        gf = get_data_dir() / "profiles" / engine / profile_id / "gateway.json"
+        if gf.is_file():
+            gf.unlink(missing_ok=True)
+        p["auth_type"] = "api_key"
+        p["cooldown_until"] = 0.0
+        await self.probe_profile(engine, profile_id, save=True)
+        if self._state[engine]["active_id"] == profile_id:
+            self._sync_adapter_profile_config(engine)
+            await self.broadcast({"type": "engine_auth_updated", "engine": engine})
+        await self._broadcast_pool(engine)
+        return {"ok": True, "pool": self.get_pool_view(engine)}
+
+    async def test_profile_connection(
+        self,
+        engine: str,
+        profile_id: str,
+        *,
+        mode: str = "gateway",
+        base_url: str = "",
+        api_key: str = "",
+        protocol: str = "",
+        model: str = "",
+    ) -> dict[str, Any]:
+        if mode == "api_key" and engine in EXTRA_POOL_ENGINES and self.extra is not None:
+            saved = self._read_api_config(engine, profile_id) or {}
+            spec = EXTRA_SPECS[engine]
+            res = await self.extra.test_connection(
+                engine,
+                {
+                    "api_key": (api_key or saved.get("api_key") or "").strip(),
+                    "base_url": (base_url or saved.get("base_url") or spec["default_base_url"]).strip(),
+                    "model": (model or saved.get("model") or spec["default_model"]).strip(),
+                    "protocol": (protocol or saved.get("protocol") or spec["protocol"]).strip(),
+                },
+            )
+            return {"ok": bool(res.get("ok")), "detail": str(res.get("message") or "")}
+        return await self.test_gateway_profile(
+            engine,
+            profile_id,
+            base_url=base_url,
+            api_key=api_key,
+            protocol=protocol or (EXTRA_SPECS[engine]["protocol"] if engine in EXTRA_SPECS else "openai"),
+        )
 
     async def test_gateway_profile(
         self,
@@ -1523,7 +2075,7 @@ class AccountPoolManager:
         if engine == "codex":
             exe = find_codex_exe()
             if not exe:
-                raise RuntimeError("未在本机找到 codex.exe")
+                raise RuntimeError("未在本机找到 codex.exe，请点击上方「一键安装官方 CLI」按钮完成安装。")
             proc = subprocess.Popen([*self._codex_cmd_prefix(exe, profile_id), "login"], env=env)
             key = f"codex:{profile_id}"
             old = self._login_watchers.get(key)
@@ -1535,6 +2087,46 @@ class AccountPoolManager:
                 "profile_id": profile_id,
                 "message": f"已为「{p['label']}」启动 Codex 独立文件隔离登录（绝不影响 Codex 桌面端），请在浏览器中完成授权。",
             }
+        if engine == "claude":
+            exe = _find_cli(EXTRA_SPECS["claude"]["cli_candidates"], "", engine="claude")
+            if not exe:
+                raise RuntimeError("未在本机找到 claude.exe，请点击上方「一键安装官方 CLI」按钮完成安装。")
+            af = get_data_dir() / "profiles" / "claude" / profile_id / "api_config.json"
+            if af.is_file():
+                af.unlink(missing_ok=True)
+            proc = subprocess.Popen([exe, "auth", "login"], env=env)
+            key = f"claude:{profile_id}"
+            old = self._login_watchers.get(key)
+            if old and not old.done():
+                old.cancel()
+            self._login_watchers[key] = asyncio.create_task(self._watch_login_process("claude", profile_id, proc))
+            iso_note = "（独立 CLAUDE_CONFIG_DIR 目录隔离，不影响本机主号）" if profile_id != "default" else ""
+            return {
+                "ok": True,
+                "profile_id": profile_id,
+                "message": f"已为「{p['label']}」启动 Claude 官方账号 OAuth 登录{iso_note}，请在浏览器中完成授权。",
+            }
+        if engine == "muse":
+            exe = _find_cli(EXTRA_SPECS["muse"]["cli_candidates"], "", engine="muse")
+            if not exe:
+                raise RuntimeError("未在本机找到 Muse Code CLI，请点击上方「一键安装官方 CLI」按钮完成安装。")
+            af = get_data_dir() / "profiles" / "muse" / profile_id / "api_config.json"
+            if af.is_file():
+                af.unlink(missing_ok=True)
+            proc = subprocess.Popen([exe, "login"], env=env)
+            key = f"muse:{profile_id}"
+            old = self._login_watchers.get(key)
+            if old and not old.done():
+                old.cancel()
+            self._login_watchers[key] = asyncio.create_task(self._watch_login_process("muse", profile_id, proc))
+            iso_note = "（独立 XDG_CONFIG_HOME / MUSE_AUTH_PATH 隔离，不影响本机主号）" if profile_id != "default" else ""
+            return {
+                "ok": True,
+                "profile_id": profile_id,
+                "message": f"已为「{p['label']}」启动 Meta 官方账号浏览器登录{iso_note}，请在弹出的窗口与浏览器中完成授权。",
+            }
+        if engine in ("deepseek", "doubao"):
+            raise ValueError(f"{ENGINE_FRIENDLY_NAMES.get(engine, engine)} 暂未开放官方 OAuth 登录，请使用「API Key」或「Sub2API / 中转」接入。")
         raise ValueError(f"Unsupported engine: {engine}")
 
     async def login_codex_profile_api_key(self, profile_id: str, api_key: str) -> dict[str, Any]:
@@ -1570,8 +2162,12 @@ class AccountPoolManager:
         gf = get_data_dir() / "profiles" / engine / profile_id / "gateway.json"
         if gf.is_file():
             gf.unlink(missing_ok=True)
+        af = get_data_dir() / "profiles" / engine / profile_id / "api_config.json"
+        if af.is_file():
+            af.unlink(missing_ok=True)
         was_gateway = p.get("auth_type") == "gateway"
         was_wsl = p.get("auth_type") == "wsl_oauth"
+        was_api = p.get("auth_type") == "api_key"
         env = self._build_env(engine, profile_id)
         if not was_gateway:
             if engine == "antigravity":
@@ -1581,7 +2177,7 @@ class AccountPoolManager:
                         await self.wsl_mgr.run_agy_cli(str(p["wsl_user"]), ["logout"], timeout=14.0)
                     except Exception:
                         pass
-                elif p.get("auth_type") == "api_key" and profile_id != "default":
+                elif was_api and profile_id != "default":
                     pdir = self._profile_dir("antigravity", profile_id)
                     if pdir and (pdir / "byok.json").is_file():
                         (pdir / "byok.json").unlink(missing_ok=True)
@@ -1593,7 +2189,31 @@ class AccountPoolManager:
                 exe = find_codex_exe()
                 if exe:
                     await self._run_cmd([*self._codex_cmd_prefix(exe, profile_id), "logout"], env=env, timeout=12.0)
-        p["auth_type"] = "wsl_oauth" if was_wsl else "oauth"
+            elif engine == "claude" and not was_api:
+                exe = _find_cli(EXTRA_SPECS["claude"]["cli_candidates"], "", engine="claude")
+                if exe:
+                    await self._run_cmd([exe, "auth", "logout"], env=env, timeout=15.0)
+                if profile_id != "default":
+                    pdir = self._profile_dir("claude", profile_id)
+                    if pdir and pdir.is_dir():
+                        for f in list(pdir.iterdir()):
+                            if f.name not in ("gateway.json", "api_config.json"):
+                                try:
+                                    if f.is_dir():
+                                        shutil.rmtree(f, ignore_errors=True)
+                                    else:
+                                        f.unlink(missing_ok=True)
+                                except Exception:
+                                    pass
+            elif engine == "muse" and not was_api:
+                exe = _find_cli(EXTRA_SPECS["muse"]["cli_candidates"], "", engine="muse")
+                if exe:
+                    await self._run_cmd([exe, "logout"], env=env, timeout=12.0)
+                if profile_id != "default":
+                    pdir = self._profile_dir("muse", profile_id)
+                    if pdir and (pdir / "muse" / "auth.json").is_file():
+                        (pdir / "muse" / "auth.json").unlink(missing_ok=True)
+        p["auth_type"] = "wsl_oauth" if was_wsl else ("api_key" if engine in ("deepseek", "doubao") else "oauth")
         p["last_signed_in"] = False
         p["last_email"] = ""
         p["last_plan"] = ""
@@ -1607,12 +2227,14 @@ class AccountPoolManager:
         p["cooldown_until"] = 0.0
         p["last_checked_at"] = time.time()
         self._save_state()
-        if self._state[engine]["active_id"] == profile_id and not was_gateway:
+        if self._state[engine]["active_id"] == profile_id:
             self._sync_adapter_profile_config(engine)
-            if engine == "antigravity":
+            if engine == "antigravity" and not was_gateway:
                 await self.agy.restart()
-            else:
+            elif engine == "codex" and not was_gateway:
                 await self.codex.restart()
+            elif engine in EXTRA_POOL_ENGINES:
+                await self.broadcast({"type": "engine_auth_updated", "engine": engine})
         await self._broadcast_pool(engine)
         return self.get_pool_view(engine)
 
@@ -1656,9 +2278,11 @@ class AccountPoolManager:
                 "reason": reason,
             }
 
-            # Only restart native CLI child process when target uses native OAuth / WSL OAuth / BYOK CLI
-            # (Gateway / Sub2API profiles switch instantaneously in <20ms without restarting CLI!)
-            if target.get("auth_type") != "gateway":
+            # Always sync adapter profile config for extra engines (<5ms, zero process restart!).
+            # For Antigravity & Codex, only restart child process when target uses native/WSL/BYOK CLI.
+            if engine in EXTRA_POOL_ENGINES:
+                self._sync_adapter_profile_config(engine)
+            elif target.get("auth_type") != "gateway":
                 self._sync_adapter_profile_config(engine)
                 if engine == "antigravity":
                     await self.agy.restart()
@@ -1669,6 +2293,8 @@ class AccountPoolManager:
             await self.probe_profile(engine, profile_id, save=True)
             pool = self.get_pool_view(engine)
             await self._broadcast_pool(engine)
+            if engine in EXTRA_POOL_ENGINES:
+                await self.broadcast({"type": "engine_auth_updated", "engine": engine})
             await self.broadcast(
                 {
                     "type": "account_switched",
@@ -1679,6 +2305,8 @@ class AccountPoolManager:
                     "to_label": target["label"],
                     "to_email": target.get("last_email") or "",
                     "to_min_pct": target.get("last_min_pct"),
+                    "to_balance": target.get("last_balance"),
+                    "to_balance_currency": target.get("last_balance_currency") or "$",
                     "reason": reason,
                 }
             )

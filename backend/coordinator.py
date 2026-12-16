@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from .account_pool import AccountPoolManager, is_quota_error_text
+from .account_pool import SUPPORTED_ENGINES, AccountPoolManager, is_quota_error_text
 from .agy_adapter import AntigravityAdapter
 from .codex_adapter import CodexAdapter
 from .extra_engines import EXTRA_SPECS, ExtraEngineManager
@@ -1086,17 +1086,23 @@ class Coordinator:
         await self._set_engine_busy(room_id, engine, True)
 
         active_model = (
-            room["codex_model"] if engine == "codex" else (room["agy_model"] if engine == "antigravity" else "")
+            room["codex_model"]
+            if engine == "codex"
+            else (
+                room["agy_model"]
+                if engine == "antigravity"
+                else (self.extra.get_config(engine).get("model", "") if self.extra and engine in EXTRA_SPECS else "")
+            )
         )
 
-        # Proactive threshold-based seamless account switch BEFORE starting the turn
-        if self.account_pool and engine in ("antigravity", "codex"):
+        # Proactive threshold-based seamless account switch BEFORE starting the turn (ALL 6 agents!)
+        if self.account_pool and engine in SUPPORTED_ENGINES:
             try:
                 pre_sw = await self.account_pool.ensure_healthy_before_turn(engine, active_model)
                 if pre_sw and pre_sw.get("switched"):
                     if engine == "antigravity":
                         self.store.update_room(room_id, agy_session_id=None, agy_last_seen_seq=0)
-                    else:
+                    elif engine == "codex":
                         self.store.update_room(room_id, codex_thread_id=None, codex_last_seen_seq=0)
                     room = self.store.get_room(room_id) or room
                     eng_name = ENGINE_LABELS.get(engine, engine)
@@ -1286,7 +1292,7 @@ class Coordinator:
         final_text = ""
         final_thinking = ""
         tried_profiles: set[str] = set()
-        if self.account_pool and engine in ("antigravity", "codex"):
+        if self.account_pool and engine in SUPPORTED_ENGINES:
             tried_profiles.add(self.account_pool.get_pool_view(engine)["active_id"])
 
         try:
@@ -1407,7 +1413,7 @@ class Coordinator:
                     )
                     is_quota_fail = (
                         self.account_pool is not None
-                        and engine in ("antigravity", "codex")
+                        and engine in SUPPORTED_ENGINES
                         and is_quota_error_text(exc_str)
                     )
 
@@ -1480,7 +1486,7 @@ class Coordinator:
                             )
                         if engine == "antigravity":
                             self.store.update_room(room_id, agy_session_id=None, agy_last_seen_seq=0)
-                        else:
+                        elif engine == "codex":
                             self.store.update_room(room_id, codex_thread_id=None, codex_last_seen_seq=0)
                         room = self.store.get_room(room_id) or room
                         prompt_text, attachments, latest_seq = self._build_incremental_prompt(
@@ -1531,7 +1537,7 @@ class Coordinator:
             live_rec["updated_at"] = time.time()
             self._dismiss_pending_approvals(room_id, engine)
             await self._set_engine_busy(room_id, engine, False)
-            if self.account_pool and engine in ("antigravity", "codex"):
+            if self.account_pool and engine in SUPPORTED_ENGINES:
                 self.account_pool.schedule_post_turn_refresh(engine)
 
         msg = await ensure_msg_created()

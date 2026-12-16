@@ -660,10 +660,13 @@ class CodexAdapter:
             auth_mode = "chatgpt" if (account_info and account_info.get("type") == "chatgpt") else (
                 "api" if provider != "openai" or not acc.get("requiresOpenaiAuth") else "logged_out"
             )
+            win_cli = find_codex_exe()
             return {
                 "engine": "codex",
                 "ready": True,
                 "exe": self._codex_exe,
+                "cli_found": bool(win_cli),
+                "cli_exe": win_cli or "",
                 "profile_id": self._profile_id,
                 "auth_mode": auth_mode,
                 "provider": provider,
@@ -688,10 +691,13 @@ class CodexAdapter:
                 "error": None,
             }
         except Exception as exc:
+            win_cli = find_codex_exe()
             return {
                 "engine": "codex",
                 "ready": False,
                 "exe": self._codex_exe,
+                "cli_found": bool(win_cli),
+                "cli_exe": win_cli or "",
                 "auth_mode": "error",
                 "models": self._cached_models,
                 "error": str(exc),

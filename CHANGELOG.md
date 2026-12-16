@@ -2,6 +2,20 @@
 
 记录「星屿 · Aether」从初始版本到当前版本的完整迭代历程。
 
+## v1.6.0 (2026-12-16)
+- **全六大智能体统一多账号管理池与无缝自动切号（Antigravity · Codex · Claude Code · Muse · DeepSeek · 豆包齐平体验）**：
+  - 点击左侧任意一位伙伴卡片均进入统一的「多账号池与无感切换」弹窗，全员一致支持：**`+ 添加新辅号`**、**`★ 主账号` 置顶优先**、**多维额度/余额阈值自动无缝切换（任务中途遇 402/429 自动续跑不丢进度）**、**手动一键热切**、**在线连通测试**、**改名**与**防误触退出/删除二次确认**；侧边栏六大卡片同步实时展示当前账号名、剩余额度/余额与多账号在线数量；
+  - **按各引擎底层特性采用最优原生隔离方案（仅 Antigravity 需要 WSL 2，其余 5 位全部在 Windows 原生零 WSL 隔离）**：
+    - **Codex**：`CODEX_HOME` + `cli_auth_credentials_store="file"` 原生文件隔离；
+    - **Claude Code**：官方原生 `CLAUDE_CONFIG_DIR` 独立目录隔离（多 Claude Pro/Max 官方账号同时常驻，零干扰主号）；
+    - **Muse**：官方原生 `XDG_CONFIG_HOME` + `MUSE_AUTH_PATH` 独立目录隔离（多 Meta 官方账号同时常驻，支持 `muse usage` 配额探测，且直调 `muse-bin-*.exe` 消除多余启动开销）；
+    - **DeepSeek Harness**：原生多 Key / 网关池，自动国内直连实测官方 `/user/balance`（人民币 ¥ / 美元 $ 实时余额），低于下限或遇 402/429 自动无缝切入高余额备用 Key；
+    - **豆包 (Doubao)**：原生多 Key / 网关池，每个槽位支持独立火山方舟推理接入点（`ep-...`）与 402/429 自动故障切换；
+    - **自动无损迁移**：升级后原有单账号 DeepSeek / 豆包 / Claude / Muse 密钥与网关配置自动无损迁入默认主账号槽位，且修改模型/地址时留空密码框自动保留原密钥。
+- **四大官方 OAuth CLI 弹窗内一键安装与更新（实时显示文件大小、进度条、下载速度与预计剩余时间）**：
+  - 全面覆盖 **Antigravity (`agy.exe`)**、**Codex (`codex.exe`)**、**Claude Code (`claude.exe`)** 与 **Muse (`muse-bin-*.exe` + `muse.cmd`)**；
+  - 新增统一异步流式下载引擎（自动继承 Windows 系统代理，支持 SHA-256 / SHA-512 完整性校验、随时取消下载与防重复点击），彻底告别静默转圈盲等——全程无闪烁丝滑展示 **已下载 MB / 总大小 MB、百分比进度条、实时下载速度（MB/s）与预计剩余时间（ETA）**，并在侧边栏同步实时进度；安装完成后自动配置系统 `PATH` 并拉起官方账号登录。
+
 ## v1.5.1 (2026-12-16)
 - **Muse 与 Claude Code 全面升级为官方账号 OAuth 一键登录 + 本机已登录态自动识别**：
   - **Claude Code**：扩展扫描 Windows 官方多版本安装路径（含 `%LOCALAPPDATA%\Claude-3p\claude-code\*`、`AnthropicClaude` 等），启动时自动调用 `claude auth status` 识别本机已登录的官方 OAuth 订阅账号（直接显示 `账号` 在线、免 API Key）；支持点击拉起 `claude auth login` 官方浏览器账号授权与一键安装；CLI 执行全面升级为 `--output-format stream-json --no-session-persistence` 实时流式输出思维链/工具调用且零污染本机会话历史，底部同步支持 5 档推理强度胶囊。

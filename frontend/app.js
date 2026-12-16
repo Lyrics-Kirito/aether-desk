@@ -117,7 +117,8 @@ const state = {
   activeRoom: null,
   messages: [],
   engines: { codex: null, antigravity: null, claude: null, muse: null, deepseek: null, doubao: null },
-  accountPools: { antigravity: null, codex: null },
+  accountPools: { antigravity: null, codex: null, claude: null, muse: null, deepseek: null, doubao: null },
+  cliInstallers: { antigravity: null, codex: null, claude: null, muse: null },
   engineModalOpen: null,
   wslStatus: null,
   wslPendingLogins: {},
@@ -477,17 +478,41 @@ function handleWsEvent(evt) {
       }
       break;
     case "account_switched": {
-      const name = evt.engine === "antigravity" ? "Antigravity" : "Codex";
-      const pctStr = evt.to_min_pct != null ? `（余 ${evt.to_min_pct}%）` : "";
-      showToast(`⚡ ${name} 已无缝切换至「${evt.to_label || evt.to_id}」${pctStr}`);
+      const name = agentMeta(evt.engine).name;
+      const metricStr = evt.to_min_pct != null
+        ? `（余 ${evt.to_min_pct}%）`
+        : (evt.to_balance != null ? `（余额 ${evt.to_balance_currency || "$"}${Number(evt.to_balance).toFixed(2)}）` : "");
+      showToast(`⚡ ${name} 已无缝切换至「${evt.to_label || evt.to_id}」${metricStr}`);
       loadEngines(false);
       break;
     }
     case "account_login_completed": {
-      const name = evt.engine === "antigravity" ? "Antigravity" : "Codex";
+      const name = agentMeta(evt.engine).name;
       const pctStr = evt.min_pct != null ? ` · 余 ${evt.min_pct}%` : "";
       showToast(`✅ ${name} 账号「${evt.label || evt.profile_id}」登录成功${pctStr}`);
       loadEngines(true);
+      break;
+    }
+    case "cli_install_progress": {
+      const eng = evt.engine;
+      const nextSt = evt.state;
+      if (!eng || !nextSt) break;
+      const prevSt = state.cliInstallers[eng];
+      if (prevSt && typeof nextSt.seq === "number" && typeof prevSt.seq === "number" && nextSt.seq < prevSt.seq) {
+        break;
+      }
+      const prevStage = prevSt?.stage || "idle";
+      state.cliInstallers[eng] = nextSt;
+      renderEngineCards();
+      if (state.engineModalOpen === eng) {
+        renderCliInstallerBanner(eng);
+      }
+      if (nextSt.stage === "done" && prevStage !== "done") {
+        showToast(`✅ ${agentMeta(eng).name} 官方 CLI 安装完成${nextSt.version ? ` (v${nextSt.version})` : ""}！`, 4200);
+        loadEngines(true);
+      } else if (nextSt.stage === "error" && prevStage !== "error") {
+        showToast(`⚠️ ${agentMeta(eng).name} CLI 安装失败：${nextSt.error || "请检查网络"}`, 4800);
+      }
       break;
     }
     case "wsl_sandbox_progress": {
@@ -528,8 +553,18 @@ async function loadEngines(force = false) {
     state.engines.deepseek = data.deepseek || null;
     state.engines.doubao = data.doubao || null;
     if (data.account_pools) {
-      if (data.account_pools.antigravity) state.accountPools.antigravity = data.account_pools.antigravity;
-      if (data.account_pools.codex) state.accountPools.codex = data.account_pools.codex;
+      for (const id of ["antigravity", "codex", "claude", "muse", "deepseek", "doubao"]) {
+        if (data.account_pools[id]) state.accountPools[id] = data.account_pools[id];
+      }
+    }
+    if (data.cli_installers) {
+      for (const id of ["antigravity", "codex", "claude", "muse"]) {
+        const inc = data.cli_installers[id];
+        const cur = state.cliInstallers[id];
+        if (inc && (!cur || (inc.seq || 0) >= (cur.seq || 0))) {
+          state.cliInstallers[id] = inc;
+        }
+      }
     }
     state.pendingApprovals = data.pending_approvals || [];
     if (vcfg) {
@@ -537,6 +572,11 @@ async function loadEngines(force = false) {
       populateLiveVoiceSelectors();
     }
     renderEngineCards();
+    if (state.engineModalOpen && ["antigravity", "codex", "claude", "muse"].includes(state.engineModalOpen)) {
+      const ist = state.cliInstallers[state.engineModalOpen];
+      const running = ist && ["resolving", "downloading", "verifying", "installing"].includes(ist.stage);
+      if (!running) renderCliInstallerBanner(state.engineModalOpen);
+    }
     populateControlOptions();
     syncBottomControls();
     renderPluginsPane();
@@ -546,48 +586,95 @@ async function loadEngines(force = false) {
   }
 }
 
+function _formatCliRunningTag(engine) {
+  const st = state.cliInstallers?.[engine];
+  if (!st || !["resolving", "downloading", "verifying", "installing"].includes(st.stage)) return null;
+  if (st.stage === "downloading") {
+    const pct = Math.round(Number(st.percent || 0));
+    return { pill: `下载 ${pct}%`, meta: `安装 CLI · ${formatBytes(st.downloaded_bytes)}${st.total_bytes ? ` / ${formatBytes(st.total_bytes)}` : ""}` };
+  }
+  if (st.stage === "verifying") return { pill: "校验中", meta: "正在校验官方 CLI 完整性…" };
+  if (st.stage === "installing") return { pill: "安装中", meta: "正在写入官方 CLI 并配置环境…" };
+  return { pill: "获取中", meta: "正在解析官方 CLI 最新版本…" };
+}
+
 function renderEngineCards() {
   const c = state.engines.codex;
   const cPool = state.accountPools.codex;
+  const cInst = _formatCliRunningTag("codex");
   if (c) {
     const pill = $("status-codex");
-    pill.textContent = c.ready ? (c.auth_mode === "chatgpt" ? "账号" : c.auth_mode === "api" ? "已连" : "未登") : "离线";
-    pill.className = `dot-pill ${c.ready ? (c.auth_mode === "logged_out" ? "warn" : "ok") : "err"}`;
-    const cMulti = cPool && cPool.signed_in_count > 1 ? ` · ${cPool.signed_in_count} 账号` : "";
-    const cMetric = cPool && cPool.active_min_pct != null
-      ? ` · 余 ${cPool.active_min_pct}%`
-      : (cPool && cPool.active_balance != null ? ` · 余额 ${cPool.active_balance_currency || "$"}${Number(cPool.active_balance).toFixed(2)}` : "");
-    const cTag = cPool && cPool.total_count > 1 && cPool.active_label ? cPool.active_label : (c.provider || "openai");
-    $("meta-codex").textContent = c.ready ? `${cTag}${cMetric}${cMulti || ` · ${(c.models || []).length} 模型`}` : c.error || "未就绪";
+    if (cInst) {
+      pill.textContent = cInst.pill;
+      pill.className = "dot-pill warn";
+      $("meta-codex").textContent = cInst.meta;
+    } else {
+      pill.textContent = c.ready ? (c.auth_mode === "chatgpt" ? "账号" : c.auth_mode === "api" ? "已连" : "未登") : "离线";
+      pill.className = `dot-pill ${c.ready ? (c.auth_mode === "logged_out" ? "warn" : "ok") : "err"}`;
+      const cMulti = cPool && cPool.signed_in_count > 1 ? ` · ${cPool.signed_in_count} 账号` : "";
+      const cMetric = cPool && cPool.active_min_pct != null
+        ? ` · 余 ${cPool.active_min_pct}%`
+        : (cPool && cPool.active_balance != null ? ` · 余额 ${cPool.active_balance_currency || "$"}${Number(cPool.active_balance).toFixed(2)}` : "");
+      const cTag = cPool && cPool.total_count > 1 && cPool.active_label ? cPool.active_label : (c.provider || "openai");
+      $("meta-codex").textContent = c.ready ? `${cTag}${cMetric}${cMulti || ` · ${(c.models || []).length} 模型`}` : (c.cli_found === false ? "未安装 CLI · 点击一键安装" : (c.error || "未就绪"));
+    }
   }
   const a = state.engines.antigravity;
   const aPool = state.accountPools.antigravity;
+  const aInst = _formatCliRunningTag("antigravity");
   if (a) {
     const pill = $("status-agy");
-    pill.textContent = a.ready ? (a.auth_mode === "google_oauth" ? "已登" : "未登") : "离线";
-    pill.className = `dot-pill ${a.ready ? (a.auth_mode === "google_oauth" ? "ok" : "warn") : "err"}`;
-    const q = (a.usage || [])[0];
-    const aMetric = aPool && aPool.active_min_pct != null
-      ? ` · 余 ${aPool.active_min_pct}%`
-      : (aPool && aPool.active_balance != null
-          ? ` · 余额 ${aPool.active_balance_currency || "$"}${Number(aPool.active_balance).toFixed(2)}`
-          : (q ? ` · 余 ${q.remaining}` : ""));
-    const aMulti = aPool && aPool.signed_in_count > 1 ? ` · ${aPool.signed_in_count} 账号` : "";
-    const aPrefix = aPool && aPool.total_count > 1 && aPool.active_label ? aPool.active_label : `${(a.models || []).length} 模型`;
-    $("meta-agy").textContent = a.ready ? `${aPrefix}${aMetric}${aMulti}` : a.error || "未就绪";
+    if (aInst) {
+      pill.textContent = aInst.pill;
+      pill.className = "dot-pill warn";
+      $("meta-agy").textContent = aInst.meta;
+    } else {
+      pill.textContent = a.ready ? (a.auth_mode === "google_oauth" ? "已登" : "未登") : "离线";
+      pill.className = `dot-pill ${a.ready ? (a.auth_mode === "google_oauth" ? "ok" : "warn") : "err"}`;
+      const q = (a.usage || [])[0];
+      const aMetric = aPool && aPool.active_min_pct != null
+        ? ` · 余 ${aPool.active_min_pct}%`
+        : (aPool && aPool.active_balance != null
+            ? ` · 余额 ${aPool.active_balance_currency || "$"}${Number(aPool.active_balance).toFixed(2)}`
+            : (q ? ` · 余 ${q.remaining}` : ""));
+      const aMulti = aPool && aPool.signed_in_count > 1 ? ` · ${aPool.signed_in_count} 账号` : "";
+      const aPrefix = aPool && aPool.total_count > 1 && aPool.active_label ? aPool.active_label : `${(a.models || []).length} 模型`;
+      $("meta-agy").textContent = a.ready ? `${aPrefix}${aMetric}${aMulti}` : (a.cli_found === false ? "未安装 CLI · 点击一键安装" : (a.error || "未就绪"));
+    }
   }
   for (const id of ["claude", "muse", "deepseek", "doubao"]) {
     const e = state.engines[id];
+    const pool = state.accountPools[id];
+    const inst = _formatCliRunningTag(id);
     const pill = $(`status-${id}`);
     const meta = $(`meta-${id}`);
     if (!e || !pill || !meta) continue;
+    if (inst) {
+      pill.textContent = inst.pill;
+      pill.className = "dot-pill warn";
+      meta.textContent = inst.meta;
+      continue;
+    }
     pill.textContent = e.ready
       ? (e.auth_mode === "cli" ? "账号" : e.auth_mode === "gateway" ? "网关" : "已连")
       : (e.native_logged_in ? "待启" : "未配");
     pill.className = `dot-pill ${e.ready ? "ok" : (e.native_logged_in ? "warn" : "")}`;
+    const multi = pool && pool.signed_in_count > 1 ? ` · ${pool.signed_in_count} 账号` : "";
+    const metric = pool && pool.active_min_pct != null
+      ? ` · 余 ${pool.active_min_pct}%`
+      : (pool && pool.active_balance != null
+          ? ` · 余额 ${pool.active_balance_currency || "¥"}${Number(pool.active_balance).toFixed(2)}`
+          : "");
+    const prefix = pool && pool.total_count > 1 && pool.active_label
+      ? pool.active_label
+      : (e.auth_mode === "cli" ? "官方账号" : (e.default_model || ""));
     meta.textContent = e.ready
-      ? (e.auth_mode === "cli" ? `官方账号 · ${e.default_model || ""}` : `${e.default_model || ""} · 在线`)
-      : (e.native_logged_in ? "已检测到本机账号 · 点击启用" : (e.supports_native_oauth ? "支持官方账号登录 / 网关" : "点击配置 API / 网关"));
+      ? `${prefix}${metric}${multi || (e.auth_mode === "cli" && e.default_model ? ` · ${e.default_model}` : " · 在线")}`
+      : (e.native_logged_in
+          ? "已检测到本机账号 · 点击启用"
+          : (e.supports_native_oauth
+              ? (e.cli_found === false ? "未安装 CLI · 点击一键安装" : "支持多账号官方登录 / 网关")
+              : "支持多 Key / 网关池自动切换"));
   }
 }
 
@@ -2976,9 +3063,306 @@ function renderWslSandboxBanner() {
   }
 }
 
+const ENGINE_POOL_META = {
+  antigravity: {
+    title: "Antigravity 多账号池与无感切换",
+    hasCli: true,
+    hasOauth: true,
+    hasQuotaPct: true,
+    hasWsl: true,
+    cliTitle: "Antigravity 官方 CLI (agy.exe)",
+    cliEstSize: "约 90 MB",
+    oauthTag: "跟随本机桌面端",
+    oauthBtn: "本机 Google 登录",
+    currency: "$",
+    apiPlaceholder: "粘贴 Google AI Studio 的 Gemini API Key (AIza...)",
+    defaultBase: "",
+    defaultProto: "gemini",
+    addPlaceholder: "新辅号备注（如：Pro 辅号 2 / WSL2 独立号 / Sub2API）",
+    isolationSummary: "主号复用本机官方 Google 登录；每个辅号支持 <strong>WSL 2 官方原生独立隔离（无限多 Pro 号永久常驻、零干扰桌面版）/ 官方 API Key / Sub2API 或第三方中转</strong>。",
+    defaultEmptyHint: "本机默认槽位（跟随桌面端，也可点「🔒 独立登录 (WSL2)」彻底锁定隔离）",
+    backupEmptyHint: "点击「🔒 独立登录 (WSL2)」零干扰常驻 Pro 账号；也支持 API Key 或 Sub2API 中转",
+    officialUrl: "https://antigravity.google/",
+  },
+  codex: {
+    title: "Codex 多账号池与无感切换",
+    hasCli: true,
+    hasOauth: true,
+    hasQuotaPct: true,
+    hasWsl: false,
+    cliTitle: "Codex 官方 CLI (codex.exe)",
+    cliEstSize: "约 195 MB",
+    oauthTag: "ChatGPT 账号",
+    oauthBtn: "ChatGPT 登录",
+    currency: "$",
+    apiPlaceholder: "粘贴 OpenAI API Key (sk-...)",
+    defaultBase: "",
+    defaultProto: "openai",
+    addPlaceholder: "新辅号备注（如：ChatGPT 辅号 / Sub2API 中转）",
+    isolationSummary: "主号与每个辅号均支持 <strong>ChatGPT 账号登录（Windows 原生 <code>CODEX_HOME</code> 独立文件隔离，无需 WSL 2、不影响 Codex 桌面端）/ OpenAI API Key / Sub2API 或第三方中转</strong>。",
+    defaultEmptyHint: "本机默认 Codex 配置（支持 ChatGPT 账号 / API Key / Sub2API）",
+    backupEmptyHint: "支持独立 ChatGPT 账号 / OpenAI API Key / Sub2API 中转三种方式",
+    officialUrl: "https://github.com/openai/codex/releases",
+  },
+  claude: {
+    title: "Claude Code 多账号池与无感切换",
+    hasCli: true,
+    hasOauth: true,
+    hasQuotaPct: true,
+    hasWsl: false,
+    cliTitle: "Claude Code 官方 CLI (claude.exe)",
+    cliEstSize: "约 302 MB",
+    oauthTag: "Claude 官方账号",
+    oauthBtn: "Claude 官方登录",
+    currency: "$",
+    apiPlaceholder: "粘贴 Anthropic API Key (sk-ant-...)",
+    defaultBase: "https://api.anthropic.com",
+    defaultProto: "anthropic",
+    addPlaceholder: "新辅号备注（如：Claude Max 辅号 / Anthropic API / Sub2API）",
+    isolationSummary: "原生支持 <strong><code>CLAUDE_CONFIG_DIR</code> 独立目录隔离（无需 WSL 2，多 Pro/Max 账号互不干扰）</strong>，同时支持 Anthropic 官方 API Key 与 Sub2API / 兼容中转池自动无缝切换。",
+    defaultEmptyHint: "主号自动识别本机 Claude 官方 OAuth 登录态，也可绑定 Anthropic API Key 或 Sub2API",
+    backupEmptyHint: "点击「Claude 官方登录」将在独立目录完成 OAuth 授权（零干扰主号），也支持 API Key / 中转",
+    officialUrl: "https://claude.ai/login",
+  },
+  muse: {
+    title: "Muse 多账号池与无感切换",
+    hasCli: true,
+    hasOauth: true,
+    hasQuotaPct: true,
+    hasWsl: false,
+    cliTitle: "Muse Code 官方 CLI (muse)",
+    cliEstSize: "约 393 MB",
+    oauthTag: "Meta 官方账号",
+    oauthBtn: "Meta 官方登录",
+    currency: "$",
+    apiPlaceholder: "粘贴 Meta Model API Key",
+    defaultBase: "https://api.meta.ai/v1",
+    defaultProto: "openai",
+    addPlaceholder: "新辅号备注（如：Meta 辅号 2 / Meta Model API / Sub2API）",
+    isolationSummary: "原生支持 <strong><code>XDG_CONFIG_HOME / MUSE_AUTH_PATH</code> 独立隔离（无需 WSL 2，多 Meta 账号永久常驻）</strong>，同时支持 Meta Model API Key 与 Sub2API / 兼容中转池自动无缝切换。",
+    defaultEmptyHint: "主号支持 Meta 官方浏览器 OAuth 直连（免 API Key）、Meta Model API Key 或 Sub2API 中转",
+    backupEmptyHint: "点击「Meta 官方登录」将在独立目录完成浏览器授权（零干扰主号），也支持 API Key / 中转",
+    officialUrl: "https://dev.meta.ai/",
+  },
+  deepseek: {
+    title: "DeepSeek Harness 多账号池与无感切换",
+    hasCli: false,
+    hasOauth: false,
+    hasQuotaPct: false,
+    hasWsl: false,
+    cliTitle: "",
+    cliEstSize: "",
+    oauthTag: "官方 API Key",
+    oauthBtn: "",
+    currency: "¥",
+    apiPlaceholder: "粘贴 DeepSeek 官方 API Key (sk-...)",
+    defaultBase: "https://api.deepseek.com/v1",
+    defaultProto: "openai",
+    addPlaceholder: "新辅号备注（如：DeepSeek 备用 Key / Sub2API 中转）",
+    isolationSummary: "DeepSeek 官方暂未开放 OAuth；本工作台原生支持<strong>多组官方 API Key（自动实测 <code>/user/balance</code> 人民币/美元余额）+ Sub2API / 兼容中转池</strong>，余额低于下限或遇 402/429 自动无缝切换续跑。",
+    defaultEmptyHint: "点击下方「API Key」粘贴 DeepSeek 官方 sk-... 密钥，或「Sub2API / 中转」接入兼容网关",
+    backupEmptyHint: "可绑定独立 DeepSeek API Key 或 Sub2API 中转作为备用池，余额低时自动切入",
+    officialUrl: "https://platform.deepseek.com/api_keys",
+  },
+  doubao: {
+    title: "豆包 (Doubao) 多账号池与无感切换",
+    hasCli: false,
+    hasOauth: false,
+    hasQuotaPct: false,
+    hasWsl: false,
+    cliTitle: "",
+    cliEstSize: "",
+    oauthTag: "火山方舟 API",
+    oauthBtn: "",
+    currency: "¥",
+    apiPlaceholder: "粘贴火山方舟 API Key",
+    defaultBase: "https://ark.cn-beijing.volces.com/api/v3",
+    defaultProto: "openai",
+    addPlaceholder: "新辅号备注（如：方舟备用 Key / Seed 接入点 / Sub2API）",
+    isolationSummary: "豆包暂未开放 OAuth；本工作台原生支持<strong>多组火山方舟 API Key（每个槽位可独立绑定推理接入点 <code>ep-...</code>）+ Sub2API / 兼容中转池</strong>，遇 402/429 限流或欠费自动无缝切换续跑。",
+    defaultEmptyHint: "点击下方「API Key」填写火山方舟密钥与模型/接入点 ID，或「Sub2API / 中转」接入兼容网关",
+    backupEmptyHint: "可绑定独立火山方舟 API Key / 接入点或 Sub2API 中转作为备用池",
+    officialUrl: "https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey",
+  },
+};
+
+function formatEta(sec) {
+  if (sec == null || !isFinite(sec) || sec <= 0) return "";
+  const s = Math.round(Number(sec));
+  if (s < 60) return `约剩 ${Math.max(1, s)} 秒`;
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return r > 0 ? `约剩 ${m} 分 ${r} 秒` : `约剩 ${m} 分钟`;
+}
+
+async function triggerCliInstall(engine, { autoLogin = true, profileId = "default" } = {}) {
+  try {
+    const res = await api(`/api/cli/install/${engine}`, {
+      method: "POST",
+      body: JSON.stringify({ auto_login: autoLogin, profile_id: profileId }),
+    });
+    if (res.state) state.cliInstallers[engine] = res.state;
+    if (state.engineModalOpen === engine) {
+      renderCliInstallerBanner(engine);
+      scrollIntoModalView($("acc-cli-slot"));
+    }
+    renderEngineCards();
+  } catch (e) {
+    showToast(`启动 CLI 安装失败：${e.message || e}`, 4500);
+  }
+}
+
+function renderCliInstallerBanner(engine) {
+  const box = $("acc-cli-slot");
+  const meta = ENGINE_POOL_META[engine];
+  if (!box || !meta || !meta.hasCli) return;
+
+  const info = state.engines[engine] || {};
+  const cliFound = info.cli_found === true || Boolean(info.cli_exe);
+  const cliExe = info.cli_exe || info.exe || "";
+  const st = state.cliInstallers[engine] || { stage: "idle" };
+  const stage = st.stage || "idle";
+  const isRunning = ["resolving", "downloading", "verifying", "installing"].includes(stage);
+
+  const buildStageBadge = () => {
+    if (stage === "resolving") return "获取官方版本…";
+    if (stage === "downloading") return `下载中 ${Number(st.percent || 0).toFixed(1)}%`;
+    if (stage === "verifying") return "校验完整性…";
+    if (stage === "installing") return "配置安装中…";
+    return "安装中…";
+  };
+  const buildBytesText = () => {
+    if (stage === "resolving") return "正在连接官方分发服务器解析文件大小…";
+    const dl = formatBytes(st.downloaded_bytes || 0);
+    const tot = st.total_bytes ? formatBytes(st.total_bytes) : "获取总大小中…";
+    return `${dl} / ${tot}`;
+  };
+  const buildSpeedText = () => {
+    if (stage === "verifying" || stage === "installing") return "100%";
+    if (stage === "resolving") return "";
+    const parts = [];
+    if (st.speed_bps) parts.push(`${formatBytes(st.speed_bps)}/s`);
+    const eta = formatEta(st.eta_sec);
+    if (eta) parts.push(eta);
+    return parts.join(" · ") || `${Math.round(Number(st.percent || 0))}%`;
+  };
+
+  // Fast flicker-free in-place DOM update while actively downloading / installing!
+  if (isRunning && box.dataset.renderedMode === "running" && $("cli-prog-fill")) {
+    const pct = Math.min(100, Math.max(0, Number(st.percent || 0)));
+    const indet = stage === "resolving" || (stage === "downloading" && !st.total_bytes && !st.downloaded_bytes);
+    const fill = $("cli-prog-fill");
+    fill.classList.toggle("indeterminate", indet);
+    fill.style.width = `${(stage === "verifying" || stage === "installing") ? 100 : pct}%`;
+    const bEl = $("cli-prog-badge");
+    if (bEl) bEl.textContent = buildStageBadge();
+    const dEl = $("cli-prog-desc");
+    if (dEl) dEl.textContent = st.message || `正在下载安装 ${meta.cliTitle}…`;
+    const bytesEl = $("cli-prog-bytes");
+    if (bytesEl) bytesEl.textContent = buildBytesText();
+    const spdEl = $("cli-prog-speed");
+    if (spdEl) spdEl.textContent = buildSpeedText();
+    return;
+  }
+
+  if (isRunning) {
+    const pct = Math.min(100, Math.max(0, Number(st.percent || 0)));
+    const indet = stage === "resolving" || (stage === "downloading" && !st.total_bytes && !st.downloaded_bytes);
+    box.dataset.renderedMode = "running";
+    box.className = "acc-cli-card active-dl";
+    box.innerHTML = `
+      <div class="acc-wsl-head">
+        <div class="acc-wsl-title">
+          <span>⬇️ ${escapeHtml(meta.cliTitle)}</span>
+          <span id="cli-prog-badge" class="acc-badge ready">${escapeHtml(buildStageBadge())}</span>
+        </div>
+        <div class="acc-wsl-actions">
+          <button type="button" id="cli-btn-cancel" class="mini-btn ghost">取消下载</button>
+        </div>
+      </div>
+      <div id="cli-prog-desc" class="muted-text" style="color:var(--text-primary)">${escapeHtml(st.message || `正在下载安装 ${meta.cliTitle}…`)}</div>
+      <div class="update-progress-wrap">
+        <div class="update-progress-track">
+          <div id="cli-prog-fill" class="update-progress-fill ${indet ? "indeterminate" : ""}" style="width:${(stage === "verifying" || stage === "installing") ? 100 : pct}%"></div>
+        </div>
+        <div class="update-progress-meta">
+          <span id="cli-prog-bytes">${escapeHtml(buildBytesText())}</span>
+          <span id="cli-prog-speed">${escapeHtml(buildSpeedText())}</span>
+        </div>
+      </div>
+    `;
+    $("cli-btn-cancel").onclick = async () => {
+      try {
+        const r = await api(`/api/cli/install/${engine}/cancel`, { method: "POST" });
+        if (r.state) state.cliInstallers[engine] = r.state;
+        renderCliInstallerBanner(engine);
+        renderEngineCards();
+      } catch {}
+    };
+    return;
+  }
+
+  if (!cliFound) {
+    box.dataset.renderedMode = "missing";
+    box.className = "acc-cli-card missing";
+    const storeHint = engine === "muse" && info.muse_store_detected
+      ? `<div class="muted-text" style="padding:6px 8px;border-radius:7px;background:var(--agy-soft);color:var(--text-primary);line-height:1.5">
+           💡 检测到本机已安装微软商店版 Muse 桌面端（受 Windows 沙盒隔离，外部软件无法直读其登录态）；点击右侧按钮即可一键安装 Meta 官方 CLI 并用同一 Meta 账号浏览器登录直连。
+         </div>`
+      : "";
+    const errLine = stage === "error" && st.error
+      ? `<div class="muted-text" style="color:#ef4444;line-height:1.45">⚠️ 上次安装失败：${escapeHtml(st.error)}</div>`
+      : "";
+    box.innerHTML = `
+      <div class="acc-wsl-head">
+        <div class="acc-wsl-title">
+          <span>⚡ ${escapeHtml(meta.cliTitle)}</span>
+          <span class="acc-badge warn">未检测到本机 CLI</span>
+        </div>
+        <div class="acc-wsl-actions">
+          <button type="button" id="cli-btn-install" class="mini-btn">⚡ 一键安装并登录（${escapeHtml(meta.cliEstSize)}）</button>
+        </div>
+      </div>
+      <div class="muted-text" style="line-height:1.5">尚未在本机检测到官方 OAuth 运行组件。点击上方按钮直连官方源高速下载并自动配置 PATH（实时显示文件总大小、进度条、下载速度与剩余时间），装完自动拉起官方账号登录。</div>
+      ${storeHint}
+      ${errLine}
+    `;
+    $("cli-btn-install").onclick = () => triggerCliInstall(engine, { autoLogin: true, profileId: "default" });
+    return;
+  }
+
+  // CLI already installed: compact 1-line bar with optional 1-click update / reinstall!
+  box.dataset.renderedMode = "ready";
+  box.className = "acc-cli-card ready";
+  const doneNote = stage === "done" && st.version
+    ? `<span class="acc-badge active">已更新 v${escapeHtml(st.version)}${st.sha_verified ? " · 校验通过" : ""}</span>`
+    : `<span class="acc-badge active">已就绪</span>`;
+  const errLine = stage === "error" && st.error
+    ? `<div class="muted-text" style="color:#ef4444;line-height:1.4">⚠️ 更新失败：${escapeHtml(st.error)}</div>`
+    : "";
+  box.innerHTML = `
+    <div class="acc-wsl-head">
+      <div class="acc-wsl-title" style="min-width:0;flex:1">
+        <span>✓ ${escapeHtml(meta.cliTitle)}</span>
+        ${doneNote}
+        ${cliExe ? `<span class="muted-text" style="font-family:var(--font-mono);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(cliExe)}">${escapeHtml(cliExe)}</span>` : ""}
+      </div>
+      <div class="acc-wsl-actions">
+        <button type="button" id="cli-btn-reinstall" class="mini-btn ghost" title="重新从官方源下载最新版 ${escapeHtml(meta.cliTitle)}（${escapeHtml(meta.cliEstSize)}，实时显示大小与进度）">更新 / 重装 CLI</button>
+      </div>
+    </div>
+    ${errLine}
+  `;
+  $("cli-btn-reinstall").onclick = () => triggerCliInstall(engine, { autoLogin: false, profileId: "default" });
+}
+
 function renderAccountPoolSlot(engine) {
   const slot = $("acc-pool-slot");
   if (!slot) return;
+  const meta = ENGINE_POOL_META[engine] || ENGINE_POOL_META.codex;
+  const info = state.engines[engine] || {};
+  const cliFound = info.cli_found === true || Boolean(info.cli_exe);
+  const isExtra = ["claude", "muse", "deepseek", "doubao"].includes(engine);
   const pool = state.accountPools[engine] || {
     active_id: "default",
     primary_id: "default",
@@ -2992,20 +3376,14 @@ function renderAccountPoolSlot(engine) {
   const shortTh = Number(pool.short_threshold_pct ?? pool.threshold_pct ?? 10);
   const weeklyTh = Number(pool.weekly_threshold_pct ?? pool.threshold_pct ?? 10);
   const balTh = Number(pool.api_balance_threshold ?? 1.0);
+  const curSym = meta.currency || "$";
 
   const policyEl = $("acc-policy-slot");
   if (policyEl) {
-    policyEl.innerHTML = `
-      <div class="acc-policy-top">
-        <label class="update-check-row" style="font-weight:600;color:var(--text-primary)">
-          <input id="acc-auto-switch" type="checkbox" ${pool.auto_switch ? "checked" : ""} />
-          <span>多维额度 / 余额触达下限或限流时自动无缝切换</span>
-        </label>
-        <span class="acc-badge ready">在线 ${pool.signed_in_count || 0} / ${profiles.length}</span>
-      </div>
-      <div class="acc-thresh-grid">
+    const pctRowsHtml = meta.hasQuotaPct
+      ? `
         <div class="acc-thresh-item">
-          <span>5小时 / 短周期下限 <span class="muted-text">(Pro 等含短周期号生效，Ultra 自动跳过)</span></span>
+          <span>5小时 / 短周期下限 <span class="muted-text">(含短周期订阅号生效，无短周期号自动跳过)</span></span>
           <div class="acc-thresh-ctrl">
             ${[5, 10, 15, 20].map((v) => `<button type="button" class="acc-thresh-chip ${shortTh === v ? "active" : ""}" data-short-th="${v}">${v}%</button>`).join("")}
             <input id="acc-short-input" class="acc-thresh-input" type="number" min="0" max="50" value="${shortTh}" />
@@ -3013,23 +3391,34 @@ function renderAccountPoolSlot(engine) {
           </div>
         </div>
         <div class="acc-thresh-item">
-          <span>周额度 / 长周期下限 <span class="muted-text">(Pro / Ultra 等含周额度号生效)</span></span>
+          <span>周额度 / 长周期下限 <span class="muted-text">(Pro / Max / Ultra 等含周额度号生效)</span></span>
           <div class="acc-thresh-ctrl">
             ${[5, 10, 15, 20].map((v) => `<button type="button" class="acc-thresh-chip ${weeklyTh === v ? "active" : ""}" data-weekly-th="${v}">${v}%</button>`).join("")}
             <input id="acc-weekly-input" class="acc-thresh-input" type="number" min="0" max="50" value="${weeklyTh}" />
             <span>%</span>
           </div>
-        </div>
+        </div>`
+      : "";
+    policyEl.innerHTML = `
+      <div class="acc-policy-top">
+        <label class="update-check-row" style="font-weight:600;color:var(--text-primary)">
+          <input id="acc-auto-switch" type="checkbox" ${pool.auto_switch ? "checked" : ""} />
+          <span>${meta.hasQuotaPct ? "多维额度 / 余额触达下限或限流时自动无缝切换" : "API / 中转余额触达下限或遇 402/429 限流时自动无缝切换"}</span>
+        </label>
+        <span class="acc-badge ready">在线 ${pool.signed_in_count || 0} / ${profiles.length}</span>
+      </div>
+      <div class="acc-thresh-grid">
+        ${pctRowsHtml}
         <div class="acc-thresh-item">
-          <span>API / 中转余额下限 <span class="muted-text">(API Key / Sub2API 余额可查询时生效)</span></span>
+          <span>API / 中转余额下限 <span class="muted-text">(${engine === "deepseek" ? "自动实时读取官方 /user/balance 与中转余额" : "API Key / Sub2API 余额可查询时生效"})</span></span>
           <div class="acc-thresh-ctrl">
-            <span>$</span>
+            <span>${escapeHtml(curSym)}</span>
             <input id="acc-bal-input" class="acc-thresh-input" style="width:66px" type="number" min="0" max="10000" step="0.5" value="${balTh}" />
             <button id="acc-thresh-save" type="button" class="mini-btn">保存策略</button>
           </div>
         </div>
       </div>
-      <div class="muted-text">任一维度触达下限或遇 429/402 限流即自动切换至余量最高的已登录账号并续接最近 40 条上下文；余量相同时优先使用 <strong>★ 主账号</strong>（随时支持手动切换）。</div>
+      <div class="muted-text">任一维度触达下限或遇 429/402 限流即自动切换至余量最高的已登录账号并自动续跑当前任务；余量相同时优先使用 <strong>★ 主账号</strong>（随时支持手动切换）。</div>
     `;
     const savePolicy = async (autoSw, sVal, wVal, bVal) => {
       try {
@@ -3047,28 +3436,32 @@ function renderAccountPoolSlot(engine) {
         renderEngineCards();
         showToast(
           res.auto_switch
-            ? `自动切换已开启（5h ≤ ${res.short_threshold_pct}% · 周 ≤ ${res.weekly_threshold_pct}% · 余额 ≤ $${res.api_balance_threshold}）`
+            ? (meta.hasQuotaPct
+                ? `自动切换已开启（5h ≤ ${res.short_threshold_pct}% · 周 ≤ ${res.weekly_threshold_pct}% · 余额 ≤ ${curSym}${res.api_balance_threshold}）`
+                : `自动切换已开启（余额 ≤ ${curSym}${res.api_balance_threshold} 或 402/429 自动切换）`)
             : "已关闭自动切换（仍可随时手动无缝切换）"
         );
       } catch (e) {
-        showToast(`保存策略失败：${e.message || e}`, "err");
+        showToast(`保存策略失败：${e.message || e}`, 4200);
       }
     };
     const readInputs = () => [
       $("acc-auto-switch").checked,
-      Number($("acc-short-input").value || 0),
-      Number($("acc-weekly-input").value || 0),
-      Number($("acc-bal-input").value || 0),
+      Number($("acc-short-input")?.value ?? shortTh),
+      Number($("acc-weekly-input")?.value ?? weeklyTh),
+      Number($("acc-bal-input")?.value ?? 1.0),
     ];
     $("acc-auto-switch").onchange = () => savePolicy(...readInputs());
     policyEl.querySelectorAll("[data-short-th]").forEach((btn) => {
-      btn.onclick = () => savePolicy($("acc-auto-switch").checked, Number(btn.dataset.shortTh), Number($("acc-weekly-input").value || 10), Number($("acc-bal-input").value || 1));
+      btn.onclick = () => savePolicy($("acc-auto-switch").checked, Number(btn.dataset.shortTh), Number($("acc-weekly-input")?.value ?? weeklyTh), Number($("acc-bal-input")?.value ?? 1));
     });
     policyEl.querySelectorAll("[data-weekly-th]").forEach((btn) => {
-      btn.onclick = () => savePolicy($("acc-auto-switch").checked, Number($("acc-short-input").value || 10), Number(btn.dataset.weeklyTh), Number($("acc-bal-input").value || 1));
+      btn.onclick = () => savePolicy($("acc-auto-switch").checked, Number($("acc-short-input")?.value ?? shortTh), Number(btn.dataset.weeklyTh), Number($("acc-bal-input")?.value ?? 1));
     });
     $("acc-thresh-save").onclick = () => savePolicy(...readInputs());
   }
+
+  const isAgy = engine === "antigravity";
 
   slot.innerHTML = profiles.map((p) => {
     const pct = p.min_pct != null ? Number(p.min_pct) : null;
@@ -3083,27 +3476,24 @@ function renderAccountPoolSlot(engine) {
         : p.signed_in
           ? `<span class="acc-badge ready">已登录待命</span>`
           : `<span class="acc-badge">未登录</span>`;
-    const isAgy = engine === "antigravity";
     const isAgyBackup = isAgy && !p.is_default;
     const authTagMap = {
-      oauth: isAgy ? "跟随本机桌面端" : "ChatGPT 账号",
+      oauth: meta.oauthTag,
       wsl_oauth: "WSL2 独立隔离",
-      api_key: "API Key",
+      api_key: "官方 API Key",
       gateway: "Sub2API / 中转",
     };
     const subParts = [];
     if (p.email) subParts.push(p.email);
     if (p.plan) subParts.push(p.plan);
     if (!subParts.length) {
-      subParts.push(
-        p.is_default
-          ? (isAgy ? "本机默认槽位（跟随桌面端，也可点「🔒 独立登录 (WSL2)」彻底锁定隔离）" : "本机默认 Codex 配置（支持账号 / API Key / Sub2API）")
-          : (isAgy ? "点击「🔒 独立登录 (WSL2)」零干扰常驻 Pro 账号；也支持 API Key 或 Sub2API 中转" : "支持独立 ChatGPT 账号 / OpenAI API Key / Sub2API 中转三种方式")
-      );
+      subParts.push(p.is_default ? meta.defaultEmptyHint : meta.backupEmptyHint);
     }
     const balBadge = p.balance != null
-      ? `<span style="${isBalLow ? "color:#ef4444;font-weight:600" : ""}">余额 ${escapeHtml(p.balance_currency || "$")}${Number(p.balance).toFixed(2)}</span>`
-      : (p.auth_type === "gateway" && p.signed_in ? `<span class="muted-text">中转在线（余额接口未公开）</span>` : "");
+      ? `<span style="${isBalLow ? "color:#ef4444;font-weight:600" : ""}">余额 ${escapeHtml(p.balance_currency || curSym)}${Number(p.balance).toFixed(2)}</span>`
+      : ((p.auth_type === "gateway" || (p.auth_type === "api_key" && isExtra)) && p.signed_in
+          ? `<span class="muted-text">${p.auth_type === "gateway" ? "中转在线（余额接口未公开）" : "API 在线（遇 402/429 自动切换）"}</span>`
+          : "");
     const quotaHtml = p.signed_in && (pct != null || (p.usage && p.usage.length) || balBadge)
       ? `
         <div class="acc-quota-bar-wrap">
@@ -3118,20 +3508,72 @@ function renderAccountPoolSlot(engine) {
         </div>
       `
       : "";
-    const gwProto = p.gateway_protocol || "openai";
+    const gwProto = p.gateway_protocol || meta.defaultProto || "openai";
+    const apiProto = p.api_protocol || meta.defaultProto || "openai";
     const pendingWsl = isAgy ? state.wslPendingLogins[p.id] : null;
     const logoutWarn = p.auth_type === "wsl_oauth"
       ? "该槽位运行在独立 WSL 2 沙盒中，退出仅清除该槽位登录态，绝不影响 Windows 桌面版或其他槽位。"
       : (isAgy && p.is_default && p.auth_type === "oauth"
         ? "注意：该槽位与本机 Antigravity 桌面版共享 Windows 凭据，退出会同步登出桌面版！"
         : "退出后将清除该槽位已保存的登录态（不影响其他账号槽位）。");
+
+    // Official OAuth button per engine
+    let oauthBtnHtml = "";
+    if (isAgy) {
+      oauthBtnHtml = `<button type="button" class="mini-btn wsl-accent" data-acc-act="wsl-login" data-pid="${escapeHtml(p.id)}" title="在独立 WSL 2 Linux 沙盒中运行官方 agy 登录，永久常驻、绝不覆盖桌面端">🔒 独立登录 (WSL2)</button>`;
+      if (p.is_default) {
+        if (p.auth_type !== "oauth") {
+          oauthBtnHtml += `<button type="button" class="mini-btn ghost" data-acc-act="follow-desktop" data-pid="${escapeHtml(p.id)}" title="直接切回读取本机 Windows Antigravity 桌面版已有登录态（不弹浏览器、不覆写桌面端）">跟随本机桌面端</button>`;
+        } else if (!p.signed_in) {
+          oauthBtnHtml += `<button type="button" class="mini-btn ghost" data-acc-act="login" data-pid="${escapeHtml(p.id)}" title="${cliFound ? "首次登录本机 Windows Antigravity 官方账号" : "一键安装官方 CLI 并登录"}">${cliFound ? "本机 Google 登录" : "⚡ 安装 CLI 并登录"}</button>`;
+        }
+      }
+    } else if (meta.hasOauth) {
+      const btnText = cliFound ? meta.oauthBtn : `⚡ 安装 CLI 并${meta.oauthBtn}`;
+      const btnTip = cliFound
+        ? (p.is_default
+            ? `启动 ${meta.oauthTag} 浏览器 OAuth 登录`
+            : `在独立隔离目录启动 ${meta.oauthTag} 登录（绝不影响主号）`)
+        : `未检测到本机 CLI，点击一键安装（实时显示大小与进度）并拉起 ${meta.oauthTag} 登录`;
+      oauthBtnHtml = `<button type="button" class="mini-btn ${!p.signed_in ? "wsl-accent" : "ghost"}" data-acc-act="login" data-pid="${escapeHtml(p.id)}" title="${escapeHtml(btnTip)}">${escapeHtml(btnText)}</button>`;
+    }
+
+    const apiKeyBoxHtml = (!isAgy || isAgyBackup)
+      ? (isExtra
+          ? `
+            <div class="acc-gw-box hidden" data-key-box="${escapeHtml(p.id)}">
+              <div class="acc-gw-row">
+                <input class="auth-input" type="text" value="${escapeHtml(p.api_base_url || meta.defaultBase || "")}" data-api-base="${escapeHtml(p.id)}" placeholder="官方 API 地址（如 ${escapeHtml(meta.defaultBase || "https://...")}）" />
+              </div>
+              <div class="acc-gw-row">
+                <input class="auth-input" type="password" data-key-input="${escapeHtml(p.id)}" placeholder="${p.has_api_key ? "留空保持原密钥，或粘贴新 API Key" : escapeHtml(meta.apiPlaceholder)}" />
+              </div>
+              <div class="acc-gw-row">
+                <input class="auth-input" type="text" value="${escapeHtml(p.api_model || "")}" data-api-model="${escapeHtml(p.id)}" placeholder="${engine === "doubao" ? "模型或推理接入点 ID（如 ep-... 或 doubao-seed-1-6-thinking）" : "默认模型 ID（留空沿用当前所选模型）"}" />
+                <select class="header-select" data-api-proto="${escapeHtml(p.id)}" title="API 协议">
+                  <option value="openai" ${apiProto === "openai" ? "selected" : ""}>OpenAI 兼容</option>
+                  <option value="anthropic" ${apiProto === "anthropic" ? "selected" : ""}>Anthropic 协议</option>
+                </select>
+              </div>
+              <div class="acc-gw-row">
+                <button type="button" class="mini-btn ghost" data-acc-act="test-key" data-pid="${escapeHtml(p.id)}">测试连接</button>
+                <button type="button" class="mini-btn" data-acc-act="save-key" data-pid="${escapeHtml(p.id)}">保存并上线</button>
+              </div>
+            </div>`
+          : `
+            <div class="acc-inline-row hidden" data-key-box="${escapeHtml(p.id)}">
+              <input class="auth-input" type="password" data-key-input="${escapeHtml(p.id)}" placeholder="${escapeHtml(meta.apiPlaceholder)}" />
+              <button type="button" class="mini-btn" data-acc-act="save-key" data-pid="${escapeHtml(p.id)}">绑定 Key</button>
+            </div>`)
+      : "";
+
     return `
       <div class="acc-card ${p.active ? "active" : ""}" data-prof-id="${escapeHtml(p.id)}">
         <div class="acc-card-head">
           <div class="acc-card-title">
             <span>${escapeHtml(p.label)}</span>
             ${p.is_primary ? `<span class="acc-badge primary" title="已置顶 · 额度相同时优先使用主账号">★ 主账号</span>` : ""}
-            ${p.signed_in && authTagMap[p.auth_type] ? `<span class="acc-badge">${authTagMap[p.auth_type]}</span>` : ""}
+            ${p.signed_in && authTagMap[p.auth_type] ? `<span class="acc-badge">${escapeHtml(authTagMap[p.auth_type])}</span>` : ""}
           </div>
           ${statusBadge}
         </div>
@@ -3140,17 +3582,8 @@ function renderAccountPoolSlot(engine) {
         <div class="acc-card-actions">
           ${!p.active && p.signed_in ? `<button type="button" class="mini-btn" data-acc-act="switch" data-pid="${escapeHtml(p.id)}">⚡ 立即无缝切换</button>` : ""}
           ${!p.is_primary ? `<button type="button" class="mini-btn ghost" data-acc-act="set-primary" data-pid="${escapeHtml(p.id)}" title="设为主账号并自动置顶（余量相同时优先使用）">★ 设为主账号</button>` : ""}
-          ${isAgy ? `<button type="button" class="mini-btn wsl-accent" data-acc-act="wsl-login" data-pid="${escapeHtml(p.id)}" title="在独立 WSL 2 Linux 沙盒中运行官方 agy 登录，永久常驻、绝不覆盖桌面端">🔒 独立登录 (WSL2)</button>` : ""}
-          ${!isAgy
-            ? `<button type="button" class="mini-btn ghost" data-acc-act="login" data-pid="${escapeHtml(p.id)}" title="官方 ChatGPT 独立文件隔离登录（不影响 Codex 桌面端）">ChatGPT 登录</button>`
-            : (p.is_default
-                ? (p.auth_type !== "oauth"
-                    ? `<button type="button" class="mini-btn ghost" data-acc-act="follow-desktop" data-pid="${escapeHtml(p.id)}" title="直接切回读取本机 Windows Antigravity 桌面版已有登录态（不弹浏览器、不覆写桌面端）">跟随本机桌面端</button>`
-                    : (!p.signed_in
-                        ? `<button type="button" class="mini-btn ghost" data-acc-act="login" data-pid="${escapeHtml(p.id)}" title="首次登录本机 Windows Antigravity 官方账号">本机 Google 登录</button>`
-                        : ""))
-                : "")}
-          ${(!isAgy || isAgyBackup) ? `<button type="button" class="mini-btn ghost" data-acc-act="toggle-key" data-pid="${escapeHtml(p.id)}">API Key</button>` : ""}
+          ${oauthBtnHtml}
+          ${(!isAgy || isAgyBackup) ? `<button type="button" class="mini-btn ${(!meta.hasOauth && !p.signed_in) ? "wsl-accent" : "ghost"}" data-acc-act="toggle-key" data-pid="${escapeHtml(p.id)}">API Key</button>` : ""}
           <button type="button" class="mini-btn ghost" data-acc-act="toggle-gw" data-pid="${escapeHtml(p.id)}">Sub2API / 中转</button>
           <button type="button" class="mini-btn ghost" data-acc-act="toggle-rename" data-pid="${escapeHtml(p.id)}">改名</button>
           ${p.signed_in ? `<button type="button" class="mini-btn ghost" data-acc-act="confirm-logout" data-pid="${escapeHtml(p.id)}">退出</button>` : ""}
@@ -3191,11 +3624,7 @@ function renderAccountPoolSlot(engine) {
           <input class="auth-input" type="text" value="${escapeHtml(p.label)}" data-rename-input="${escapeHtml(p.id)}" placeholder="输入账号备注名" />
           <button type="button" class="mini-btn" data-acc-act="save-rename" data-pid="${escapeHtml(p.id)}">保存</button>
         </div>
-        ${(!isAgy || isAgyBackup) ? `
-        <div class="acc-inline-row hidden" data-key-box="${escapeHtml(p.id)}">
-          <input class="auth-input" type="password" data-key-input="${escapeHtml(p.id)}" placeholder="${isAgy ? "粘贴 Google AI Studio 的 Gemini API Key (AIza...)" : "粘贴 OpenAI API Key (sk-...)"}" />
-          <button type="button" class="mini-btn" data-acc-act="save-key" data-pid="${escapeHtml(p.id)}">绑定 Key</button>
-        </div>` : ""}
+        ${apiKeyBoxHtml}
         <div class="acc-gw-box hidden" data-gw-box="${escapeHtml(p.id)}">
           <div class="acc-gw-row">
             <input class="auth-input" type="text" value="${escapeHtml(p.gateway_base_url || "")}" data-gw-base="${escapeHtml(p.id)}" placeholder="Sub2API / 中转 Base URL（如 http://你的地址/v1）" />
@@ -3258,7 +3687,7 @@ function renderAccountPoolSlot(engine) {
           box.classList.toggle("hidden");
           if (!box.classList.contains("hidden")) {
             scrollIntoModalView(box);
-            box.querySelector("input")?.focus();
+            box.querySelector("input[type='password'], input")?.focus();
           }
         }
         return;
@@ -3268,9 +3697,10 @@ function renderAccountPoolSlot(engine) {
         "follow-desktop": "切回桌面端…",
         "wsl-login": "启动授权中…",
         "wsl-submit": "校验登录中…",
+        "test-key": "测试中…",
         "test-gw": "测速中…",
         "save-gw": "保存中…",
-        "save-key": "绑定中…",
+        "save-key": "保存中…",
         logout: "退出中…",
         delete: "删除中…",
       };
@@ -3351,7 +3781,6 @@ function renderAccountPoolSlot(engine) {
               method: "POST",
               body: JSON.stringify({ code }),
             });
-            // Immediately close the authorization box and display the newly signed-in account!
             delete state.wslPendingLogins[pid];
             if (res.pool) state.accountPools[engine] = res.pool;
             renderAccountPoolSlot(engine);
@@ -3380,23 +3809,50 @@ function renderAccountPoolSlot(engine) {
               : "已切回跟随本机桌面端（当前本机桌面端尚未登录，可点击「本机 Google 登录」）"
           );
         } else if (act === "login") {
+          // If the official CLI isn't installed yet on this PC, automatically run the live-progress CLI installer + login!
+          if (meta.hasCli && !cliFound) {
+            await triggerCliInstall(engine, { autoLogin: true, profileId: pid });
+            return;
+          }
           const res = await api(`/api/accounts/${engine}/profiles/${pid}/login`, {
             method: "POST",
             body: JSON.stringify({ mode: "oauth" }),
           });
-          showToast(res.message || "已启动官方网页授权，完成后自动刷新状态");
+          showToast(res.message || "已启动官方网页授权，完成后自动刷新状态", 4500);
+        } else if (act === "test-key") {
+          const key = (slot.querySelector(`[data-key-input="${pid}"]`)?.value || "").trim();
+          const base = (slot.querySelector(`[data-api-base="${pid}"]`)?.value || "").trim();
+          const model = (slot.querySelector(`[data-api-model="${pid}"]`)?.value || "").trim();
+          const proto = slot.querySelector(`[data-api-proto="${pid}"]`)?.value || meta.defaultProto;
+          const res = await api(`/api/accounts/${engine}/profiles/${pid}/test-gateway`, {
+            method: "POST",
+            body: JSON.stringify({ mode: "api_key", base_url: base, api_key: key, protocol: proto, model }),
+          });
+          showToast((res.ok ? "✅ " : "⚠️ ") + (res.detail || (res.ok ? "连接成功" : "连接失败")), 4200);
         } else if (act === "save-key") {
           const inp = slot.querySelector(`[data-key-input="${pid}"]`);
           const k = (inp?.value || "").trim();
-          if (!k) return;
+          const profObj = profiles.find((x) => x.id === pid);
+          if (!k && !(isExtra && profObj?.has_api_key)) {
+            showToast("请先输入有效的 API Key");
+            inp?.focus();
+            return;
+          }
+          const payload = { mode: "api_key", api_key: k };
+          if (isExtra) {
+            payload.base_url = (slot.querySelector(`[data-api-base="${pid}"]`)?.value || "").trim();
+            payload.model = (slot.querySelector(`[data-api-model="${pid}"]`)?.value || "").trim();
+            payload.protocol = slot.querySelector(`[data-api-proto="${pid}"]`)?.value || meta.defaultProto;
+          }
           const res = await api(`/api/accounts/${engine}/profiles/${pid}/login`, {
             method: "POST",
-            body: JSON.stringify({ mode: "api_key", api_key: k }),
+            body: JSON.stringify(payload),
           });
           if (res.pool) state.accountPools[engine] = res.pool;
           renderAccountPoolSlot(engine);
+          renderEngineCards();
           loadEngines(true);
-          showToast("已绑定 API Key 至该账号槽位");
+          showToast("已保存 API Key 并加入多账号切换池");
         } else if (act === "test-gw") {
           const base = (slot.querySelector(`[data-gw-base="${pid}"]`)?.value || "").trim();
           const key = (slot.querySelector(`[data-gw-key="${pid}"]`)?.value || "").trim();
@@ -3405,14 +3861,15 @@ function renderAccountPoolSlot(engine) {
             method: "POST",
             body: JSON.stringify({ mode: "gateway", base_url: base, api_key: key, protocol: proto }),
           });
-          showToast(res.detail || (res.ok ? "网关连通正常" : "连通失败"), res.ok ? "ok" : "err");
+          showToast((res.ok ? "✅ " : "⚠️ ") + (res.detail || (res.ok ? "网关连通正常" : "连通失败")), 4000);
         } else if (act === "save-gw") {
           const base = (slot.querySelector(`[data-gw-base="${pid}"]`)?.value || "").trim();
           const key = (slot.querySelector(`[data-gw-key="${pid}"]`)?.value || "").trim();
           const proto = slot.querySelector(`[data-gw-proto="${pid}"]`)?.value || "openai";
           const model = (slot.querySelector(`[data-gw-model="${pid}"]`)?.value || "").trim();
-          if (!base || !key) {
-            showToast("请填写中转网关地址与 API Key", "err");
+          const profObj = profiles.find((x) => x.id === pid);
+          if (!base || (!key && profObj?.auth_type !== "gateway")) {
+            showToast("请填写中转网关地址与 API Key", 3500);
             return;
           }
           const res = await api(`/api/accounts/${engine}/profiles/${pid}/login`, {
@@ -3421,8 +3878,9 @@ function renderAccountPoolSlot(engine) {
           });
           if (res.pool) state.accountPools[engine] = res.pool;
           renderAccountPoolSlot(engine);
+          renderEngineCards();
           loadEngines(true);
-          showToast("已接入 Sub2API / 中转网关（零干扰桌面端，已加入自动切换池）");
+          showToast("已接入 Sub2API / 中转网关并加入自动切换池");
         } else if (act === "save-rename") {
           const inp = slot.querySelector(`[data-rename-input="${pid}"]`);
           const lbl = (inp?.value || "").trim();
@@ -3449,7 +3907,7 @@ function renderAccountPoolSlot(engine) {
           showToast("已删除该账号隔离配置");
         }
       } catch (e) {
-        showToast(`操作失败：${e.message || e}`, "err");
+        showToast(`操作失败：${e.message || e}`, 4500);
       } finally {
         restoreBtn();
       }
@@ -3484,315 +3942,135 @@ function renderAccountPoolSlot(engine) {
 }
 
 async function openEngineModal(engine) {
-  if (engine === "codex" || engine === "antigravity") {
-    state.engineModalOpen = engine;
-    const isAgy = engine === "antigravity";
-    const info = state.engines[engine] || {};
-    const title = isAgy ? "Antigravity 多账号池与无感切换" : "Codex 多账号池与无感切换";
-    const summaryLine = isAgy
-      ? `运行状态：<strong>${info.ready ? "在线" : "离线"}</strong> · 共 ${(info.models || []).length} 个模型<div class="muted-text" style="margin-top:4px">主号复用本机官方 Google 登录；每个辅号支持 <strong>WSL 2 官方原生独立隔离（无限多 Pro 号永久常驻、零干扰桌面版）/ 官方 API Key / Sub2API 或第三方中转</strong>。</div>`
-      : `运行状态：<strong>${info.ready ? "在线" : "离线"}</strong> · Provider <code>${escapeHtml(info.provider || "-")}</code> · 共 ${(info.models || []).length} 个模型<div class="muted-text" style="margin-top:4px">主号与每个辅号均支持 <strong>ChatGPT 账号登录（独立 <code>CODEX_HOME</code> 文件隔离，不影响 Codex 桌面端）/ OpenAI API Key / Sub2API 或第三方中转</strong>。</div>`;
+  const meta = ENGINE_POOL_META[engine];
+  if (!meta) return;
+  state.engineModalOpen = engine;
+  const isAgy = engine === "antigravity";
+  const isCodex = engine === "codex";
+  const isBuiltin = isAgy || isCodex;
+  const info = state.engines[engine] || {};
+  const modelCount = (info.models || []).length;
+  const statusStr = info.ready ? "在线" : (isBuiltin ? "离线" : "未接入");
+  const extraHead = isCodex ? ` · Provider <code>${escapeHtml(info.provider || "-")}</code>` : (info.default_model && !isBuiltin ? ` · 当前模型 <code>${escapeHtml(info.default_model)}</code>` : "");
+  const summaryLine = `运行状态：<strong>${statusStr}</strong>${extraHead} · 共 ${modelCount} 个模型<div class="muted-text" style="margin-top:4px;line-height:1.5">${meta.isolationSummary}</div>`;
 
-    openModal(title, `
-      <div class="auth-panel">
-        <div>${summaryLine}</div>
+  openModal(meta.title, `
+    <div class="auth-panel">
+      <div>${summaryLine}</div>
+    </div>
+    ${meta.hasCli ? `<div id="acc-cli-slot" class="acc-cli-card"></div>` : ""}
+    ${meta.hasWsl ? `<div id="acc-wsl-slot" class="acc-wsl-card"></div>` : ""}
+    <div id="acc-policy-slot" class="acc-policy-card"></div>
+    <div id="acc-pool-slot" class="acc-pool-list"></div>
+    <div class="acc-add-bar">
+      <input id="acc-new-label" class="auth-input" type="text" placeholder="${escapeHtml(meta.addPlaceholder)}" />
+      <button id="acc-btn-add" type="button" class="mini-btn">+ 添加新辅号</button>
+    </div>
+    <div class="auth-row" style="justify-content:space-between;flex-wrap:wrap">
+      <div class="auth-row">
+        <button id="acc-btn-refresh-all" type="button" class="mini-btn ghost">刷新全部账号额度</button>
+        ${isCodex ? `<button id="m-codex-sub2api" type="button" class="mini-btn ghost">切换至 Sub2API</button>` : ""}
+        ${!meta.hasOauth ? `<button id="m-open-portal" type="button" class="mini-btn ghost">打开官方控制台获取 Key</button>` : ""}
       </div>
-      ${isAgy ? `<div id="acc-wsl-slot" class="acc-wsl-card"></div>` : ""}
-      <div id="acc-policy-slot" class="acc-policy-card"></div>
-      <div id="acc-pool-slot" class="acc-pool-list"></div>
-      <div class="acc-add-bar">
-        <input id="acc-new-label" class="auth-input" type="text" placeholder="${isAgy ? "新辅号备注（如：Pro 辅号 2 / WSL2 独立号 / Sub2API）" : "新辅号备注（如：ChatGPT 辅号 / Sub2API 中转）"}" />
-        <button id="acc-btn-add" type="button" class="mini-btn">+ 添加新辅号</button>
+      <div class="auth-row">
+        ${isBuiltin ? `<button id="m-eng-restart" type="button" class="mini-btn ghost">重启引擎</button>` : ""}
       </div>
-      <div class="auth-row" style="justify-content:space-between;flex-wrap:wrap">
-        <div class="auth-row">
-          <button id="acc-btn-refresh-all" type="button" class="mini-btn ghost">刷新全部账号额度</button>
-          ${!isAgy ? `<button id="m-codex-sub2api" type="button" class="mini-btn ghost">切换至 Sub2API</button>` : ""}
-        </div>
-        <div class="auth-row">
-          <button id="m-eng-restart" type="button" class="mini-btn ghost">重启引擎</button>
-        </div>
-      </div>
-    `);
+    </div>
+  `);
 
-    if (isAgy) {
-      renderWslSandboxBanner();
-      api("/api/wsl/status")
-        .then((st) => {
-          state.wslStatus = st;
-          if (state.engineModalOpen === "antigravity") renderWslSandboxBanner();
-        })
-        .catch(() => {});
+  if (meta.hasCli) {
+    renderCliInstallerBanner(engine);
+  }
+  if (meta.hasWsl) {
+    renderWslSandboxBanner();
+    api("/api/wsl/status")
+      .then((st) => {
+        state.wslStatus = st;
+        if (state.engineModalOpen === "antigravity") renderWslSandboxBanner();
+      })
+      .catch(() => {});
+  }
+
+  if (!state.accountPools[engine]) {
+    try {
+      state.accountPools[engine] = await api(`/api/accounts/${engine}`);
+    } catch {}
+  }
+  renderAccountPoolSlot(engine);
+
+  $("acc-btn-add").onclick = async () => {
+    const btn = $("acc-btn-add");
+    const label = ($("acc-new-label").value || "").trim();
+    const restore = setBtnLoading(btn, "添加中…");
+    try {
+      const res = await api(`/api/accounts/${engine}/profiles`, {
+        method: "POST",
+        body: JSON.stringify({ label, start_login: false }),
+      });
+      $("acc-new-label").value = "";
+      if (res.pool) state.accountPools[engine] = res.pool;
+      renderAccountPoolSlot(engine);
+      renderEngineCards();
+      const newCard = $("acc-pool-slot")?.querySelector(`[data-prof-id="${res.profile_id}"]`);
+      scrollIntoModalView(newCard);
+      const addHint = isAgy
+        ? "已添加新辅号槽位，推荐点击卡片上的「🔒 独立登录 (WSL2)」零干扰常驻登录（也支持 API Key / 中转）"
+        : meta.hasOauth
+          ? `已添加新辅号槽位，请在卡片中任选「${meta.oauthBtn}」「API Key」或「Sub2API / 中转」完成接入`
+          : "已添加新辅号槽位，请点击卡片上的「API Key」或「Sub2API / 中转」填入备用密钥";
+      showToast(addHint, 4200);
+    } catch (e) {
+      showToast(`添加账号失败：${e.message || e}`, 4000);
+    } finally {
+      restore();
     }
-
-    if (!state.accountPools[engine]) {
-      try {
-        state.accountPools[engine] = await api(`/api/accounts/${engine}`);
-      } catch {}
+  };
+  $("acc-new-label").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      $("acc-btn-add")?.click();
     }
-    renderAccountPoolSlot(engine);
-
-    $("acc-btn-add").onclick = async () => {
-      const btn = $("acc-btn-add");
-      const label = ($("acc-new-label").value || "").trim();
-      const restore = setBtnLoading(btn, "添加中…");
+  });
+  $("acc-btn-refresh-all").onclick = async () => {
+    const btn = $("acc-btn-refresh-all");
+    const restore = setBtnLoading(btn, "检测额度中…");
+    try {
+      const pool = await api(`/api/accounts/${engine}/refresh`, { method: "POST" });
+      state.accountPools[engine] = pool;
+      renderAccountPoolSlot(engine);
+      await loadEngines(true);
+      showToast("已刷新全部账号的登录态与剩余额度 / 余额");
+    } catch (e) {
+      showToast(`刷新失败：${e.message || e}`, 4000);
+    } finally {
+      restore();
+    }
+  };
+  if (isCodex && $("m-codex-sub2api")) {
+    $("m-codex-sub2api").onclick = async () => {
+      await api("/api/engines/codex/auth", { method: "POST", body: JSON.stringify({ action: "switch_provider", provider_id: "sub2api" }) });
+      await loadEngines(true);
+      renderAccountPoolSlot("codex");
+      showToast("已切换当前 Codex 账号至 Sub2API");
+    };
+  }
+  if ($("m-open-portal")) {
+    $("m-open-portal").onclick = async () => {
       try {
-        const res = await api(`/api/accounts/${engine}/profiles`, {
-          method: "POST",
-          body: JSON.stringify({ label, start_login: false }),
-        });
-        $("acc-new-label").value = "";
-        if (res.pool) state.accountPools[engine] = res.pool;
-        renderAccountPoolSlot(engine);
-        renderEngineCards();
-        const newCard = $("acc-pool-slot")?.querySelector(`[data-prof-id="${res.profile_id}"]`);
-        scrollIntoModalView(newCard);
-        showToast(
-          isAgy
-            ? "已添加新辅号槽位，推荐点击卡片上的「🔒 独立登录 (WSL2)」零干扰常驻登录（也支持 API Key / 中转）"
-            : "已添加新辅号槽位，请在卡片中任选「ChatGPT 登录」「API Key」或「Sub2API / 中转」完成接入"
-        );
+        const r = await api(`/api/engines/${engine}/auth`, { method: "POST", body: JSON.stringify({ action: "native_login" }) });
+        showToast(r.message || "已在浏览器打开官方控制台");
       } catch (e) {
-        showToast(`添加账号失败：${e.message || e}`, "err");
-      } finally {
-        restore();
+        showToast(e.message || "打开失败");
       }
     };
-    $("acc-new-label").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        $("acc-btn-add")?.click();
-      }
-    });
-    $("acc-btn-refresh-all").onclick = async () => {
-      const btn = $("acc-btn-refresh-all");
-      const restore = setBtnLoading(btn, "检测额度中…");
-      try {
-        const pool = await api(`/api/accounts/${engine}/refresh`, { method: "POST" });
-        state.accountPools[engine] = pool;
-        renderAccountPoolSlot(engine);
-        await loadEngines(true);
-        showToast("已刷新全部账号的登录态与剩余额度");
-      } catch (e) {
-        showToast(`刷新失败：${e.message || e}`, "err");
-      } finally {
-        restore();
-      }
-    };
-    if (!isAgy && $("m-codex-sub2api")) {
-      $("m-codex-sub2api").onclick = async () => {
-        await api("/api/engines/codex/auth", { method: "POST", body: JSON.stringify({ action: "switch_provider", provider_id: "sub2api" }) });
-        await loadEngines(true);
-        renderAccountPoolSlot("codex");
-        showToast("已切换当前 Codex 账号至 Sub2API");
-      };
-    }
+  }
+  if (isBuiltin && $("m-eng-restart")) {
     $("m-eng-restart").onclick = async () => {
       await api(`/api/engines/${engine}/auth`, { method: "POST", body: JSON.stringify({ action: "restart" }) });
       await loadEngines(true);
       renderAccountPoolSlot(engine);
       showToast("引擎已重启");
     };
-  } else {
-    // Pluggable Extra Engines: Claude Code / Muse (official OAuth account login!) vs DeepSeek / Doubao (API / Gateway)
-    const e = state.engines[engine] || {};
-    const am = agentMeta(engine);
-    const defaultProto = engine === "claude" ? "anthropic" : "openai";
-    const modeLabel = e.auth_mode === "cli"
-      ? "官方账号 (OAuth)"
-      : e.auth_mode === "gateway"
-      ? "兼容中转网关"
-      : e.auth_mode === "api_key"
-      ? "官方 API Key"
-      : "未配置";
-
-    let panel1Html = "";
-    if (e.supports_native_oauth) {
-      const acctName = e.account_label || `${am.name} 官方账号`;
-      const storeHintHtml = e.muse_store_detected && !e.cli_found
-        ? `<div class="muted-text" style="margin-top:6px;padding:7px 9px;border-radius:8px;background:var(--agy-soft);color:var(--text-primary);line-height:1.5">
-             💡 <strong>检测到本机已登录微软商店版 Muse 桌面端</strong>：由于商店版登录态处于 Windows 沙盒隔离中，外部软件无法直接读取；点击下方按钮即可<strong>一键安装 Meta 官方 CLI 并用同一 Meta 账号浏览器登录直连</strong>（订阅直用、免 API Key）。
-           </div>`
-        : "";
-      const nativeStatusLine = e.cli_found
-        ? (e.native_logged_in
-            ? `<div class="muted-text" style="color:var(--ok-dot)">✓ 已检测到本机 <strong>${escapeHtml(acctName)}</strong> 登录态，可直接免 API Key 接入群聊。</div>`
-            : `<div class="muted-text">已检测到本机官方运行环境，点击下方按钮即可拉起浏览器完成 <strong>${escapeHtml(acctName)}</strong> OAuth 登录（与 Antigravity / Codex 账号登录一致，无需 API Key）。</div>`)
-        : `<div class="muted-text">尚未检测到本机官方 OAuth 运行组件，点击下方按钮一键安装并自动打开 <strong>${escapeHtml(acctName)}</strong> 浏览器登录。</div>`;
-
-      const actionBtns = e.cli_found
-        ? `
-          <button id="ex-native-login" class="mini-btn">${e.native_logged_in ? `切换 / 重新登录 ${escapeHtml(acctName)}` : `${escapeHtml(acctName)}登录`}</button>
-          ${e.auth_mode !== "cli" ? `<button id="ex-use-cli" class="mini-btn ghost">启用本机已登账号</button>` : ""}
-          <button id="ex-refresh-auth" class="mini-btn ghost">刷新登录状态</button>
-          ${e.ready ? `<button id="ex-logout" class="mini-btn ghost">退出接入</button>` : ""}
-        `
-        : `
-          <button id="ex-install-login" class="mini-btn">⚡ 一键安装并登录 ${escapeHtml(acctName)}</button>
-          <button id="ex-native-login" class="mini-btn ghost">打开官方页面</button>
-          ${e.ready ? `<button id="ex-logout" class="mini-btn ghost">退出接入</button>` : ""}
-        `;
-
-      panel1Html = `
-        <div class="auth-panel">
-          <div><strong>方式一：${escapeHtml(acctName)}登录（官方 OAuth 订阅直连，免 API Key）</strong></div>
-          ${nativeStatusLine}
-          ${storeHintHtml}
-          <div class="auth-row" style="flex-wrap:wrap">${actionBtns}</div>
-          <div id="ex-install-msg" class="muted-text" style="line-height:1.5"></div>
-        </div>`;
-    } else {
-      panel1Html = `
-        <div class="auth-panel">
-          <div><strong>关于官方账号登录</strong></div>
-          <div class="muted-text" style="line-height:1.55">${escapeHtml(e.install_hint || "该平台暂未开放第三方桌面端账号 OAuth 登录协议，请使用下方 API Key 或 Sub2API 等兼容中转网关接入。")}</div>
-          <div class="auth-row">
-            <button id="ex-native-login" class="mini-btn ghost">打开 ${escapeHtml(am.name)} 官方控制台获取 Key</button>
-            ${e.cli_found ? `<button id="ex-use-cli" class="mini-btn ghost">启用本机 CLI</button>` : ""}
-            ${e.ready ? `<button id="ex-logout" class="mini-btn ghost">退出接入</button>` : ""}
-          </div>
-        </div>`;
-    }
-
-    openModal(`${am.name} · 官方账号登录与网关接入`, `
-      <div class="auth-panel">
-        <div><strong>当前状态：</strong>${e.ready ? "在线就绪" : "尚未接入"} · 模式 <code>${escapeHtml(modeLabel)}</code>${e.masked_key ? ` · 密钥 <code>${escapeHtml(e.masked_key)}</code>` : ""}</div>
-        ${e.cli_exe ? `<div class="muted-text" style="word-break:break-all">本机官方组件：<code>${escapeHtml(e.cli_exe)}</code></div>` : ""}
-      </div>
-      ${panel1Html}
-      <div class="auth-panel">
-        <div><strong>${e.supports_native_oauth ? "方式二" : "接入配置"}：官方 API Key / Sub2API 等兼容中转网关</strong></div>
-        <div class="field-group">
-          <label class="field-label">网关地址（官方默认或你的 Sub2API / 中转 Base URL）</label>
-          <input id="ex-base" class="field-input" type="text" value="${escapeHtml(e.base_url || "")}" placeholder="https://..." />
-        </div>
-        <div class="field-group">
-          <label class="field-label">API Key / 网关令牌</label>
-          <input id="ex-key" class="field-input" type="password" placeholder="粘贴密钥（保存后立即上线，可勾选进群聊）" />
-        </div>
-        <div class="auth-row">
-          <input id="ex-model" class="auth-input" type="text" value="${escapeHtml(e.default_model || "")}" placeholder="默认模型 ID（如 ${escapeHtml(e.default_model || "")}）" />
-          <select id="ex-proto" class="header-select" title="接口协议">
-            <option value="openai" ${(e.protocol || defaultProto) === "openai" ? "selected" : ""}>OpenAI 兼容</option>
-            <option value="anthropic" ${(e.protocol || defaultProto) === "anthropic" ? "selected" : ""}>Anthropic 协议</option>
-          </select>
-        </div>
-        <div class="auth-row">
-          <button id="ex-test" class="mini-btn ghost">测试连接</button>
-          <button id="ex-save-api" class="mini-btn">保存并上线</button>
-          <button id="ex-save-gw" class="mini-btn ghost">作为中转网关保存</button>
-        </div>
-        <div id="ex-test-msg" class="muted-text" style="line-height:1.5"></div>
-      </div>
-    `);
-
-    const instBtn = $("ex-install-login");
-    if (instBtn) {
-      instBtn.onclick = async () => {
-        const msgEl = $("ex-install-msg");
-        const restore = setBtnLoading(instBtn, "正在安装官方 CLI 并拉起账号登录…");
-        if (msgEl) {
-          msgEl.textContent = "正在通过系统代理下载官方组件（约 15～40 秒），安装完成后会自动拉起浏览器账号登录…";
-          msgEl.style.color = "var(--text-secondary)";
-        }
-        try {
-          const r = await api(`/api/engines/${engine}/auth`, { method: "POST", body: JSON.stringify({ action: "install_and_login" }) });
-          showToast(r.message || "已拉起官方账号登录", 5000);
-          await loadEngines(true);
-          openEngineModal(engine);
-        } catch (err) {
-          if (msgEl) {
-            msgEl.textContent = "⚠️ " + (err.message || "安装失败");
-            msgEl.style.color = "var(--err-dot)";
-          }
-          showToast(err.message || "安装失败", 4500);
-        } finally {
-          restore();
-        }
-      };
-    }
-
-    const refBtn = $("ex-refresh-auth");
-    if (refBtn) {
-      refBtn.onclick = async () => {
-        const restore = setBtnLoading(refBtn, "检测中…");
-        try {
-          await loadEngines(true);
-          openEngineModal(engine);
-          showToast(`已刷新 ${am.name} 登录状态`);
-        } finally {
-          restore();
-        }
-      };
-    }
-
-    $("ex-test").onclick = async () => {
-      const msgEl = $("ex-test-msg");
-      msgEl.textContent = "正在实测连接…";
-      msgEl.style.color = "var(--text-secondary)";
-      try {
-        const res = await api(`/api/engines/${engine}/test`, {
-          method: "POST",
-          body: JSON.stringify({
-            api_key: $("ex-key").value.trim() || undefined,
-            base_url: $("ex-base").value.trim() || undefined,
-            model: $("ex-model").value.trim() || undefined,
-            protocol: $("ex-proto").value,
-          }),
-        });
-        msgEl.textContent = (res.ok ? "✅ " : "⚠️ ") + res.message;
-        msgEl.style.color = res.ok ? "var(--ok-dot)" : "var(--err-dot)";
-      } catch (err) {
-        msgEl.textContent = "⚠️ 测试异常：" + err.message;
-        msgEl.style.color = "var(--err-dot)";
-      }
-    };
-
-    $("ex-native-login").onclick = async () => {
-      try {
-        const r = await api(`/api/engines/${engine}/auth`, { method: "POST", body: JSON.stringify({ action: "native_login" }) });
-        showToast(r.message || "已打开登录入口", 4000);
-        await loadEngines(true);
-      } catch (err) { showToast(err.message); }
-    };
-    const cliBtn = $("ex-use-cli");
-    if (cliBtn) {
-      cliBtn.onclick = async () => {
-        try {
-          const r = await api(`/api/engines/${engine}/auth`, { method: "POST", body: JSON.stringify({ action: "enable_cli" }) });
-          showToast(r.message || "已启用本机 CLI");
-          await loadEngines(true);
-          openEngineModal(engine);
-        } catch (err) { showToast(err.message); }
-      };
-    }
-    const loBtn = $("ex-logout");
-    if (loBtn) {
-      loBtn.onclick = async () => {
-        await api(`/api/engines/${engine}/auth`, { method: "POST", body: JSON.stringify({ action: "logout" }) });
-        showToast(`已退出 ${am.name}`);
-        await loadEngines(true);
-        openEngineModal(engine);
-      };
-    }
-    const saveCreds = async (actionName) => {
-      const k = $("ex-key").value.trim();
-      const b = $("ex-base").value.trim();
-      const m = $("ex-model").value.trim();
-      const p = $("ex-proto").value;
-      if (!k) { showToast("请先输入 API Key 或网关令牌"); return; }
-      try {
-        const r = await api(`/api/engines/${engine}/auth`, {
-          method: "POST",
-          body: JSON.stringify({ action: actionName, api_key: k, base_url: b, model: m, protocol: p }),
-        });
-        showToast(r.message || "配置已保存");
-        await loadEngines(true);
-        closeModal();
-      } catch (err) { showToast("保存失败：" + err.message); }
-    };
-    $("ex-save-api").onclick = () => saveCreds("api_key");
-    $("ex-save-gw").onclick = () => saveCreds("gateway");
   }
 }
 

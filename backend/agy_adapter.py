@@ -603,10 +603,13 @@ class AntigravityAdapter:
             mcp_txt = self._cached_mcp
 
             logged_in = bool(self._cached_models)
+            win_cli = find_agy_exe()
             return {
                 "engine": "antigravity",
                 "ready": True,
                 "exe": self._agy_exe,
+                "cli_found": bool(win_cli),
+                "cli_exe": win_cli or "",
                 "profile_id": self._profile_id,
                 "auth_mode": "google_oauth" if logged_in else "logged_out",
                 "auth_methods": self._init_result.get("authMethods") or [],
@@ -626,10 +629,13 @@ class AntigravityAdapter:
                 "error": None,
             }
         except Exception as exc:
+            win_cli = find_agy_exe()
             return {
                 "engine": "antigravity",
                 "ready": False,
                 "exe": self._agy_exe,
+                "cli_found": bool(win_cli),
+                "cli_exe": win_cli or "",
                 "auth_mode": "error",
                 "models": self._cached_models,
                 "efforts": self._cached_efforts,

@@ -137,14 +137,30 @@ def _has_muse_store_app() -> bool:
 def _find_cli(candidates: list[str], custom_path: str = "", engine: str = "") -> str | None:
     if custom_path and Path(custom_path).is_file():
         return custom_path
-    for c in candidates:
-        found = shutil.which(c)
-        if found:
-            return found
 
     appdata = os.environ.get("APPDATA", "")
     local_app = os.environ.get("LOCALAPPDATA", "")
     home = Path.home()
+
+    # For Muse, prefer the direct native binary (`muse-bin-*.exe`) over `muse.cmd`
+    # so every turn and usage probe skips an extra PowerShell wrapper hop!
+    if engine == "muse" or "muse.cmd" in candidates:
+        muse_bins: list[Path] = []
+        if local_app:
+            la = Path(local_app)
+            for mdir in (la / "Programs" / "muse", la / "muse", la / "muse" / "bin", la / "Muse" / "bin"):
+                if mdir.is_dir():
+                    for p in mdir.glob("muse-bin-*.exe"):
+                        if p.is_file():
+                            muse_bins.append(p)
+        if muse_bins:
+            muse_bins.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            return str(muse_bins[0])
+
+    for c in candidates:
+        found = shutil.which(c)
+        if found:
+            return found
 
     # Engine-specific official Windows versioned installer paths (e.g. Claude-3p/claude-code/<ver>/claude.exe)
     if engine == "claude" or "claude.exe" in candidates:
@@ -199,6 +215,23 @@ class ExtraEngineManager:
         self._native_auth_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._probe_tasks: dict[str, asyncio.Task[Any]] = {}
         self._event_broadcast: Callable[[dict[str, Any]], Awaitable[None]] | None = None
+        self._profile_ids: dict[str, str] = {}
+        self._profile_envs: dict[str, dict[str, str]] = {}
+
+    def configure_profile(
+        self, engine: str, profile_id: str, env_overrides: dict[str, str] | None = None
+    ) -> None:
+        """Bind an isolated per-profile environment (e.g. CLAUDE_CONFIG_DIR or XDG_CONFIG_HOME/MUSE_AUTH_PATH)."""
+        self._profile_ids[engine] = profile_id or "default"
+        self._profile_envs[engine] = dict(env_overrides or {})
+        self._native_auth_cache.pop(engine, None)
+
+    def _build_cli_env(self, engine: str) -> dict[str, str]:
+        env = _get_windows_proxy_env()
+        ov = self._profile_envs.get(engine)
+        if ov:
+            env.update(ov)
+        return env
 
     def set_event_broadcast(
         self, cb: Callable[[dict[str, Any]], Awaitable[None]]
@@ -253,11 +286,18 @@ class ExtraEngineManager:
         self.store.set_setting(self._cfg_key(engine), cfg)
         self._native_auth_cache.pop(engine, None)
 
-    def _probe_native_auth_sync(self, engine: str, cli_exe: str | None) -> dict[str, Any]:
+    def _probe_native_auth_sync(
+        self,
+        engine: str,
+        cli_exe: str | None,
+        *,
+        env: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         """Fast non-secret local check for official CLI OAuth sign-in state (Claude / Muse)."""
         if not cli_exe:
             return {"logged_in": False, "method": ""}
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        run_env = env if env is not None else self._build_cli_env(engine)
         if engine == "claude":
             try:
                 res = subprocess.run(
@@ -267,6 +307,7 @@ class ExtraEngineManager:
                     encoding="utf-8",
                     errors="replace",
                     timeout=25.0,
+                    env=run_env,
                     creationflags=creationflags,
                 )
                 raw = (res.stdout or "").strip()
@@ -279,44 +320,54 @@ class ExtraEngineManager:
                             return {
                                 "logged_in": True,
                                 "method": str(data.get("authMethod") or "oauth"),
+                                "email": str(data.get("email") or data.get("accountEmail") or ""),
+                                "plan": str(data.get("subscriptionType") or data.get("plan") or ""),
                             }
             except Exception:
                 pass
             return {"logged_in": False, "method": ""}
         if engine == "muse":
-            # Check META_API_KEY env or local Muse CLI auth state files (non-secret existence check)
-            if os.environ.get("META_API_KEY") or os.environ.get("MODEL_API_KEY"):
-                return {"logged_in": True, "method": "env_key"}
-            home = Path.home()
-            appdata = os.environ.get("APPDATA", "")
-            local_app = os.environ.get("LOCALAPPDATA", "")
-            candidate_roots = [home / ".muse", home / ".config" / "muse"]
-            if appdata:
-                candidate_roots.append(Path(appdata) / "muse")
-            if local_app:
-                candidate_roots.append(Path(local_app) / "muse")
-            for root in candidate_roots:
-                if not root.is_dir():
-                    continue
-                for fname in ("auth.json", "credentials.json", "session.json", "token.json", "oauth.json", "config.json"):
-                    f = root / fname
-                    if f.is_file() and f.stat().st_size > 8:
-                        return {"logged_in": True, "method": "meta_oauth"}
+            custom_auth = run_env.get("MUSE_AUTH_PATH", "").strip()
+            is_isolated = bool(custom_auth or run_env.get("XDG_CONFIG_HOME"))
+            if is_isolated:
+                if custom_auth and not Path(custom_auth).is_file():
+                    return {"logged_in": False, "method": ""}
+            else:
+                if os.environ.get("META_API_KEY") or os.environ.get("MODEL_API_KEY"):
+                    return {"logged_in": True, "method": "env_key"}
             try:
                 res = subprocess.run(
-                    [cli_exe, "auth", "status"],
+                    [cli_exe, "usage"],
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=4.0,
+                    timeout=10.0,
+                    env=run_env,
                     creationflags=creationflags,
                 )
-                out = f"{res.stdout or ''} {res.stderr or ''}".lower()
-                if res.returncode == 0 and any(k in out for k in ("logged in", "authenticated", "signed in", "active")):
-                    return {"logged_in": True, "method": "meta_oauth"}
+                out = f"{res.stdout or ''}\n{res.stderr or ''}".strip()
+                low = out.lower()
+                if res.returncode == 0 and "not logged in" not in low and "run muse login" not in low:
+                    return {"logged_in": True, "method": "meta_oauth", "usage_text": out}
             except Exception:
                 pass
+            if not is_isolated:
+                home = Path.home()
+                appdata = os.environ.get("APPDATA", "")
+                local_app = os.environ.get("LOCALAPPDATA", "")
+                candidate_roots = [home / ".muse", home / ".config" / "muse"]
+                if appdata:
+                    candidate_roots.append(Path(appdata) / "muse")
+                if local_app:
+                    candidate_roots.append(Path(local_app) / "muse")
+                for root in candidate_roots:
+                    if not root.is_dir():
+                        continue
+                    for fname in ("auth.json", "credentials.json", "session.json", "token.json", "oauth.json"):
+                        f = root / fname
+                        if f.is_file() and f.stat().st_size > 8:
+                            return {"logged_in": True, "method": "meta_oauth"}
             return {"logged_in": False, "method": ""}
         return {"logged_in": False, "method": ""}
 
@@ -682,6 +733,8 @@ class ExtraEngineManager:
                     cfg,
                     cwd,
                     full_text,
+                    model=use_model,
+                    effort=use_effort,
                     on_thinking=on_thinking,
                     on_text=on_text,
                     on_tool=on_tool,
@@ -738,7 +791,7 @@ class ExtraEngineManager:
             raise RuntimeError(f"未找到 {engine} CLI 可执行文件")
         if on_progress:
             await on_progress({"focus": f"正在通过本地 {spec['name']} CLI 处理任务…"})
-        env = _get_windows_proxy_env()
+        env = self._build_cli_env(engine)
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         args = [cli_exe, "-p", full_text]
         proc = await asyncio.create_subprocess_exec(
@@ -798,7 +851,7 @@ class ExtraEngineManager:
         if on_progress:
             await on_progress({"focus": "正在通过本机 Claude 官方账号思考与执行…"})
 
-        env = _get_windows_proxy_env()
+        env = self._build_cli_env("claude")
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         args = [
             cli_exe,
@@ -936,6 +989,8 @@ class ExtraEngineManager:
         cwd: str,
         full_text: str,
         *,
+        model: str = "",
+        effort: str = "high",
         on_thinking: Callable[[str], Awaitable[None]] | None = None,
         on_text: Callable[[str], Awaitable[None]] | None = None,
         on_tool: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
@@ -950,7 +1005,7 @@ class ExtraEngineManager:
         if on_progress:
             await on_progress({"focus": "正在通过本地 Muse Code CLI 规划与执行…"})
 
-        env = _get_windows_proxy_env()
+        env = self._build_cli_env("muse")
         saved_key = (cfg.get("api_key") or "").strip()
         if saved_key:
             env.setdefault("META_API_KEY", saved_key)
@@ -964,7 +1019,11 @@ class ExtraEngineManager:
             prompt_file.write_text(full_text, encoding="utf-8")
 
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            args = [cli_exe, "exec", "--json", "--no-session-log", "--prompt-file", str(prompt_file)]
+            args = [cli_exe, "exec", "--json", "--no-session-log", "--yolo", "--prompt-file", str(prompt_file)]
+            if model:
+                args.extend(["--model", model])
+            if effort in ("minimal", "low", "medium", "high", "xhigh", "max") and not model.lower().endswith("-contributor"):
+                args.extend(["--reasoning-effort", effort])
             proc = await asyncio.create_subprocess_exec(
                 *args,
                 cwd=cwd or None,

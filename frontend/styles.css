@@ -1889,6 +1889,26 @@ body:not(.light) .acc-badge.primary {
 .acc-add-bar .auth-input {
   flex: 1;
 }
+.acc-cli-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+.acc-cli-card.missing {
+  border-color: rgba(245, 158, 11, 0.42);
+  background: color-mix(in srgb, rgba(245, 158, 11, 0.08) 65%, var(--bg-surface));
+}
+.acc-cli-card.active-dl {
+  border-color: rgba(99, 135, 255, 0.48);
+  background: color-mix(in srgb, var(--agy-soft) 36%, var(--bg-surface));
+}
+.acc-cli-card.ready {
+  padding: 8px 11px;
+}
 .acc-wsl-card {
   display: flex;
   flex-direction: column;
