@@ -397,8 +397,15 @@ class CodexAdapter:
                 # Route intermediate execution narration (phase == "commentary") into the collapsed
                 # thinking drawer just like Antigravity, keeping the main answer bubble clean!
                 if phase == "commentary":
+                    buf = handler["commentary_bufs"].get(iid, "") + delta
+                    handler["commentary_bufs"][iid] = buf
                     if handler.get("on_thinking"):
                         await handler["on_thinking"](delta)
+                    # Surface concise 1-line live focus headline (matching Antigravity's update_focus!)
+                    focus_line = self._extract_focus_headline(buf)
+                    if focus_line and focus_line != handler.get("last_focus_sent") and handler.get("on_progress"):
+                        handler["last_focus_sent"] = focus_line
+                        await handler["on_progress"]({"focus": focus_line})
                 else:
                     if handler.get("on_text"):
                         await handler["on_text"](delta)
@@ -410,13 +417,14 @@ class CodexAdapter:
                 phase = item.get("phase")
                 if iid:
                     handler["agent_msg_phases"][iid] = phase
+                    handler["commentary_bufs"][iid] = ""
                 if phase == "commentary":
                     if handler.get("has_thinking_content") and handler.get("on_thinking"):
                         await handler["on_thinking"]("\n\n")
                 else:
                     if handler.get("has_text_content") and handler.get("on_text"):
                         await handler["on_text"]("\n\n")
-            elif itype not in ("userMessage", "reasoning") and handler.get("on_tool"):
+            elif itype not in ("userMessage", "reasoning", "plan") and handler.get("on_tool"):
                 # Fallback for relays that strip MessagePhase: if untagged text arrived BEFORE
                 # a tool call, fold that pre-tool progress narration into the collapsed thinking drawer!
                 if handler.get("on_fold_commentary"):
@@ -424,7 +432,7 @@ class CodexAdapter:
                 await handler["on_tool"](
                     {
                         "id": item.get("id") or uuid.uuid4().hex[:8],
-                        "name": item.get("tool") or item.get("command") or itype or "tool",
+                        "name": self._friendly_codex_tool_name(item),
                         "type": itype,
                         "status": "running",
                         "detail": self._summarize_codex_item(item),
@@ -450,6 +458,10 @@ class CodexAdapter:
                 if phase == "commentary":
                     if txt:
                         handler["last_commentary_text"] = txt
+                        focus_line = self._extract_focus_headline(txt)
+                        if focus_line and focus_line != handler.get("last_focus_sent") and handler.get("on_progress"):
+                            handler["last_focus_sent"] = focus_line
+                            await handler["on_progress"]({"focus": focus_line})
                     if iid not in handler["streamed_agent_items"] and txt and handler.get("on_thinking"):
                         prefix = "\n\n" if handler.get("has_thinking_content") else ""
                         await handler["on_thinking"](prefix + txt)
@@ -459,16 +471,41 @@ class CodexAdapter:
                     if iid not in handler["streamed_agent_items"] and txt and handler.get("on_text"):
                         prefix = "\n\n" if handler.get("has_text_content") else ""
                         await handler["on_text"](prefix + txt)
-            elif itype != "userMessage" and handler.get("on_tool"):
+            elif itype not in ("userMessage", "plan") and handler.get("on_tool"):
                 await handler["on_tool"](
                     {
                         "id": item.get("id") or uuid.uuid4().hex[:8],
-                        "name": item.get("tool") or item.get("command") or itype or "tool",
+                        "name": self._friendly_codex_tool_name(item),
                         "type": itype,
                         "status": "failed" if item.get("status") == "failed" else "done",
                         "detail": self._summarize_codex_item(item),
                     }
                 )
+        elif method == "turn/plan/updated":
+            # Native Codex update_plan -> unified live checklist & focus card (same as Antigravity!)
+            raw_plan = params.get("plan") or []
+            explanation = str(params.get("explanation") or "").strip()
+            norm_steps: list[dict[str, str]] = []
+            for st in raw_plan:
+                if not isinstance(st, dict):
+                    continue
+                title = str(st.get("step") or st.get("title") or "").strip()
+                raw_st = str(st.get("status") or "pending").strip()
+                if raw_st in ("completed", "done"):
+                    st_val = "done"
+                elif raw_st in ("inProgress", "in_progress"):
+                    st_val = "in_progress"
+                else:
+                    st_val = "pending"
+                if title:
+                    norm_steps.append({"title": title, "status": st_val})
+            patch: dict[str, Any] = {}
+            if norm_steps:
+                patch["steps"] = norm_steps
+            if explanation:
+                patch["focus"] = self._extract_focus_headline(explanation)
+            if patch and handler.get("on_progress"):
+                await handler["on_progress"](patch)
         elif method == "item/commandExecution/outputDelta":
             if handler.get("on_tool_output"):
                 await handler["on_tool_output"](
@@ -486,6 +523,61 @@ class CodexAdapter:
             handler["turn_result"] = turn
             if done_evt and not done_evt.is_set():
                 done_evt.set()
+
+    @staticmethod
+    def _extract_focus_headline(text: str) -> str:
+        """Extract a clean single-line progress headline (<= 46 chars) from commentary/plan text."""
+        s = " ".join((text or "").replace("`", "").split()).strip()
+        if not s:
+            return ""
+        for sep in ("。", "！", "？", "\n", ". "):
+            idx = s.find(sep)
+            if 6 <= idx <= 48:
+                return s[: idx + (0 if sep in ("\n", ". ") else 1)].strip()
+        return s[:46] + ("…" if len(s) > 46 else "")
+
+    @staticmethod
+    def _friendly_codex_tool_name(item: dict[str, Any]) -> str:
+        """Never dump raw multi-line PowerShell commands into the collapsed summary title!"""
+        itype = str(item.get("type") or "")
+        if itype == "commandExecution":
+            cmd = str(item.get("command") or "").lower()
+            if "ssh " in cmd or "ssh.exe" in cmd:
+                return "远程命令 (SSH)"
+            if "docker " in cmd:
+                return "Docker 命令"
+            if "sqlite" in cmd or "psql" in cmd:
+                return "数据库查询"
+            if "git " in cmd:
+                return "Git 命令"
+            if "pytest" in cmd or "unittest" in cmd:
+                return "运行测试"
+            if "curl " in cmd or "invoke-webrequest" in cmd or "invoke-restmethod" in cmd:
+                return "网络探测"
+            if "python" in cmd:
+                return "Python 脚本"
+            return "终端命令"
+        if itype == "fileChange":
+            changes = item.get("changes") or []
+            if len(changes) == 1 and isinstance(changes[0], dict) and changes[0].get("path"):
+                bn = Path(str(changes[0]["path"])).name
+                if bn and len(bn) <= 20:
+                    return f"修改 {bn}"
+            return "修改文件"
+        if itype == "mcpToolCall":
+            srv = str(item.get("server") or "").strip()
+            tl = str(item.get("tool") or "").strip()
+            combo = f"{srv}.{tl}".strip(".") or "MCP 工具"
+            return combo[:26] + ("…" if len(combo) > 26 else "")
+        if itype == "webSearch":
+            return "网页搜索"
+        if itype == "viewImage":
+            return "查看图片"
+        if itype in ("enteredReviewMode", "exitedReviewMode"):
+            return "代码审查"
+        raw = str(item.get("tool") or itype or "工具").strip()
+        clean = " ".join(raw.split())
+        return clean[:26] + ("…" if len(clean) > 26 else "")
 
     @staticmethod
     def _summarize_codex_item(item: dict[str, Any]) -> str:
@@ -658,6 +750,7 @@ class CodexAdapter:
         on_thinking: Callable[[str], Awaitable[None]] | None = None,
         on_text: Callable[[str], Awaitable[None]] | None = None,
         on_tool: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_fold_commentary: Callable[[], Awaitable[None]] | None = None,
         on_usage: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_diff: Callable[[str], Awaitable[None]] | None = None,
@@ -735,6 +828,10 @@ class CodexAdapter:
             prefix = "\n\n" if handler_entry.get("has_thinking_content") else ""
             collected_thinking.append(prefix + pre)
             handler_entry["has_thinking_content"] = True
+            focus_line = self._extract_focus_headline(pre)
+            if focus_line and on_progress:
+                handler_entry["last_focus_sent"] = focus_line
+                await on_progress({"focus": focus_line})
             if on_fold_commentary:
                 await on_fold_commentary()
 
@@ -748,12 +845,15 @@ class CodexAdapter:
             "has_thinking_content": False,
             "has_text_content": False,
             "agent_msg_phases": {},
+            "commentary_bufs": {},
             "streamed_agent_items": set(),
+            "last_focus_sent": "",
             "last_final_text": "",
             "last_commentary_text": "",
             "on_thinking": _wrap_thinking,
             "on_text": _wrap_text,
             "on_tool": on_tool,
+            "on_progress": on_progress,
             "on_fold_commentary": _wrap_fold_commentary,
             "on_usage": _wrap_usage,
             "on_diff": on_diff,

@@ -322,6 +322,8 @@ class ExtraEngineManager:
         effort: str = "medium",
         on_thinking: Callable[[str], Awaitable[None]] | None = None,
         on_text: Callable[[str], Awaitable[None]] | None = None,
+        on_tool: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         cfg = self.get_config(engine)
         spec = EXTRA_SPECS[engine]
@@ -333,15 +335,28 @@ class ExtraEngineManager:
             full_text = f"{prompt_text}\n\n{att_block}"
 
         if cfg["auth_mode"] == "cli":
-            return await self._run_cli_turn(engine, cfg, cwd, full_text, on_text)
+            return await self._run_cli_turn(
+                engine, cfg, cwd, full_text, on_text, on_progress=on_progress
+            )
 
         api_key = cfg.get("api_key", "").strip()
         if not api_key:
             raise RuntimeError(f"{spec['name']} 尚未登录或配置密钥，请点击左侧「{spec['name']}」卡片完成配置。")
 
         if cfg.get("protocol") == "anthropic":
-            return await self._stream_anthropic(cfg, use_model, effort, full_text, on_thinking, on_text)
-        return await self._stream_openai_compat(cfg, use_model, full_text, on_thinking, on_text)
+            return await self._stream_anthropic(
+                cfg, use_model, effort, full_text, on_thinking, on_text,
+                on_tool=on_tool, on_progress=on_progress,
+            )
+        return await self._stream_openai_compat(
+            cfg, use_model, full_text, on_thinking, on_text,
+            on_tool=on_tool, on_progress=on_progress,
+        )
+
+    @staticmethod
+    def _short_extra_tool_name(raw: str) -> str:
+        s = " ".join(str(raw or "工具").split()).strip()
+        return s[:26] + ("…" if len(s) > 26 else "")
 
     async def _run_cli_turn(
         self,
@@ -350,10 +365,14 @@ class ExtraEngineManager:
         cwd: str,
         full_text: str,
         on_text: Callable[[str], Awaitable[None]] | None,
+        on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
-        cli_exe = _find_cli(EXTRA_SPECS[engine]["cli_candidates"], cfg.get("cli_path", ""))
+        spec = EXTRA_SPECS[engine]
+        cli_exe = _find_cli(spec["cli_candidates"], cfg.get("cli_path", ""))
         if not cli_exe:
             raise RuntimeError(f"未找到 {engine} CLI 可执行文件")
+        if on_progress:
+            await on_progress({"focus": f"正在通过本地 {spec['name']} CLI 处理任务…"})
         env = _get_windows_proxy_env()
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         args = [cli_exe, "-p", full_text]
@@ -365,19 +384,31 @@ class ExtraEngineManager:
             env=env,
             creationflags=creationflags,
         )
+        chunks: list[str] = []
         try:
-            out_b, err_b = await proc.communicate()
+            assert proc.stdout is not None and proc.stderr is not None
+            while True:
+                data = await proc.stdout.read(2048)
+                if not data:
+                    break
+                piece = data.decode("utf-8", errors="replace")
+                if piece:
+                    chunks.append(piece)
+                    if on_text:
+                        await on_text(piece)
+            err_b = await proc.stderr.read()
+            await proc.wait()
         except asyncio.CancelledError:
             try:
                 proc.terminate()
             except Exception:
                 pass
             raise
-        text = out_b.decode("utf-8", errors="replace").strip()
+        text = "".join(chunks).strip()
         if not text and err_b:
             text = err_b.decode("utf-8", errors="replace").strip()
-        if text and on_text:
-            await on_text(text)
+            if text and on_text:
+                await on_text(text)
         return {"text": text, "thinking": "", "status": "done"}
 
     async def _stream_openai_compat(
@@ -387,6 +418,8 @@ class ExtraEngineManager:
         full_text: str,
         on_thinking: Callable[[str], Awaitable[None]] | None,
         on_text: Callable[[str], Awaitable[None]] | None,
+        on_tool: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         base = cfg["base_url"].rstrip("/")
         url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
@@ -403,6 +436,9 @@ class ExtraEngineManager:
         trust_env = not self._is_domestic_url(url)
         text_buf: list[str] = []
         think_buf: list[str] = []
+        seen_tools: set[str] = set()
+        if on_progress:
+            await on_progress({"focus": f"正在等待 {model} 思考与响应…"})
         stream_timeout = httpx.Timeout(connect=30.0, read=None, write=60.0, pool=30.0)
         async with httpx.AsyncClient(timeout=stream_timeout, verify=verify_ssl, trust_env=trust_env) as client:
             async with client.stream("POST", url, headers=headers, json=body) as resp:
@@ -425,9 +461,28 @@ class ExtraEngineManager:
                     delta = choices[0].get("delta") or {}
                     rc = delta.get("reasoning_content") or delta.get("reasoning") or ""
                     if rc:
+                        if not think_buf and on_progress:
+                            await on_progress({"focus": ""})
                         think_buf.append(rc)
                         if on_thinking:
                             await on_thinking(rc)
+                    tcs = delta.get("tool_calls") or []
+                    if isinstance(tcs, list) and on_tool:
+                        for tc in tcs:
+                            if not isinstance(tc, dict):
+                                continue
+                            fn = tc.get("function") or {}
+                            tname = fn.get("name")
+                            tid = str(tc.get("id") or f"tc-{tc.get('index', 0)}")
+                            if tname and tid not in seen_tools:
+                                seen_tools.add(tid)
+                                await on_tool({
+                                    "id": tid,
+                                    "name": self._short_extra_tool_name(tname),
+                                    "type": "tool",
+                                    "status": "done",
+                                    "detail": "",
+                                })
                     ct = delta.get("content") or ""
                     if ct:
                         text_buf.append(ct)
@@ -443,6 +498,8 @@ class ExtraEngineManager:
         full_text: str,
         on_thinking: Callable[[str], Awaitable[None]] | None,
         on_text: Callable[[str], Awaitable[None]] | None,
+        on_tool: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         base = cfg["base_url"].rstrip("/")
         url = base if base.endswith("/messages") else (f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages")
@@ -463,6 +520,8 @@ class ExtraEngineManager:
         trust_env = not self._is_domestic_url(url)
         text_buf: list[str] = []
         think_buf: list[str] = []
+        if on_progress:
+            await on_progress({"focus": f"正在等待 {model} 思考与响应…"})
         stream_timeout = httpx.Timeout(connect=30.0, read=None, write=60.0, pool=30.0)
         async with httpx.AsyncClient(timeout=stream_timeout, verify=verify_ssl, trust_env=trust_env) as client:
             async with client.stream("POST", url, headers=headers, json=body) as resp:
@@ -479,9 +538,22 @@ class ExtraEngineManager:
                         ev = json.loads(data_str)
                     except json.JSONDecodeError:
                         continue
-                    if ev.get("type") == "content_block_delta":
+                    etype = ev.get("type")
+                    if etype == "content_block_start" and on_tool:
+                        blk = ev.get("content_block") or {}
+                        if blk.get("type") == "tool_use":
+                            await on_tool({
+                                "id": str(blk.get("id") or f"tu-{ev.get('index', 0)}"),
+                                "name": self._short_extra_tool_name(blk.get("name") or "工具"),
+                                "type": "tool",
+                                "status": "done",
+                                "detail": "",
+                            })
+                    elif etype == "content_block_delta":
                         d = ev.get("delta") or {}
                         if d.get("type") == "thinking_delta" and d.get("thinking"):
+                            if not think_buf and on_progress:
+                                await on_progress({"focus": ""})
                             think_buf.append(d["thinking"])
                             if on_thinking:
                                 await on_thinking(d["thinking"])

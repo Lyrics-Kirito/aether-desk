@@ -403,6 +403,15 @@ function handleWsEvent(evt) {
       scrollToBottom();
       break;
     }
+    case "message_progress": {
+      if (evt.room_id !== state.activeRoomId) break;
+      const m = state.messages.find((x) => x.id === evt.msg_id);
+      if (!m) break;
+      m.meta = { ...(m.meta || {}), progress: evt.progress || {} };
+      updateMessageDom(m);
+      scrollToBottom();
+      break;
+    }
     case "message_updated": {
       const m = evt.message;
       if (!m || m.room_id !== state.activeRoomId) break;
@@ -972,13 +981,30 @@ function updateMessageDom(m) {
   const existing = document.querySelector(`[data-msg-id="${m.id}"]`);
   const next = buildMessageEl(m);
   if (existing) {
-    const oldDetails = [...existing.querySelectorAll("details")].map((d) => d.open);
-    const newDetails = [...next.querySelectorAll("details")];
-    newDetails.forEach((d, i) => { if (oldDetails[i] !== undefined) d.open = oldDetails[i]; });
+    const oldMap = new Map();
+    existing.querySelectorAll("details[data-drawer-key]").forEach((d) => {
+      oldMap.set(d.dataset.drawerKey, { open: d.open, streaming: existing.dataset.status === "streaming" });
+    });
+    next.querySelectorAll("details[data-drawer-key]").forEach((d) => {
+      const key = d.dataset.drawerKey;
+      const prev = oldMap.get(key);
+      if (!prev) return;
+      // Auto-collapse live steps checklist cleanly once message finishes streaming
+      if (key === "steps" && prev.streaming && m.status !== "streaming") {
+        d.open = false;
+      } else {
+        d.open = prev.open;
+      }
+    });
     existing.replaceWith(next);
   } else {
     appendMessageEl(m);
   }
+}
+
+function shortToolName(raw) {
+  const s = String(raw || "工具").replace(/\s+/g, " ").trim();
+  return s.length > 28 ? s.slice(0, 28) + "…" : s;
 }
 
 function buildMessageEl(m) {
@@ -1022,40 +1048,76 @@ function buildMessageEl(m) {
   const row = document.createElement("div");
   row.className = `msg-row ${m.sender}`;
   row.dataset.msgId = m.id;
+  row.dataset.status = m.status || "done";
   const isUser = m.sender === "user";
   const timeStr = new Date((m.created_at || Date.now() / 1000) * 1000).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
 
-  // Thinking drawer: ALWAYS collapsed by default!
-  // Both Antigravity & Codex (and all engines) show the pulsing blue dot while actively thinking/working!
+  // Unified live progress (Antigravity update_steps/update_focus & Codex turn/plan/updated/commentary)
   const isStreaming = m.status === "streaming";
   const runningTool = (m.tool_calls || []).find((t) => t.status === "running");
+  const prog = m.meta?.progress || {};
+  const progFocus = String(prog.focus || "").trim();
+  const progSteps = Array.isArray(prog.steps) ? prog.steps : [];
+
+  let focusHtml = "";
+  if (isStreaming && !m.content && progFocus) {
+    focusHtml = `
+      <div class="progress-focus-line" title="${escapeHtml(progFocus)}">
+        <span class="pulse-dot"></span>
+        <span class="progress-focus-text">${escapeHtml(progFocus)}</span>
+      </div>`;
+  }
+
+  let stepsHtml = "";
+  if (progSteps.length) {
+    const doneCnt = progSteps.filter((s) => s.status === "done").length;
+    const activeStep = progSteps.find((s) => s.status === "in_progress");
+    const stepSummary = isStreaming
+      ? activeStep
+        ? `执行进度 · ${doneCnt}/${progSteps.length}（${escapeHtml(shortToolName(activeStep.title))}）`
+        : `执行进度 · ${doneCnt}/${progSteps.length}`
+      : `任务清单 · 已完成 ${doneCnt}/${progSteps.length} 步`;
+    const stepItems = progSteps.map((s) => {
+      const st = s.status || "pending";
+      const icon = st === "done" ? "✓" : st === "in_progress" ? "●" : st === "failed" ? "✕" : st === "skipped" ? "–" : "○";
+      return `<div class="step-row st-${escapeHtml(st)}"><span class="step-glyph">${icon}</span><span class="step-title">${escapeHtml(s.title)}</span></div>`;
+    }).join("");
+    stepsHtml = `
+      <details class="drawer steps-drawer" data-drawer-key="steps" ${isStreaming ? "open" : ""}>
+        <summary>${SVG.chev}${isStreaming ? `<span class="pulse-dot"></span>` : ""}<span class="drawer-summary-text">${stepSummary}</span></summary>
+        <div class="steps-list">${stepItems}</div>
+      </details>`;
+  }
+
+  // Thinking drawer: ALWAYS collapsed by default!
+  // Both Antigravity & Codex (and all engines) show the pulsing blue dot while actively thinking/working!
   let thinkingHtml = "";
   if (m.thinking) {
     const isThinkingNow = isStreaming && !m.content;
     const label = isThinkingNow ? `思考中 · ${m.thinking.length} 字` : `已思考 · ${m.thinking.length} 字`;
     thinkingHtml = `
-      <details class="drawer">
-        <summary>${SVG.chev}${isThinkingNow ? `<span class="pulse-dot"></span>` : ""}<span>${label}</span></summary>
+      <details class="drawer" data-drawer-key="thinking">
+        <summary>${SVG.chev}${isThinkingNow ? `<span class="pulse-dot"></span>` : ""}<span class="drawer-summary-text">${label}</span></summary>
         <div class="thinking-body">${escapeHtml(m.thinking)}</div>
       </details>`;
   }
 
-  // Tool calls drawer: ALWAYS collapsed by default!
+  // Tool calls drawer: ALWAYS collapsed by default, strictly concise single-line summary!
   let toolsHtml = "";
   if (m.tool_calls && m.tool_calls.length) {
     const toolActive = Boolean(runningTool) || (isStreaming && !m.content && !m.thinking);
     const toolSummary = runningTool
-      ? `正在运行 ${escapeHtml(runningTool.name)}（共 ${m.tool_calls.length} 步）`
+      ? `正在运行 ${escapeHtml(shortToolName(runningTool.name))}（共 ${m.tool_calls.length} 步）`
       : toolActive
       ? `执行中 · 已完成 ${m.tool_calls.length} 项操作`
       : `已执行 ${m.tool_calls.length} 项操作`;
     const items = m.tool_calls.map((tc) => {
       const badge = tc.status === "running" ? "进行中" : tc.status === "failed" ? "失败" : "完成";
-      return `<div class="tool-item"><div class="tool-head"><span>${escapeHtml(tc.name)}</span><span class="muted-text">· ${badge}</span></div>${tc.detail ? `<div class="tool-detail">${escapeHtml(tc.detail)}</div>` : ""}</div>`;
+      return `<div class="tool-item"><div class="tool-head"><span>${escapeHtml(shortToolName(tc.name))}</span><span class="muted-text">· ${badge}</span></div>${tc.detail ? `<div class="tool-detail">${escapeHtml(tc.detail)}</div>` : ""}</div>`;
     }).join("");
     toolsHtml = `
-      <details class="drawer">
-        <summary>${SVG.chev}${toolActive ? `<span class="pulse-dot"></span>` : ""}<span>${toolSummary}</span></summary>
+      <details class="drawer" data-drawer-key="tools">
+        <summary>${SVG.chev}${toolActive ? `<span class="pulse-dot"></span>` : ""}<span class="drawer-summary-text">${toolSummary}</span></summary>
         <div class="tool-list">${items}</div>
       </details>`;
   }
@@ -1084,7 +1146,7 @@ function buildMessageEl(m) {
 
   const contentHtml = m.content
     ? renderMarkdown(m.content)
-    : isStreaming && !m.thinking && !(m.tool_calls && m.tool_calls.length)
+    : isStreaming && !m.thinking && !(m.tool_calls && m.tool_calls.length) && !progFocus && !progSteps.length
     ? `<span class="streaming-inline-hint"><span class="pulse-dot"></span><span>正在思考…</span></span>`
     : "";
 
@@ -1125,7 +1187,7 @@ function buildMessageEl(m) {
           ${isStreaming && m.content ? `<span class="streaming-meta-pill"><span class="pulse-dot"></span><span>输出中</span></span>` : ""}
           <span>${timeStr}</span>
         </div>
-        <div class="msg-bubble">${thinkingHtml}${toolsHtml}${contentHtml ? `<div class="msg-content">${contentHtml}</div>` : ""}${attHtml}</div>
+        <div class="msg-bubble">${focusHtml}${stepsHtml}${thinkingHtml}${toolsHtml}${contentHtml ? `<div class="msg-content">${contentHtml}</div>` : ""}${attHtml}</div>
         ${actionsHtml}
       </div>`;
   }

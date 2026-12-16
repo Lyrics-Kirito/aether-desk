@@ -1048,6 +1048,7 @@ body.light .chat-stage.drag-over::after { background: rgba(255, 255, 255, 0.92);
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  max-width: 100%;
   padding: 3px 8px 3px 4px;
   border-radius: 7px;
   cursor: pointer;
@@ -1055,6 +1056,69 @@ body.light .chat-stage.drag-over::after { background: rgba(255, 255, 255, 0.92);
   user-select: none;
   transition: background 0.14s, color 0.14s;
 }
+
+.drawer-summary-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+/* Unified Live Progress Focus & Native Steps Checklist (Antigravity + Codex) */
+.progress-focus-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  padding: 3px 10px 3px 8px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--agy-soft) 55%, var(--bg-surface));
+  border: 1px solid color-mix(in srgb, var(--agy-tint) 22%, var(--border-hairline));
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.progress-focus-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.steps-list {
+  margin-top: 4px;
+  margin-left: 8px;
+  padding: 6px 10px;
+  border-left: 1.5px solid var(--border-subtle);
+  border-radius: 0 8px 8px 0;
+  background: color-mix(in srgb, var(--bg-surface) 60%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.step-row {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--text-secondary);
+}
+
+.step-glyph {
+  width: 12px;
+  text-align: center;
+  flex-shrink: 0;
+  font-size: 11px;
+}
+
+.step-row.st-done { color: var(--text-muted); }
+.step-row.st-done .step-glyph { color: var(--ok-dot); font-weight: 700; }
+.step-row.st-in_progress { color: var(--text-primary); font-weight: 500; }
+.step-row.st-in_progress .step-glyph { color: var(--agy-tint); animation: pulse 1.2s infinite ease-in-out; }
+.step-row.st-failed .step-glyph { color: var(--err-dot); font-weight: 700; }
+.step-row.st-pending .step-glyph { color: var(--text-muted); opacity: 0.7; }
 
 .drawer > summary::-webkit-details-marker { display: none; }
 .drawer > summary:hover { background: var(--bg-hover); color: var(--text-secondary); }

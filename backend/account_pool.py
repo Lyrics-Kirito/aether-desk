@@ -1339,6 +1339,7 @@ class AccountPoolManager:
         effort: str = "medium",
         on_thinking: Callable[[str], Awaitable[None]] | None = None,
         on_text: Callable[[str], Awaitable[None]] | None = None,
+        on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         """Execute a live streaming turn through the active profile's Sub2API / relay gateway."""
         gw = self.get_active_gateway_config(engine)
@@ -1357,6 +1358,21 @@ class AccountPoolManager:
         verify_ssl = not self._is_ip_or_local(base)
         text_buf: list[str] = []
         think_buf: list[str] = []
+        focus_cleared = [False]
+
+        async def _clear_wait_focus() -> None:
+            if not focus_cleared[0] and on_progress:
+                focus_cleared[0] = True
+                await on_progress({"focus": ""})
+
+        async def _emit_thinking(chunk_txt: str) -> None:
+            await _clear_wait_focus()
+            think_buf.append(chunk_txt)
+            if on_thinking:
+                await on_thinking(chunk_txt)
+
+        if on_progress:
+            await on_progress({"focus": f"正在等待 {use_model} 思考与响应…"})
 
         stream_timeout = httpx.Timeout(connect=30.0, read=None, write=60.0, pool=30.0)
         async with httpx.AsyncClient(timeout=stream_timeout, verify=verify_ssl, trust_env=True) as client:
@@ -1384,9 +1400,7 @@ class AccountPoolManager:
                                 if not txt:
                                     continue
                                 if part.get("thought"):
-                                    think_buf.append(txt)
-                                    if on_thinking:
-                                        await on_thinking(txt)
+                                    await _emit_thinking(txt)
                                 else:
                                     text_buf.append(txt)
                                     if on_text:
@@ -1421,9 +1435,7 @@ class AccountPoolManager:
                             continue
                         delta = ev.get("delta") or {}
                         if delta.get("type") == "thinking_delta" and delta.get("thinking"):
-                            think_buf.append(delta["thinking"])
-                            if on_thinking:
-                                await on_thinking(delta["thinking"])
+                            await _emit_thinking(delta["thinking"])
                         elif delta.get("type") == "text_delta" and delta.get("text"):
                             text_buf.append(delta["text"])
                             if on_text:
@@ -1459,9 +1471,7 @@ class AccountPoolManager:
                             delta = ch.get("delta") or {}
                             rc = delta.get("reasoning_content") or delta.get("reasoning") or ""
                             if rc:
-                                think_buf.append(rc)
-                                if on_thinking:
-                                    await on_thinking(rc)
+                                await _emit_thinking(rc)
                             ct = delta.get("content") or ""
                             if ct:
                                 text_buf.append(ct)

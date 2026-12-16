@@ -302,7 +302,8 @@ class Coordinator:
                 f"1. **普通闲聊、问答或简单请求**：像正常群友一样自然简洁作答即可，不要刻意走流程，也不要无故 @ 对方。\n"
                 f"2. **复杂任务（开发、改文档、仿真、多文件工程等）**：请根据内容自主决定如何配合，发挥你的长处直接推进或给出清晰分工；严禁与伙伴同时覆盖同一个文件。\n"
                 f"3. **自主接力**：如果确实需要某位伙伴接棒执行、对齐方案或交叉核验，在回复中明确 `@对方名称` 即可，系统会自动把接力交给对方。\n"
-                f"4. **引用回复**：当用户消息附带 `[被引用内容]`（或 `[被引用思考过程]`）时，请优先结合该条历史发言针对性回应或开展后续工作。"
+                f"4. **引用回复**：当用户消息附带 `[被引用内容]`（或 `[被引用思考过程]`）时，请优先结合该条历史发言针对性回应或开展后续工作。\n"
+                f"5. **进度同步**：处理复杂多步任务时，善用原生步骤/进度工具回报阶段进展，正文保持聚焦结论与关键发现。"
             )
 
         collected_atts: list[dict[str, Any]] = []
@@ -445,6 +446,7 @@ class Coordinator:
         text_buf: list[str] = []
         tools_map: dict[str, dict[str, Any]] = {}
         tools_order: list[str] = []
+        progress_state: dict[str, Any] = {"focus": "", "steps": []}
         usage_info: dict[str, Any] = {}
         diff_holder: list[str] = []
 
@@ -490,6 +492,24 @@ class Coordinator:
                 }
             )
 
+        async def on_progress(patch: dict[str, Any]) -> None:
+            m = await ensure_msg_created()
+            if "focus" in patch:
+                progress_state["focus"] = str(patch["focus"] or "").strip()
+            if "steps" in patch and isinstance(patch["steps"], list):
+                progress_state["steps"] = list(patch["steps"])
+            await self.broadcast(
+                {
+                    "type": "message_progress",
+                    "room_id": room_id,
+                    "msg_id": m["id"],
+                    "progress": {
+                        "focus": progress_state["focus"],
+                        "steps": list(progress_state["steps"]),
+                    },
+                }
+            )
+
         async def on_fold_commentary() -> None:
             pre = "".join(text_buf).strip()
             if not pre:
@@ -505,6 +525,13 @@ class Coordinator:
                 "content": "",
                 "thinking": "".join(thinking_buf),
                 "tool_calls": ordered,
+                "meta": {
+                    **(m.get("meta") or {}),
+                    "progress": {
+                        "focus": progress_state["focus"],
+                        "steps": list(progress_state["steps"]),
+                    },
+                },
                 "status": "streaming",
             }
             await self.broadcast({"type": "message_updated", "message": snapshot})
@@ -541,6 +568,7 @@ class Coordinator:
                             effort="low" if fast_live else (room["codex_effort"] if engine == "codex" else room["agy_effort"]),
                             on_thinking=on_thinking,
                             on_text=on_text,
+                            on_progress=on_progress,
                         )
                         final_text = "".join(text_buf).strip() or res.get("text", "")
                         final_thinking = "".join(thinking_buf).strip() or res.get("thinking", "")
@@ -562,6 +590,7 @@ class Coordinator:
                             on_thinking=on_thinking,
                             on_text=on_text,
                             on_tool=on_tool,
+                            on_progress=on_progress,
                             on_fold_commentary=on_fold_commentary,
                             on_usage=on_usage,
                             on_diff=on_diff,
@@ -591,6 +620,7 @@ class Coordinator:
                             on_thinking=on_thinking,
                             on_text=on_text,
                             on_tool=on_tool,
+                            on_progress=on_progress,
                             on_usage=on_usage,
                         )
                         final_text = "".join(text_buf).strip() or res.get("text", "")
@@ -609,6 +639,8 @@ class Coordinator:
                             effort="low" if fast_live else "medium",
                             on_thinking=on_thinking,
                             on_text=on_text,
+                            on_tool=on_tool,
+                            on_progress=on_progress,
                         )
                         final_text = "".join(text_buf).strip() or res.get("text", "")
                         final_thinking = "".join(thinking_buf).strip() or res.get("thinking", "")
@@ -680,12 +712,21 @@ class Coordinator:
         msg = await ensure_msg_created()
         msg_id = msg["id"]
         ordered_tools = [tools_map[i] for i in tools_order]
+        final_meta: dict[str, Any] = {
+            "usage": usage_info,
+            "diff": diff_holder[-1] if diff_holder else "",
+        }
+        if progress_state.get("steps") or progress_state.get("focus"):
+            final_meta["progress"] = {
+                "focus": progress_state.get("focus", ""),
+                "steps": list(progress_state.get("steps") or []),
+            }
         updated = self.store.update_message(
             msg_id,
             content=final_text,
             thinking=final_thinking,
             tool_calls=ordered_tools,
-            meta={"usage": usage_info, "diff": diff_holder[-1] if diff_holder else ""},
+            meta=final_meta,
             status=status,
         )
         await self.broadcast({"type": "message_updated", "message": updated})

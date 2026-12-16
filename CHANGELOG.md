@@ -2,6 +2,12 @@
 
 记录「星屿 · Aether」从初始版本到当前版本的完整迭代历程。
 
+## v1.2.2 (2026-12-16)
+- **全引擎（Codex / Antigravity / Claude Code / DeepSeek Harness / 豆包）统一原生实时进度与简洁工具显示**：
+  - **工具运行标题极简单行化**：Codex 执行长命令时不再将整段原始 PowerShell 脚本塞进「正在运行」标题行，自动识别并简化为 `终端命令` / `远程命令 (SSH)` / `Docker 命令` / `数据库查询` / `Python 脚本` / `修改文件` 等清爽单行名称（点开折叠列表仍可完整查看原始命令与输出）；Antigravity 与扩展引擎同步统一为简洁中文工具名与单行防折行护栏。
+  - **原生实时步骤清单 & 动态焦点进度条**：自动解析并渲染 Antigravity 的 `update_steps` / `update_focus` 与 Codex 的 `turn/plan/updated` / `commentary` 焦点摘要，在执行期间以实时清单（`✓ / ● / ○`）与动态蓝点焦点条直观呈现每一步进展，任务完成后自动整洁收起并持久化进历史记录；`update_steps` / `update_focus` 不再混入「已执行 N 项操作」凑数。
+  - **全部 5 大引擎及中转网关齐平体验**：Claude Code（含本地 CLI 逐块实时流式输出与 Anthropic `tool_use` 展示）、DeepSeek Harness、豆包与 Sub2API 中转网关全部接入统一 `on_progress` 实时等待焦点、闪烁蓝点与简洁工具名。
+
 ## v1.2.1 (2026-12-16)
 - **彻底解除 10 分钟单轮执行硬超时，全面支持数小时至 24 小时+ 连续自治运行**：
   - 移除 `AntigravityAdapter`（原 600s）、`CodexAdapter`（原 600s）、`ExtraEngineManager`（原 180s/300s）与网关流式读取（原 180s）的人为单轮时长上限，改为轻量 2 秒子进程存活巡检 + 随时手动「中止」，彻底杜绝 `xhigh` / `max` / `Persistent` 深度长任务跑到第 10 分钟被强杀并丢掉未写完的正文；

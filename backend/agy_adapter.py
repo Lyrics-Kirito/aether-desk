@@ -404,12 +404,42 @@ class AntigravityAdapter:
             if text and handler.get("on_text"):
                 await handler["on_text"](text)
         elif utype in ("tool_call", "tool_call_update"):
+            raw_name = str(update.get("name") or update.get("title") or "tool").strip()
+            args = update.get("args") or update.get("rawInput") or {}
+            if not isinstance(args, dict):
+                args = {}
+
+            # Native Antigravity progress UI tools -> render as live steps checklist & focus bar
+            # instead of cluttering the collapsed raw tool call count!
+            if raw_name == "update_steps":
+                raw_steps = args.get("steps")
+                if isinstance(raw_steps, list) and handler.get("on_progress"):
+                    norm_steps = []
+                    for st in raw_steps:
+                        if not isinstance(st, dict):
+                            continue
+                        title = str(st.get("title") or st.get("step") or "").strip()
+                        status_val = str(st.get("status") or "pending").strip().lower()
+                        if status_val == "completed":
+                            status_val = "done"
+                        elif status_val == "inprogress":
+                            status_val = "in_progress"
+                        if title:
+                            norm_steps.append({"title": title, "status": status_val})
+                    if norm_steps:
+                        await handler["on_progress"]({"steps": norm_steps})
+                return
+            if raw_name == "update_focus":
+                focus_txt = str(args.get("focus") or "").strip()
+                if focus_txt and handler.get("on_progress"):
+                    await handler["on_progress"]({"focus": focus_txt})
+                return
+
             if handler.get("on_tool"):
-                args = update.get("args") or update.get("rawInput") or {}
                 res = update.get("result") or update.get("rawOutput")
                 status = update.get("status") or ("running" if utype == "tool_call" else "done")
                 detail = ""
-                if isinstance(args, dict) and args:
+                if args:
                     detail = json.dumps(args, ensure_ascii=False)[:240]
                 if res is not None:
                     res_str = res if isinstance(res, str) else json.dumps(res, ensure_ascii=False)
@@ -417,7 +447,7 @@ class AntigravityAdapter:
                 await handler["on_tool"](
                     {
                         "id": update.get("toolCallId") or uuid.uuid4().hex[:8],
-                        "name": update.get("name") or update.get("title") or "tool",
+                        "name": self._friendly_tool_name(raw_name, args),
                         "type": update.get("kind") or "tool",
                         "status": "done" if status in ("completed", "done") else ("failed" if status == "failed" else "running"),
                         "detail": detail,
@@ -426,6 +456,42 @@ class AntigravityAdapter:
         elif utype == "usage_update":
             if handler.get("on_usage"):
                 await handler["on_usage"](update)
+
+    @staticmethod
+    def _friendly_tool_name(name: str, args: dict[str, Any]) -> str:
+        """Keep the running tool summary clean, concise, and strictly single-line."""
+        n = (name or "tool").strip()
+        if n == "run_command":
+            summary = str(args.get("toolSummary") or "").strip()
+            if summary:
+                s = " ".join(summary.split())
+                return s[:26] + ("…" if len(s) > 26 else "")
+            return "终端命令"
+        if n in ("read_file", "view_file", "view_file_outline"):
+            p = str(args.get("Path") or args.get("AbsolutePath") or args.get("path") or "").strip()
+            if p:
+                bn = Path(p).name
+                if bn and len(bn) <= 20:
+                    return f"读取 {bn}"
+            return "读取文件"
+        if n in ("edit_file", "replace_file_content", "multi_replace_file_content"):
+            p = str(args.get("Path") or args.get("TargetFile") or args.get("path") or "").strip()
+            if p:
+                bn = Path(p).name
+                if bn and len(bn) <= 20:
+                    return f"编辑 {bn}"
+            return "编辑文件"
+        if n in ("write_file", "write_to_file"):
+            return "写入文件"
+        if n in ("list_dir", "find_by_name", "grep_search"):
+            return "检索文件"
+        if n == "search_web":
+            return "网页搜索"
+        if n == "invoke_subagent":
+            role = str(args.get("Role") or "").strip()
+            return f"子任务 · {role[:16]}" if role else "调用子智能体"
+        clean = " ".join(n.split())
+        return clean[:26] + ("…" if len(clean) > 26 else "")
 
     async def _run_agy_cli(self, *args: str, timeout: float = 15.0) -> str:
         if self._wsl_user and self._wsl_mgr:
@@ -593,6 +659,7 @@ class AntigravityAdapter:
         on_thinking: Callable[[str], Awaitable[None]] | None = None,
         on_text: Callable[[str], Awaitable[None]] | None = None,
         on_tool: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_usage: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         await self.ensure_started()
@@ -729,6 +796,7 @@ class AntigravityAdapter:
             "on_thinking": _wrap_thinking,
             "on_text": _wrap_text,
             "on_tool": on_tool,
+            "on_progress": on_progress,
             "on_usage": _wrap_usage,
         }
         self._session_handlers[session_id] = handler_entry
