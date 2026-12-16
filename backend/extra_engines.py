@@ -63,7 +63,7 @@ EXTRA_SPECS: dict[str, dict[str, Any]] = {
         "default_base_url": "https://api.meta.ai/v1",
         "cli_candidates": ["muse", "muse.exe", "muse.cmd"],
         "install_cmd": "irm https://dev.meta.ai/install.ps1 | iex",
-        "install_hint": "支持 Meta 官方账号浏览器登录（Muse 订阅直连，通过官方 Muse Code CLI）、Meta Model API Key 或 Sub2API 等兼容网关",
+        "install_hint": "对接 Meta 开发者端 Muse Code CLI（需开发者端订阅，与消费端 Muse 免费版额度不互通）、Meta Model API Key 或 Sub2API 兼容网关",
         "default_model": "muse-spark-1.3",
         "default_effort": "high",
         "efforts": [

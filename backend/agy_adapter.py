@@ -82,6 +82,26 @@ class AntigravityAdapter:
     def is_session_loaded(self, session_id: str | None) -> bool:
         return bool(session_id and session_id in self._session_cwds)
 
+    async def try_resume_session(self, session_id: str | None, cwd: str) -> bool:
+        """Attempt to resume an existing disk-backed ACP session before prompt assembly.
+        Prevents replaying 40 historical messages on top of an already-restored session after app restart!"""
+        if not session_id:
+            return False
+        if session_id in self._session_cwds:
+            return True
+        try:
+            await self.ensure_started()
+            acp_cwd = win_to_wsl_path(cwd) if self._wsl_user else cwd
+            await self.rpc(
+                "session/load",
+                {"sessionId": session_id, "cwd": acp_cwd, "mcpServers": []},
+                timeout=20.0,
+            )
+            self._session_cwds[session_id] = cwd
+            return True
+        except Exception:
+            return False
+
     def get_active_session_id(self, room_id: str) -> str | None:
         """Return the currently running ACP sessionId for a room (works even on Turn #1!)."""
         for sid, h in self._session_handlers.items():

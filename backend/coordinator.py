@@ -898,13 +898,18 @@ class Coordinator:
             msgs = msgs[-40:]
         latest_seq = msgs[-1]["seq"] if msgs else last_seq
 
+        is_single = len(room["members"]) <= 1
         my_name = ENGINE_LABELS.get(engine, engine)
         peers = [ENGINE_LABELS.get(m, m) for m in room["members"] if m != engine]
         peer_name = "、".join(peers) if peers else "其他伙伴"
         share_mode = normalize_thought_share(room.get("thought_share"))
+        just_became_group = (not is_single) and any(
+            m.get("kind") == "divider" and "加入当前对话" in (m.get("content") or "")
+            for m in msgs
+        )
 
         lines: list[str] = []
-        if need_full_intro:
+        if (not is_single) and (need_full_intro or just_became_group):
             lines.append(
                 f"你现在身处多智能体协作群聊「{room['title']}」，你的身份是 **{my_name}**，"
                 f"群里还有用户以及 AI 伙伴 **{peer_name}**。当前工作区目录：`{room['workspace_dir']}`。\n"
@@ -918,14 +923,14 @@ class Coordinator:
             )
 
         # Pure-fact live peer status (when thought_share != 'off' & multi-member room)
-        if share_mode != "off" and len(room["members"]) > 1:
+        if share_mode != "off" and not is_single:
             facts_blk = self._build_peer_facts_block(room, engine)
             if facts_blk:
                 lines.append(f"### 同席伙伴实时态势（纯事实，防冲突/便统合）\n{facts_blk}")
 
         # Optional 0ms local thought digest ONLY when share_mode == 'digest' AND NOT blind cross-review!
         digest_eligible_ids: set[str] = set()
-        if share_mode == "digest" and not override_readonly and len(room["members"]) > 1:
+        if share_mode == "digest" and not override_readonly and not is_single:
             peer_ai_with_think = [
                 m["id"]
                 for m in msgs
@@ -938,6 +943,8 @@ class Coordinator:
         steered_seen = self._steered_msg_ids.get(room["id"], {}).get(engine, set())
         collected_atts: list[dict[str, Any]] = []
         transcript_lines: list[str] = []
+        single_direct_user_text: str | None = None
+        chat_entries_added = 0
         for m in msgs:
             if m["kind"] == "divider":
                 txt = (m.get("content") or "").strip()
@@ -966,8 +973,14 @@ class Coordinator:
                     transcript_lines.append(f"[{who}]{qblock}\n{body}")
                 else:
                     transcript_lines.append(f"[{who}]{qblock}")
+                chat_entries_added += 1
             elif body:
                 transcript_lines.append(f"[{who}]: {body}")
+                chat_entries_added += 1
+                if is_single and m["sender"] == "user" and chat_entries_added == 1 and len(transcript_lines) == 1:
+                    single_direct_user_text = body
+                else:
+                    single_direct_user_text = None
             if m["id"] in digest_eligible_ids:
                 dig = self._extract_thought_digest(m.get("thinking", ""), max_chars=280)
                 if dig:
@@ -975,11 +988,14 @@ class Coordinator:
             if m.get("attachments"):
                 collected_atts.extend(m["attachments"])
 
-        if transcript_lines:
-            lines.append("### 群聊最新消息记录")
+        # Pure 1-on-1 single-turn fast path: send raw user prompt directly (0 extra wrapper tokens, identical to native Desktop!)
+        if is_single and single_direct_user_text is not None and len(transcript_lines) == 1 and not lines:
+            lines.append(single_direct_user_text)
+        elif transcript_lines:
+            lines.append("### 历史对话记录" if is_single else "### 群聊最新消息记录")
             lines.extend(transcript_lines)
         if role_directive:
-            lines.append("### 本轮协作指令")
+            lines.append("### 本轮指令" if is_single else "### 本轮协作指令")
             lines.append(role_directive)
         if extra_attachments:
             collected_atts.extend(extra_attachments)
@@ -1126,6 +1142,20 @@ class Coordinator:
                     await self.broadcast({"type": "message_created", "message": div})
             except Exception:
                 pass
+
+        # Before assembling prompt for Antigravity after an app restart, try resuming its saved disk session first!
+        # If `session/load` succeeds, Antigravity already holds all prior turns -> send ONLY genuinely new messages (0 duplicate replay!).
+        if (
+            engine == "antigravity"
+            and room.get("agy_session_id")
+            and not (self.account_pool and self.account_pool.get_active_gateway_config("antigravity"))
+            and not self.agy.is_session_loaded(room.get("agy_session_id"))
+            and hasattr(self.agy, "try_resume_session")
+        ):
+            resumed = await self.agy.try_resume_session(room.get("agy_session_id"), room["workspace_dir"])
+            if not resumed:
+                self.store.update_room(room_id, agy_session_id=None, agy_last_seen_seq=0)
+                room = self.store.get_room(room_id) or room
 
         prompt_text, attachments, latest_seq = self._build_incremental_prompt(
             room, engine, role_directive, extra_attachments, override_readonly=override_readonly

@@ -3139,9 +3139,9 @@ const ENGINE_POOL_META = {
     defaultBase: "https://api.meta.ai/v1",
     defaultProto: "openai",
     addPlaceholder: "新辅号备注（如：Meta 辅号 2 / Meta Model API / Sub2API）",
-    isolationSummary: "原生支持 <strong><code>XDG_CONFIG_HOME / MUSE_AUTH_PATH</code> 独立隔离（无需 WSL 2，多 Meta 账号永久常驻）</strong>，同时支持 Meta Model API Key 与 Sub2API / 兼容中转池自动无缝切换。",
-    defaultEmptyHint: "主号支持 Meta 官方浏览器 OAuth 直连（免 API Key）、Meta Model API Key 或 Sub2API 中转",
-    backupEmptyHint: "点击「Meta 官方登录」将在独立目录完成浏览器授权（零干扰主号），也支持 API Key / 中转",
+    isolationSummary: "对接 Meta 开发者端 <strong>Muse Code CLI / Meta Model API</strong>，原生支持 <code>XDG_CONFIG_HOME / MUSE_AUTH_PATH</code> 独立目录多号隔离（无需 WSL 2）。<br/>提示：消费端「Muse 免费版桌面端（含每周 1 亿及邀请码 10 亿词元）」与开发者端额度体系独立、暂不互通；CLI 浏览器登录需开发者端订阅（Everyday $5/月起），也可直接接入 Meta Model API Key 或 Sub2API 中转。",
+    defaultEmptyHint: "主号支持 Meta 开发者端 CLI OAuth 登录（需开发者端订阅）、Meta Model API Key 或 Sub2API 中转",
+    backupEmptyHint: "点击「Meta 官方登录」将在独立目录完成开发者端 CLI 授权（零干扰主号），也支持 API Key / 中转",
     officialUrl: "https://dev.meta.ai/",
   },
   deepseek: {
@@ -3307,7 +3307,7 @@ function renderCliInstallerBanner(engine) {
     box.className = "acc-cli-card missing";
     const storeHint = engine === "muse" && info.muse_store_detected
       ? `<div class="muted-text" style="padding:6px 8px;border-radius:7px;background:var(--agy-soft);color:var(--text-primary);line-height:1.5">
-           💡 检测到本机已安装微软商店版 Muse 桌面端（受 Windows 沙盒隔离，外部软件无法直读其登录态）；点击右侧按钮即可一键安装 Meta 官方 CLI 并用同一 Meta 账号浏览器登录直连。
+           💡 检测到本机已安装消费端微软商店版 Muse 桌面端：该桌面端与开发者端 Muse Code CLI 属于两套独立额度体系，消费端免费额度（含 10 亿邀请词元）暂不互通；若已开通开发者端 Muse Code 订阅，可点击右侧一键安装 CLI 登录，否则请使用下方 API Key 或 Sub2API 中转。
          </div>`
       : "";
     const errLine = stage === "error" && st.error
