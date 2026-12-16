@@ -1,7 +1,7 @@
-"""Pluggable adapters for Claude Code, DeepSeek Harness, and 豆包 (Doubao).
+"""Pluggable adapters for Claude Code, Muse (Meta Muse Code / Muse Spark), DeepSeek Harness, and 豆包 (Doubao).
 
 Each engine supports:
-1. Native CLI / Official OAuth web login entry (e.g. `claude login`, DeepSeek/Volcengine portals)
+1. Native CLI / Official OAuth web login entry (e.g. `claude login`, `muse` browser login, DeepSeek/Volcengine portals)
 2. Official API Key login
 3. Compatible proxy gateway login (e.g. Sub2API / OneAPI / custom Base URL + API Key)
 """
@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import webbrowser
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -38,6 +39,32 @@ EXTRA_SPECS: dict[str, dict[str, Any]] = {
             {"id": "claude-opus-4-6", "name": "Claude Opus 4.6"},
             {"id": "claude-sonnet-4-6", "name": "Claude Sonnet 4.6"},
             {"id": "claude-haiku-4-5", "name": "Claude Haiku 4.5"},
+        ],
+    },
+    "muse": {
+        "name": "Muse",
+        "protocol": "openai",
+        "official_url": "https://dev.meta.ai/",
+        "default_base_url": "https://api.meta.ai/v1",
+        "cli_candidates": ["muse", "muse.exe", "muse.cmd"],
+        "install_hint": "支持本机 Muse Code CLI（Windows PowerShell 安装：irm https://dev.meta.ai/install.ps1 | iex）、Meta Model 官方 API Key 或 Sub2API 等兼容网关",
+        "default_model": "muse-spark-1.3",
+        "default_effort": "high",
+        "efforts": [
+            {"value": "minimal", "label": "Minimal"},
+            {"value": "low", "label": "Low"},
+            {"value": "medium", "label": "Medium"},
+            {"value": "high", "label": "High"},
+            {"value": "xhigh", "label": "XHigh"},
+            {"value": "max", "label": "Max"},
+        ],
+        "models": [
+            {"id": "muse-wonder-full-1.0", "name": "Muse Wonder Full 1.0"},
+            {"id": "muse-wonder-1.0", "name": "Muse Wonder 1.0"},
+            {"id": "muse-spark-1.3", "name": "Muse Spark 1.3"},
+            {"id": "muse-spark-1.3-contributor", "name": "Muse Spark 1.3 Contributor"},
+            {"id": "muse-spark-1.2", "name": "Muse Spark 1.2"},
+            {"id": "muse-ember-1.1", "name": "Muse Ember 1.1"},
         ],
     },
     "deepseek": {
@@ -78,19 +105,28 @@ def _find_cli(candidates: list[str], custom_path: str = "") -> str | None:
         found = shutil.which(c)
         if found:
             return found
-    # Check common npm global bin on Windows
+    # Check common Windows CLI install locations (npm global, ~/.local/bin, ~/.muse/bin, LocalAppData)
+    extra_dirs: list[Path] = []
     appdata = os.environ.get("APPDATA", "")
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    home = Path.home()
     if appdata:
-        npm_bin = Path(appdata) / "npm"
+        extra_dirs.append(Path(appdata) / "npm")
+    if local_app:
+        extra_dirs.extend([Path(local_app) / "muse" / "bin", Path(local_app) / "Programs" / "muse"])
+    extra_dirs.extend([home / ".muse" / "bin", home / ".local" / "bin", home / ".cargo" / "bin"])
+    for d in extra_dirs:
+        if not d.is_dir():
+            continue
         for c in candidates:
-            p = npm_bin / c
+            p = d / c
             if p.is_file():
                 return str(p)
     return None
 
 
 class ExtraEngineManager:
-    """Manages configuration, authentication, and streaming turns for Claude / DeepSeek / Doubao."""
+    """Manages configuration, authentication, and streaming turns for Claude / Muse / DeepSeek / Doubao."""
 
     def __init__(self, store: Store) -> None:
         self.store = store
@@ -108,13 +144,14 @@ class ExtraEngineManager:
             "base_url": saved.get("base_url") or spec["default_base_url"],
             "api_key": saved.get("api_key") or "",
             "model": saved.get("model") or spec["default_model"],
+            "effort": saved.get("effort") or spec.get("default_effort") or "medium",
             "custom_models": saved.get("custom_models") or [],
             "cli_path": saved.get("cli_path") or "",
         }
 
     def save_config(self, engine: str, updates: dict[str, Any]) -> dict[str, Any]:
         cfg = self.get_config(engine)
-        for k in ("auth_mode", "protocol", "base_url", "api_key", "model", "custom_models", "cli_path"):
+        for k in ("auth_mode", "protocol", "base_url", "api_key", "model", "effort", "custom_models", "cli_path"):
             if k in updates and updates[k] is not None:
                 cfg[k] = updates[k]
         self.store.set_setting(self._cfg_key(engine), cfg)
@@ -164,8 +201,9 @@ class ExtraEngineManager:
             "official_url": spec["official_url"],
             "install_hint": spec["install_hint"],
             "default_model": cfg["model"],
+            "default_effort": cfg["effort"],
             "models": models,
-            "efforts": [
+            "efforts": spec.get("efforts") or [
                 {"value": "low", "label": "Low"},
                 {"value": "medium", "label": "Medium"},
                 {"value": "high", "label": "High"},
@@ -221,10 +259,17 @@ class ExtraEngineManager:
                     )
                 else:
                     url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+                    test_body: dict[str, Any] = {
+                        "model": model,
+                        "max_tokens": 128 if engine == "muse" else 16,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    }
+                    if engine == "muse" and not model.lower().endswith("-contributor"):
+                        test_body["reasoning_effort"] = "minimal"
                     resp = await client.post(
                         url,
                         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                        json={"model": model, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]},
+                        json=test_body,
                     )
                 if resp.status_code < 400:
                     return {"ok": True, "message": f"连接成功！模型 {model} 响应正常（HTTP {resp.status_code}）。"}
@@ -246,6 +291,11 @@ class ExtraEngineManager:
                 subprocess.Popen([cli_exe, "login"], env=env)
                 self.save_config(engine, {"auth_mode": "cli", "cli_path": cli_exe})
                 return {"ok": True, "message": "已启动 Claude Code 原生 OAuth 登录窗口，请完成授权。"}
+            if engine == "muse" and cli_exe:
+                env = _get_windows_proxy_env()
+                subprocess.Popen([cli_exe], env=env)
+                self.save_config(engine, {"auth_mode": "cli", "cli_path": cli_exe})
+                return {"ok": True, "message": "已启动本机 Muse Code CLI（可在终端完成浏览器登录或 /login），并自动切换为本机 CLI 模式。"}
             # Open official web login / console portal in browser
             webbrowser.open(spec["official_url"])
             return {
@@ -335,6 +385,16 @@ class ExtraEngineManager:
             full_text = f"{prompt_text}\n\n{att_block}"
 
         if cfg["auth_mode"] == "cli":
+            if engine == "muse":
+                return await self._run_muse_cli_turn(
+                    cfg,
+                    cwd,
+                    full_text,
+                    on_thinking=on_thinking,
+                    on_text=on_text,
+                    on_tool=on_tool,
+                    on_progress=on_progress,
+                )
             return await self._run_cli_turn(
                 engine, cfg, cwd, full_text, on_text, on_progress=on_progress
             )
@@ -343,14 +403,16 @@ class ExtraEngineManager:
         if not api_key:
             raise RuntimeError(f"{spec['name']} 尚未登录或配置密钥，请点击左侧「{spec['name']}」卡片完成配置。")
 
+        use_effort = effort or cfg.get("effort") or spec.get("default_effort") or "medium"
         if cfg.get("protocol") == "anthropic":
             return await self._stream_anthropic(
-                cfg, use_model, effort, full_text, on_thinking, on_text,
+                cfg, use_model, use_effort, full_text, on_thinking, on_text,
                 on_tool=on_tool, on_progress=on_progress,
             )
         return await self._stream_openai_compat(
             cfg, use_model, full_text, on_thinking, on_text,
             on_tool=on_tool, on_progress=on_progress,
+            engine=engine, effort=use_effort,
         )
 
     @staticmethod
@@ -411,6 +473,169 @@ class ExtraEngineManager:
                 await on_text(text)
         return {"text": text, "thinking": "", "status": "done"}
 
+    async def _run_muse_cli_turn(
+        self,
+        cfg: dict[str, Any],
+        cwd: str,
+        full_text: str,
+        *,
+        on_thinking: Callable[[str], Awaitable[None]] | None = None,
+        on_text: Callable[[str], Awaitable[None]] | None = None,
+        on_tool: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    ) -> dict[str, Any]:
+        """Run local Meta Muse Code CLI (`muse exec --json --no-session-log --prompt-file ...`)
+        with real-time JSONL progress, checklist, tool, reasoning, and text streaming."""
+        spec = EXTRA_SPECS["muse"]
+        cli_exe = _find_cli(spec["cli_candidates"], cfg.get("cli_path", ""))
+        if not cli_exe:
+            raise RuntimeError(f"未找到本机 Muse Code CLI。安装方式：{spec['install_hint']}")
+        if on_progress:
+            await on_progress({"focus": "正在通过本地 Muse Code CLI 规划与执行…"})
+
+        env = _get_windows_proxy_env()
+        saved_key = (cfg.get("api_key") or "").strip()
+        if saved_key:
+            env.setdefault("META_API_KEY", saved_key)
+            env.setdefault("MODEL_API_KEY", saved_key)
+
+        prompt_file: Path | None = None
+        try:
+            fd, tmp_name = tempfile.mkstemp(prefix="aether_muse_", suffix=".txt")
+            os.close(fd)
+            prompt_file = Path(tmp_name)
+            prompt_file.write_text(full_text, encoding="utf-8")
+
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            args = [cli_exe, "exec", "--json", "--no-session-log", "--prompt-file", str(prompt_file)]
+            proc = await asyncio.create_subprocess_exec(
+                *args,
+                cwd=cwd or None,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+                creationflags=creationflags,
+                limit=16 * 1024 * 1024,
+            )
+            text_buf: list[str] = []
+            think_buf: list[str] = []
+            terminal_text = ""
+            tool_seq = 0
+            try:
+                assert proc.stdout is not None and proc.stderr is not None
+                while True:
+                    raw = await proc.stdout.readline()
+                    if not raw:
+                        break
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        # Plain-text fallback if CLI emits non-JSON output
+                        text_buf.append(line + "\n")
+                        if on_text:
+                            await on_text(line + "\n")
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+                    ptype = str(ev.get("payload_type") or ev.get("type") or "").strip()
+                    pl = ev.get("payload") if isinstance(ev.get("payload"), dict) else ev
+
+                    if ptype == "todo.snapshot.updated" and on_progress:
+                        raw_items = pl.get("todos") or pl.get("items") or pl.get("steps") or []
+                        norm_steps = []
+                        for st in raw_items:
+                            if not isinstance(st, dict):
+                                continue
+                            title = str(st.get("title") or st.get("content") or st.get("task") or st.get("step") or "").strip()
+                            raw_st = str(st.get("status") or "pending").strip().lower()
+                            st_val = (
+                                "done" if raw_st in ("done", "completed")
+                                else "in_progress" if raw_st in ("in_progress", "inprogress", "running", "active")
+                                else "failed" if raw_st in ("failed", "error")
+                                else "pending"
+                            )
+                            if title:
+                                norm_steps.append({"title": title, "status": st_val})
+                        if norm_steps:
+                            await on_progress({"steps": norm_steps})
+                    elif ptype.startswith("task.lifecycle.") and on_progress:
+                        msg = str(pl.get("summary") or pl.get("message") or pl.get("phase") or ptype.split(".")[-1]).strip()
+                        if msg:
+                            await on_progress({"focus": msg[:60]})
+                    elif ("tool" in ptype) and on_tool:
+                        tool_seq += 1
+                        tname = str(pl.get("tool_name") or pl.get("name") or "工具").strip()
+                        tid = str(pl.get("tool_call_id") or pl.get("call_id") or pl.get("id") or f"muse-t-{tool_seq}")
+                        ok_flag = pl.get("ok")
+                        st_str = "running" if ("start" in ptype or "call" in ptype and "result" not in ptype) else (
+                            "failed" if (ok_flag is False or pl.get("error")) else "done"
+                        )
+                        det = str(pl.get("output") or pl.get("summary") or pl.get("error") or "")[:240]
+                        await on_tool({
+                            "id": tid,
+                            "name": self._short_extra_tool_name(tname),
+                            "type": "tool",
+                            "status": st_str,
+                            "detail": det,
+                        })
+                    elif ("reason" in ptype or "thought" in ptype or "thinking" in ptype):
+                        delta = str(pl.get("delta") or pl.get("text") or pl.get("content") or "")
+                        if delta:
+                            think_buf.append(delta)
+                            if on_thinking:
+                                await on_thinking(delta)
+                    elif ptype == "run.terminal.completed":
+                        terminal_text = str(
+                            pl.get("final_output")
+                            or pl.get("output")
+                            or pl.get("text")
+                            or pl.get("summary")
+                            or pl.get("message")
+                            or ""
+                        ).strip()
+                    elif ("message" in ptype or "assistant" in ptype or "text" in ptype or "delta" in ptype):
+                        delta = str(pl.get("delta") or pl.get("text") or pl.get("content") or "")
+                        if delta:
+                            text_buf.append(delta)
+                            if on_text:
+                                await on_text(delta)
+
+                err_b = await proc.stderr.read()
+                rc = await proc.wait()
+            except asyncio.CancelledError:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                raise
+
+            final_text = "".join(text_buf).strip()
+            if not final_text and terminal_text:
+                final_text = terminal_text
+                if on_text:
+                    await on_text(terminal_text)
+            if not final_text and err_b:
+                err_s = err_b.decode("utf-8", errors="replace").strip()
+                if rc != 0:
+                    raise RuntimeError(f"Muse Code CLI 退出码 {rc}：{err_s[:300]}")
+                final_text = err_s
+                if final_text and on_text:
+                    await on_text(final_text)
+            return {
+                "text": final_text,
+                "thinking": "".join(think_buf).strip(),
+                "status": "done",
+            }
+        finally:
+            if prompt_file and prompt_file.exists():
+                try:
+                    prompt_file.unlink()
+                except Exception:
+                    pass
+
     async def _stream_openai_compat(
         self,
         cfg: dict[str, Any],
@@ -420,6 +645,9 @@ class ExtraEngineManager:
         on_text: Callable[[str], Awaitable[None]] | None,
         on_tool: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        *,
+        engine: str = "",
+        effort: str = "",
     ) -> dict[str, Any]:
         base = cfg["base_url"].rstrip("/")
         url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
@@ -427,11 +655,19 @@ class ExtraEngineManager:
             "Authorization": f"Bearer {cfg['api_key'].strip()}",
             "Content-Type": "application/json",
         }
-        body = {
+        body: dict[str, Any] = {
             "model": model,
             "messages": [{"role": "user", "content": full_text}],
             "stream": True,
         }
+        # Meta Model API supports reasoning_effort (minimal..max) on Muse Spark/Wonder/Ember
+        # except *-contributor variants (and never send "none" which triggers HTTP 400).
+        if (
+            engine == "muse"
+            and effort in ("minimal", "low", "medium", "high", "xhigh", "max")
+            and not model.lower().endswith("-contributor")
+        ):
+            body["reasoning_effort"] = effort
         verify_ssl = not self._is_ip_or_local(url)
         trust_env = not self._is_domestic_url(url)
         text_buf: list[str] = []

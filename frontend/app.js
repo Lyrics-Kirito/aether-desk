@@ -4,6 +4,7 @@ const SVG = {
   codex: `<svg class="svg-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7.5 4.33v8.66L12 20.33 4.5 16V7.33L12 3z"/><circle cx="12" cy="11.66" r="2.5"/></svg>`,
   agy: `<svg class="svg-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.6 6.4L21 12l-6.4 2.6L12 21l-2.6-6.4L3 12l6.4-2.6L12 3z"/></svg>`,
   claude: `<svg class="svg-14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6 5.6 18.4"/></svg>`,
+  muse: `<svg class="svg-14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.5 15.2 9 21.5 12l-6.3 3L12 21.5 8.8 15 2.5 12l6.3-3L12 2.5Z"/><circle cx="12" cy="12" r="2.1"/></svg>`,
   deepseek: `<svg class="svg-14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="M8 14c1.5-2.5 3.5-4 8-5-1 4.5-2.5 6.5-5 8"/></svg>`,
   doubao: `<svg class="svg-14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4c4.5 0 8 3.6 8 8s-3.5 8-8 8-8-3.6-8-8 3.5-8 8-8Z"/><path d="M9 11.5c1-1.5 2-1.5 3 0s2 1.5 3 0"/></svg>`,
   group: `<svg class="svg-14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="12" r="5"/><circle cx="15" cy="12" r="5"/></svg>`,
@@ -23,7 +24,7 @@ const SVG = {
   ask: `<svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M9.5 9.5h5"/><path d="M9.5 12.5h3"/></svg>`,
 };
 
-// Extensible 5-agent registry (all support native login + official API + Sub2API/compatible gateway!)
+// Extensible 6-agent registry (all support native login/CLI + official API + Sub2API/compatible gateway!)
 const AGENT_REGISTRY = [
   {
     id: "codex",
@@ -47,6 +48,14 @@ const AGENT_REGISTRY = [
     desc: "原生 OAuth 登录 / Anthropic API / Sub2API 兼容网关",
     icon: SVG.claude,
     cls: "claude",
+    builtin: false,
+  },
+  {
+    id: "muse",
+    name: "Muse",
+    desc: "Meta Muse Code CLI / Muse Spark 1.3 · Wonder · Ember / 兼容网关",
+    icon: SVG.muse,
+    cls: "muse",
     builtin: false,
   },
   {
@@ -107,7 +116,7 @@ const state = {
   activeRoomId: null,
   activeRoom: null,
   messages: [],
-  engines: { codex: null, antigravity: null, claude: null, deepseek: null, doubao: null },
+  engines: { codex: null, antigravity: null, claude: null, muse: null, deepseek: null, doubao: null },
   accountPools: { antigravity: null, codex: null },
   engineModalOpen: null,
   wslStatus: null,
@@ -117,6 +126,7 @@ const state = {
     codex: localStorage.getItem("aether_voice_codex") || "zh-CN-YunxiNeural",
     antigravity: localStorage.getItem("aether_voice_antigravity") || localStorage.getItem("aether_voice_agy") || "zh-CN-XiaoxiaoNeural",
     claude: localStorage.getItem("aether_voice_claude") || "zh-CN-XiaochenNeural",
+    muse: localStorage.getItem("aether_voice_muse") || "zh-CN-YunjianNeural",
     deepseek: localStorage.getItem("aether_voice_deepseek") || "zh-CN-YunyangNeural",
     doubao: localStorage.getItem("aether_voice_doubao") || "zh-CN-XiaoyiNeural",
     native_codex: localStorage.getItem("aether_nvoice_codex") || "ash",
@@ -514,6 +524,7 @@ async function loadEngines(force = false) {
     state.engines.codex = data.codex;
     state.engines.antigravity = data.antigravity;
     state.engines.claude = data.claude || null;
+    state.engines.muse = data.muse || null;
     state.engines.deepseek = data.deepseek || null;
     state.engines.doubao = data.doubao || null;
     if (data.account_pools) {
@@ -565,7 +576,7 @@ function renderEngineCards() {
     const aPrefix = aPool && aPool.total_count > 1 && aPool.active_label ? aPool.active_label : `${(a.models || []).length} 模型`;
     $("meta-agy").textContent = a.ready ? `${aPrefix}${aMetric}${aMulti}` : a.error || "未就绪";
   }
-  for (const id of ["claude", "deepseek", "doubao"]) {
+  for (const id of ["claude", "muse", "deepseek", "doubao"]) {
     const e = state.engines[id];
     const pill = $(`status-${id}`);
     const meta = $(`meta-${id}`);
@@ -613,7 +624,7 @@ function syncBottomControls() {
   const atSlot = $("at-chips-slot");
   if (atSlot) {
     if (r.members.length > 1) {
-      const mentionTag = { codex: "@Codex", antigravity: "@Antigravity", claude: "@Claude", deepseek: "@DeepSeek", doubao: "@豆包" };
+      const mentionTag = { codex: "@Codex", antigravity: "@Antigravity", claude: "@Claude", muse: "@Muse", deepseek: "@DeepSeek", doubao: "@豆包" };
       atSlot.innerHTML = r.members
         .map((m) => `<button class="at-chip" data-insert-at="${mentionTag[m] || `@${m}`}" title="仅唤醒 ${escapeHtml(agentMeta(m).name)}">${mentionTag[m] || `@${m}`}</button>`)
         .join("");
@@ -630,7 +641,7 @@ function syncBottomControls() {
     }
   }
 
-  // Dynamically render bottom model capsules for extra members (Claude / DeepSeek / Doubao)
+  // Dynamically render bottom model/effort capsules for extra members (Claude / Muse / DeepSeek / Doubao)
   const extraSlot = $("controls-extras");
   if (extraSlot) {
     const extraMems = r.members.filter((m) => !["codex", "antigravity"].includes(m));
@@ -639,12 +650,21 @@ function syncBottomControls() {
       const st = state.engines[id] || {};
       const models = st.models || [];
       const cur = st.default_model || (models[0]?.id || "");
+      const efforts = id === "muse" ? (st.efforts || []) : [];
+      const curEff = st.default_effort || "high";
+      const effortSel = efforts.length
+        ? `<span class="cap-dot">·</span>
+           <select class="ghost-select" data-extra-effort="${id}" title="${escapeHtml(am.name)} 推理强度">
+             ${efforts.map((ef) => `<option value="${escapeHtml(ef.value)}" ${ef.value === curEff ? "selected" : ""}>${escapeHtml(ef.label)}</option>`).join("")}
+           </select>`
+        : "";
       return `
         <div class="native-capsule">
           <span class="capsule-mark ${am.cls}">${am.icon}<span>${escapeHtml(am.name)}</span></span>
           <select class="ghost-select" data-extra-model="${id}" title="${escapeHtml(am.name)} 模型">
             ${models.map((m) => `<option value="${escapeHtml(m.id)}" ${m.id === cur ? "selected" : ""}>${escapeHtml(m.name)}</option>`).join("")}
           </select>
+          ${effortSel}
         </div>`;
     }).join("");
     extraSlot.querySelectorAll("[data-extra-model]").forEach((sel) => {
@@ -652,6 +672,14 @@ function syncBottomControls() {
         await api(`/api/engines/${sel.dataset.extraModel}/model`, {
           method: "POST",
           body: JSON.stringify({ model: e.target.value, room_id: state.activeRoomId }),
+        });
+      };
+    });
+    extraSlot.querySelectorAll("[data-extra-effort]").forEach((sel) => {
+      sel.onchange = async (e) => {
+        await api(`/api/engines/${sel.dataset.extraEffort}/model`, {
+          method: "POST",
+          body: JSON.stringify({ effort: e.target.value, room_id: state.activeRoomId }),
         });
       };
     });
@@ -979,6 +1007,7 @@ const DRAFT_MENTION_PATTERNS = {
   codex: /@(?:codex|gpt)\b/i,
   antigravity: /@(?:antigravity|agy|gemini)\b/i,
   claude: /@(?:claude|claude\s*code)\b/i,
+  muse: /@(?:muse|muse\s*code|muse\s*spark)\b/i,
   deepseek: /@(?:deepseek|ds|深度求索)\b/i,
   doubao: /@(?:doubao|豆包)/i,
 };
@@ -3561,10 +3590,20 @@ async function openEngineModal(engine) {
       showToast("引擎已重启");
     };
   } else {
-    // Pluggable Extra Engines: Claude Code / DeepSeek Harness / 豆包
+    // Pluggable Extra Engines: Claude Code / Muse / DeepSeek Harness / 豆包
     const e = state.engines[engine] || {};
     const am = agentMeta(engine);
     const defaultProto = engine === "claude" ? "anthropic" : "openai";
+    const nativeDesc = engine === "claude"
+      ? "支持拉起本机 `claude login` 原生 OAuth 授权，或前往官方登录页。"
+      : engine === "muse"
+      ? "支持拉起本机 `muse`（Muse Code CLI 浏览器登录 / `/login`）并实时流式执行，或前往 Meta 开发者入口获取官方 API Key。"
+      : "打开官方账号平台获取或管理账号，如本机装有对应 CLI 也可直接绑定。";
+    const nativeBtnLbl = engine === "claude"
+      ? (e.cli_found ? "启动 claude login 授权" : "打开 Claude 官方入口")
+      : engine === "muse"
+      ? (e.cli_found ? "启动 Muse Code 登录并绑定 CLI" : "打开 Meta Muse 官方入口")
+      : `打开 ${am.name} 官方入口`;
     openModal(`${am.name} · 独立登录与网关接入`, `
       <div class="auth-panel">
         <div><strong>当前状态：</strong>${e.ready ? "在线就绪" : "尚未登录"} · 模式 <code>${escapeHtml(e.auth_mode || "unconfigured")}</code>${e.masked_key ? ` · 密钥 <code>${escapeHtml(e.masked_key)}</code>` : ""}</div>
@@ -3572,9 +3611,9 @@ async function openEngineModal(engine) {
       </div>
       <div class="auth-panel">
         <div><strong>方式一：原生账号 / 官方控制台登录</strong></div>
-        <div class="muted-text">${engine === "claude" ? "支持拉起本机 `claude login` 原生 OAuth 授权，或前往官方登录页。" : "打开官方账号平台获取或管理账号，如本机装有对应 CLI 也可直接绑定。"}</div>
+        <div class="muted-text">${nativeDesc}</div>
         <div class="auth-row">
-          <button id="ex-native-login" class="mini-btn">${engine === "claude" ? (e.cli_found ? "启动 claude login 授权" : "打开 Claude 官方入口") : `打开 ${am.name} 官方入口`}</button>
+          <button id="ex-native-login" class="mini-btn">${nativeBtnLbl}</button>
           ${e.cli_found ? `<button id="ex-use-cli" class="mini-btn ghost">启用本机 CLI</button>` : ""}
           ${e.ready ? `<button id="ex-logout" class="mini-btn ghost">退出登录</button>` : ""}
         </div>
@@ -4229,7 +4268,7 @@ async function handleMentionAutocomplete() {
   const m = before.match(/@([^\s@]*)$/);
   if (!m) { hideMentionPopup(); return; }
   const q = m[1];
-  const mentionTag = { codex: "@Codex", antigravity: "@Antigravity", claude: "@Claude", deepseek: "@DeepSeek", doubao: "@豆包" };
+  const mentionTag = { codex: "@Codex", antigravity: "@Antigravity", claude: "@Claude", muse: "@Muse", deepseek: "@DeepSeek", doubao: "@豆包" };
   const roomMems = state.activeRoom?.members || ["codex", "antigravity"];
   const items = [
     ...roomMems.map((id) => ({
@@ -4451,6 +4490,7 @@ function wireEvents() {
   $("card-codex").onclick = () => openEngineModal("codex");
   $("card-agy").onclick = () => openEngineModal("antigravity");
   $("card-claude").onclick = () => openEngineModal("claude");
+  $("card-muse").onclick = () => openEngineModal("muse");
   $("card-deepseek").onclick = () => openEngineModal("deepseek");
   $("card-doubao").onclick = () => openEngineModal("doubao");
   $("modal-close").onclick = closeModal;

@@ -24,6 +24,7 @@ DEFAULT_VOICE_BY_ENGINE: dict[str, str] = {
     "codex": "zh-CN-YunxiNeural",
     "antigravity": "zh-CN-XiaoxiaoNeural",
     "claude": "zh-CN-XiaochenNeural",
+    "muse": "zh-CN-YunjianNeural",
     "deepseek": "zh-CN-YunyangNeural",
     "doubao": "zh-CN-XiaoyiNeural",
 }

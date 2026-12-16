@@ -25,6 +25,7 @@ MENTION_PATTERNS: dict[str, re.Pattern[str]] = {
     "codex": re.compile(r"@(?:codex|gpt)\b", re.IGNORECASE),
     "antigravity": re.compile(r"@(?:antigravity|agy|gemini)\b", re.IGNORECASE),
     "claude": re.compile(r"@(?:claude|claude\s*code)\b", re.IGNORECASE),
+    "muse": re.compile(r"@(?:muse|muse\s*code|muse\s*spark)\b", re.IGNORECASE),
     "deepseek": re.compile(r"@(?:deepseek|ds|深度求索)\b", re.IGNORECASE),
     "doubao": re.compile(r"@(?:doubao|豆包)", re.IGNORECASE),
 }
@@ -36,6 +37,7 @@ ENGINE_LABELS: dict[str, str] = {
     "codex": "Codex",
     "antigravity": "Antigravity",
     "claude": "Claude Code",
+    "muse": "Muse",
     "deepseek": "DeepSeek Harness",
     "doubao": "豆包",
 }
@@ -1131,7 +1133,12 @@ class Coordinator:
             badge = f"{room['agy_model']} · {eff}"
         else:
             ecfg = self.extra.get_config(engine) if self.extra else {}
-            badge = ecfg.get("model") or engine
+            mdl = ecfg.get("model") or engine
+            if engine == "muse" and ecfg.get("effort"):
+                eff = "minimal" if fast_live else ecfg["effort"]
+                badge = f"{mdl} · {eff}"
+            else:
+                badge = mdl
         if phase_label:
             badge = f"{badge} · {phase_label}"
 
@@ -1368,12 +1375,14 @@ class Coordinator:
                             agy_last_seen_seq=latest_seq,
                         )
                     elif self.extra and engine in EXTRA_SPECS:
+                        ecfg = self.extra.get_config(engine)
+                        eff_val = ("minimal" if engine == "muse" else "low") if fast_live else (ecfg.get("effort") or "medium")
                         res = await self.extra.send_turn(
                             engine=engine,
                             cwd=room["workspace_dir"],
                             prompt_text=prompt_text,
                             attachments=attachments,
-                            effort="low" if fast_live else "medium",
+                            effort=eff_val,
                             on_thinking=on_thinking,
                             on_text=on_text,
                             on_tool=on_tool,

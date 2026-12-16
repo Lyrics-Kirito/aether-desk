@@ -2,6 +2,14 @@
 
 记录「星屿 · Aether」从初始版本到当前版本的完整迭代历程。
 
+## v1.5.0 (2026-12-16)
+- **全新接入第六位成员：Meta「Muse」（Muse Code CLI / Muse Spark · Wonder · Ember）**：
+  - **三模式全兼容登录与配置**：
+    1. **本机 Muse Code CLI 原生接入**：自动扫描 `PATH` 及常见 Windows 安装目录（支持 `irm https://dev.meta.ai/install.ps1 | iex` 一键安装），调用 `muse exec --json --no-session-log --prompt-file` 实时流式解析任务进度清单（`todo.snapshot.updated`）、焦点动态、工具调用、思维链与最终回复，且不污染本地历史；
+    2. **Meta Model 官方 API（`https://api.meta.ai/v1`）**：内置 `Muse Wonder Full 1.0` / `Muse Wonder 1.0` / `Muse Spark 1.3`（含 Contributor）/ `Muse Spark 1.2` / `Muse Ember 1.1` 全系列模型，完整支持官方 `reasoning_effort` 6 档推理强度（`Minimal` / `Low` / `Medium` / `High` / `XHigh` / `Max`，Contributor 变体自动规避不兼容参数）；
+    3. **Sub2API / OpenRouter 等兼容中转网关**：自由自定义 Base URL、密钥与模型列表并支持一键在线连通测试。
+  - **全链路一等公民融入**：拥有专属紫罗兰徽章与左侧独立卡片，支持新建群聊/单聊/中途邀请、`@Muse` 自动补全与定向气泡、底部独立模型与推理强度切换胶囊、N 人自由调序接力串联、全员并行交叉评审与 Live 多人实时语音独立音色。
+
 ## v1.4.3 (2026-12-16)
 - **发送消息精准贴底优化（消除底部偏上一点点的错位）**：
   - 修复发消息后因底部状态胶囊（运行状态栏 / 去向预览栏 / 待发队列条）动态展开挤压消息区高度，或图片附件异步加载导致视野停在最下方偏上约半屏/几行的问题；

@@ -515,7 +515,9 @@ button, select, input, textarea { font-family: inherit; color: inherit; }
   padding-top: 10px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
+  max-height: 48vh;
+  overflow-y: auto;
 }
 
 .engine-row {
@@ -549,10 +551,12 @@ button, select, input, textarea { font-family: inherit; color: inherit; }
 .engine-emblem.codex { background: var(--codex-soft); color: var(--codex-tint); }
 .engine-emblem.agy { background: var(--agy-soft); color: var(--agy-tint); }
 .engine-emblem.claude { background: rgba(217, 139, 78, 0.13); color: #d98b4e; }
+.engine-emblem.muse { background: rgba(155, 123, 247, 0.14); color: #9b7bf7; }
 .engine-emblem.deepseek { background: rgba(74, 144, 226, 0.13); color: #4a90e2; }
 .engine-emblem.doubao { background: rgba(224, 108, 136, 0.13); color: #e06c88; }
 
 .avatar-claude { background: rgba(217, 139, 78, 0.13); color: #d98b4e; border: 1px solid rgba(217, 139, 78, 0.24); }
+.avatar-muse { background: rgba(155, 123, 247, 0.14); color: #9b7bf7; border: 1px solid rgba(155, 123, 247, 0.28); }
 .avatar-deepseek { background: rgba(74, 144, 226, 0.13); color: #4a90e2; border: 1px solid rgba(74, 144, 226, 0.24); }
 .avatar-doubao { background: rgba(224, 108, 136, 0.13); color: #e06c88; border: 1px solid rgba(224, 108, 136, 0.24); }
 
@@ -803,6 +807,7 @@ body.light .chat-stage.drag-over::after { background: rgba(255, 255, 255, 0.92);
 .orb-ring.codex { color: var(--codex-tint); background: var(--codex-soft); }
 .orb-ring.agy { color: var(--agy-tint); background: var(--agy-soft); }
 .orb-ring.claude { color: #d98b4e; background: rgba(217, 139, 78, 0.14); }
+.orb-ring.muse { color: #9b7bf7; background: rgba(155, 123, 247, 0.15); }
 .orb-ring.deepseek { color: #4a90e2; background: rgba(74, 144, 226, 0.14); }
 .orb-ring.doubao { color: #e06c88; background: rgba(224, 108, 136, 0.14); }
 
@@ -872,6 +877,7 @@ body.light .chat-stage.drag-over::after { background: rgba(255, 255, 255, 0.92);
 }
 
 .msg-row.claude .msg-bubble,
+.msg-row.muse .msg-bubble,
 .msg-row.deepseek .msg-bubble,
 .msg-row.doubao .msg-bubble {
   background: transparent;
@@ -1351,6 +1357,7 @@ body.light .chat-stage.drag-over::after { background: rgba(255, 255, 255, 0.92);
 .capsule-mark.codex { color: var(--codex-tint); }
 .capsule-mark.agy { color: var(--agy-tint); }
 .capsule-mark.claude { color: #d98b4e; }
+.capsule-mark.muse { color: #9b7bf7; }
 .capsule-mark.deepseek { color: #4a90e2; }
 .capsule-mark.doubao { color: #e06c88; }
 .cap-dot { color: var(--text-muted); font-size: 11px; user-select: none; }
@@ -2059,6 +2066,7 @@ body:not(.light) .acc-badge.primary {
 .relay-chip.chip-codex .relay-chip-icon { color: var(--codex-tint); }
 .relay-chip.chip-agy .relay-chip-icon { color: var(--agy-tint); }
 .relay-chip.chip-claude .relay-chip-icon { color: #d98b4e; }
+.relay-chip.chip-muse .relay-chip-icon { color: #9b7bf7; }
 .relay-chip.chip-deepseek .relay-chip-icon { color: #4a90e2; }
 .relay-chip.chip-doubao .relay-chip-icon { color: #e06c88; }
 
@@ -2144,6 +2152,7 @@ body:not(.light) .acc-badge.primary {
 .quote-sender-codex { border-left-color: var(--codex-tint) !important; }
 .quote-sender-agy { border-left-color: var(--agy-tint) !important; }
 .quote-sender-claude { border-left-color: #d98b4e !important; }
+.quote-sender-muse { border-left-color: #9b7bf7 !important; }
 .quote-sender-deepseek { border-left-color: #4a90e2 !important; }
 .quote-sender-doubao { border-left-color: #e06c88 !important; }
 .quote-sender-user { border-left-color: var(--text-muted) !important; }
@@ -2304,6 +2313,7 @@ body:not(.light) .acc-badge.primary {
 .busy-eng-pill.pill-codex { border-color: color-mix(in srgb, var(--codex-tint) 38%, var(--border-subtle)); }
 .busy-eng-pill.pill-agy { border-color: color-mix(in srgb, var(--agy-tint) 38%, var(--border-subtle)); }
 .busy-eng-pill.pill-claude { border-color: rgba(217, 139, 78, 0.38); }
+.busy-eng-pill.pill-muse { border-color: rgba(155, 123, 247, 0.42); }
 .busy-eng-pill.pill-deepseek { border-color: rgba(74, 144, 226, 0.38); }
 .busy-eng-pill.pill-doubao { border-color: rgba(224, 108, 136, 0.38); }
 
@@ -2646,6 +2656,11 @@ body:not(.light) .acc-badge.primary {
   background: rgba(217, 139, 78, 0.14);
   border-color: rgba(217, 139, 78, 0.42);
   color: #d98b4e;
+}
+.msg-target-chip.chip-muse {
+  background: rgba(155, 123, 247, 0.15);
+  border-color: rgba(155, 123, 247, 0.45);
+  color: #9b7bf7;
 }
 .msg-target-chip.chip-deepseek {
   background: rgba(74, 144, 226, 0.14);

@@ -248,7 +248,8 @@ async def extra_engine_test(engine: str, req: ExtraTestRequest) -> dict[str, Any
 
 
 class ExtraModelSwitchRequest(BaseModel):
-    model: str
+    model: str | None = None
+    effort: str | None = None
     room_id: str | None = None
 
 
@@ -256,23 +257,43 @@ class ExtraModelSwitchRequest(BaseModel):
 async def extra_engine_switch_model(engine: str, req: ExtraModelSwitchRequest) -> dict[str, Any]:
     if engine not in EXTRA_SPECS:
         raise HTTPException(404, f"Unknown engine: {engine}")
-    before = extra_engines.get_config(engine).get("model") or EXTRA_SPECS[engine]["default_model"]
-    new_model = req.model.strip()
-    if not new_model:
-        raise HTTPException(400, "model required")
-    extra_engines.save_config(engine, {"model": new_model})
-    if req.room_id and new_model != before:
-        label = EXTRA_SPECS[engine]["name"]
-        div = store.add_message(
-            room_id=req.room_id,
-            sender="system",
-            kind="divider",
-            content=f"{label} 模型已从 {before} 更改为 {new_model}。",
-            meta={"tooltip": "切换模型后下一轮回复将立即使用新模型。"},
-        )
-        await hub.broadcast({"type": "message_created", "message": div})
+    cur = extra_engines.get_config(engine)
+    before_m = cur.get("model") or EXTRA_SPECS[engine]["default_model"]
+    before_e = cur.get("effort") or EXTRA_SPECS[engine].get("default_effort") or "medium"
+    updates: dict[str, Any] = {}
+    new_model = (req.model or "").strip() if req.model is not None else before_m
+    new_effort = (req.effort or "").strip() if req.effort is not None else before_e
+    if req.model is not None:
+        if not new_model:
+            raise HTTPException(400, "model required")
+        updates["model"] = new_model
+    if req.effort is not None and new_effort:
+        updates["effort"] = new_effort
+    if not updates:
+        raise HTTPException(400, "model or effort required")
+    extra_engines.save_config(engine, updates)
+    label = EXTRA_SPECS[engine]["name"]
+    if req.room_id:
+        if "model" in updates and new_model != before_m:
+            div = store.add_message(
+                room_id=req.room_id,
+                sender="system",
+                kind="divider",
+                content=f"{label} 模型已从 {before_m} 更改为 {new_model}。",
+                meta={"tooltip": "切换模型后下一轮回复将立即使用新模型。"},
+            )
+            await hub.broadcast({"type": "message_created", "message": div})
+        if "effort" in updates and new_effort != before_e:
+            div = store.add_message(
+                room_id=req.room_id,
+                sender="system",
+                kind="divider",
+                content=f"{label} 推理强度已从 {before_e} 更改为 {new_effort}。",
+                meta={"tooltip": "下一轮回复将立即应用新的推理深度。"},
+            )
+            await hub.broadcast({"type": "message_created", "message": div})
     await hub.broadcast({"type": "engine_auth_updated", "engine": engine})
-    return {"ok": True, "model": new_model}
+    return {"ok": True, "model": new_model, "effort": new_effort}
 
 
 # ---------- Multi-Account Pool & Seamless Auto-Failover ----------
@@ -511,7 +532,7 @@ def api_list_rooms() -> dict[str, Any]:
 
 @app.post("/api/rooms")
 async def api_create_room(req: CreateRoomRequest) -> dict[str, Any]:
-    allowed_engs = ("codex", "antigravity", "claude", "deepseek", "doubao")
+    allowed_engs = ("codex", "antigravity", "claude", "muse", "deepseek", "doubao")
     valid_members = (
         [m for m in req.members if m in allowed_engs]
         if req.members
@@ -574,7 +595,7 @@ async def api_update_room(room_id: str, req: UpdateRoomRequest) -> dict[str, Any
         if v is not None
     }
     if "members" in updates:
-        allowed_ids = {"codex", "antigravity", "claude", "deepseek", "doubao"}
+        allowed_ids = {"codex", "antigravity", "claude", "muse", "deepseek", "doubao"}
         deduped: list[str] = []
         for m in updates["members"]:
             if m in allowed_ids and m not in deduped:
@@ -649,6 +670,7 @@ async def api_update_room(room_id: str, req: UpdateRoomRequest) -> dict[str, Any
                 "codex": "Codex",
                 "antigravity": "Antigravity",
                 "claude": "Claude Code",
+                "muse": "Muse",
                 "deepseek": "DeepSeek Harness",
                 "doubao": "豆包",
             }
