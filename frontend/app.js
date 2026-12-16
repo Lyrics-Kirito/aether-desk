@@ -20,6 +20,7 @@ const SVG = {
   refresh: `<svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>`,
   send: `<svg class="svg-16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>`,
   stop: `<svg class="svg-14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>`,
+  ask: `<svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M9.5 9.5h5"/><path d="M9.5 12.5h3"/></svg>`,
 };
 
 // Extensible 5-agent registry (all support native login + official API + Sub2API/compatible gateway!)
@@ -133,6 +134,7 @@ const state = {
   openSteerPopoverId: null,
   steerPickerChecks: {},
   openHeaderMenu: null,
+  selectionCtx: null,
   soundEnabled: true,
   ws: null,
   navHistory: [],
@@ -771,6 +773,7 @@ async function selectRoom(roomId, fromHistory = false) {
   state.editingQueueId = null;
   state.openSteerPopoverId = null;
   closeHeaderMenus();
+  hideSelectionToolbar();
   state.pendingReply = null;
   renderPendingReply();
   renderRoomList();
@@ -1602,12 +1605,15 @@ function buildMessageEl(m) {
     }
     const rt = m.meta?.reply_to;
     let quoteChipHtml = "";
-    if (rt && rt.msg_id) {
+    if (rt && (rt.msg_id || rt.selected_text)) {
       const qcls = rt.sender === "user" ? "user" : agentMeta(rt.sender).cls;
+      const selTag = rt.is_selection
+        ? `<span class="msg-quote-tag">${rt.from_thinking ? "思考选段" : "选段"}</span>`
+        : "";
       quoteChipHtml = `
-        <button class="msg-quote-chip quote-sender-${qcls}" type="button" data-jump-msg="${escapeHtml(rt.msg_id)}" title="点击定位到原消息">
-          <span class="msg-quote-head">${SVG.reply}<span class="msg-quote-who">${escapeHtml(rt.sender_name || "历史消息")}</span>${rt.include_thinking ? `<span class="msg-quote-tag">含思考</span>` : ""}</span>
-          <span class="msg-quote-excerpt">${escapeHtml(rt.excerpt || "")}</span>
+        <button class="msg-quote-chip quote-sender-${qcls}" type="button" data-jump-msg="${escapeHtml(rt.msg_id || "")}" title="${rt.msg_id ? "点击定位到原消息" : ""}">
+          <span class="msg-quote-head">${SVG.reply}<span class="msg-quote-who">${escapeHtml(rt.sender_name || "历史消息")}</span>${selTag}${rt.include_thinking ? `<span class="msg-quote-tag">含思考</span>` : ""}</span>
+          <span class="msg-quote-excerpt">${escapeHtml(rt.excerpt || rt.selected_text || "")}</span>
         </button>`;
     }
     row.innerHTML = `
@@ -1677,17 +1683,25 @@ function buildMessageEl(m) {
   return row;
 }
 
-function setPendingReply(m) {
-  if (!m || !m.id) return;
-  const senderName = m.sender === "user" ? "我" : agentMeta(m.sender).name;
-  const raw = String(m.content || m.thinking || "").replace(/\s+/g, " ").trim();
-  const excerpt = raw.length > 110 ? raw.slice(0, 110) + "…" : raw || "（无文本内容）";
+function setPendingReply(m, opts = {}) {
+  const selectedText = String(opts.selectedText || "").trim();
+  const fromThinking = Boolean(opts.fromThinking);
+  if ((!m || !m.id) && !selectedText) return;
+  const sender = m?.sender || "system";
+  const senderName = sender === "user" ? "我" : agentMeta(sender).name;
+  const raw = selectedText
+    ? selectedText.replace(/\s+/g, " ").trim()
+    : String(m?.content || m?.thinking || "").replace(/\s+/g, " ").trim();
+  const excerpt = raw.length > 130 ? raw.slice(0, 130) + "…" : raw || "（无文本内容）";
   state.pendingReply = {
-    msg_id: m.id,
-    sender: m.sender,
+    msg_id: m?.id || "",
+    sender,
     sender_name: senderName,
     excerpt,
-    has_thinking: Boolean((m.thinking || "").trim()),
+    selected_text: selectedText,
+    is_selection: Boolean(selectedText),
+    from_thinking: fromThinking,
+    has_thinking: Boolean((m?.thinking || "").trim()) && !fromThinking,
     include_thinking: false,
   };
   renderPendingReply();
@@ -1710,12 +1724,15 @@ function renderPendingReply() {
     return;
   }
   const cls = r.sender === "user" ? "user" : agentMeta(r.sender).cls;
+  const whoLabel = r.is_selection
+    ? `引用 ${r.sender_name} ${r.from_thinking ? "思考选段" : "选段"}：`
+    : `引用 ${r.sender_name}：`;
   bar.classList.remove("hidden");
   bar.innerHTML = `
     <div class="quote-bar-inner quote-sender-${cls}">
       <span class="quote-bar-icon">${SVG.reply}</span>
-      <span class="quote-bar-body" title="${escapeHtml(r.excerpt)}">
-        <span class="quote-bar-who">引用 ${escapeHtml(r.sender_name)}：</span>
+      <span class="quote-bar-body" title="${escapeHtml(r.selected_text || r.excerpt)}">
+        <span class="quote-bar-who">${escapeHtml(whoLabel)}</span>
         <span class="quote-bar-excerpt">${escapeHtml(r.excerpt)}</span>
       </span>
       ${r.has_thinking ? `
@@ -1734,6 +1751,274 @@ function renderPendingReply() {
   }
   const clr = $("btn-clear-quote");
   if (clr) clr.onclick = clearPendingReply;
+}
+
+// ---------- Unlock Native Text Selection + Floating Selection Action Toolbar ----------
+
+function unlockPywebviewTextSelect() {
+  // PyWebView injects `<style>body { ... user-select: none; cursor: default; }</style>` when text_select=False.
+  // Remove that injected rule immediately so native drag-select, Ctrl+C, and right-click copy work everywhere!
+  try {
+    document.head.querySelectorAll("style").forEach((st) => {
+      const txt = st.textContent || "";
+      if (txt.includes("user-select: none") && txt.includes("body") && !st.dataset.aetherKeep) {
+        st.remove();
+      }
+    });
+  } catch {}
+}
+
+async function copyTextToClipboard(text) {
+  const s = String(text || "");
+  if (!s) return false;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(s);
+      return true;
+    }
+  } catch {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = s;
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function hideSelectionToolbar() {
+  const tb = $("selection-toolbar");
+  state.selectionCtx = null;
+  if (!tb) return;
+  tb.classList.add("hidden");
+  tb.classList.remove("ask-mode");
+  tb.innerHTML = "";
+}
+
+function positionSelectionToolbar(rect, tb) {
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const bw = tb.offsetWidth || 210;
+  const bh = tb.offsetHeight || 38;
+  let left = rect.left + rect.width / 2 - bw / 2;
+  left = Math.max(12, Math.min(vw - bw - 12, left));
+  let top = rect.top - bh - 10;
+  if (top < 52) {
+    top = Math.min(vh - bh - 12, rect.bottom + 10);
+  }
+  tb.style.left = `${Math.round(left)}px`;
+  tb.style.top = `${Math.round(top)}px`;
+}
+
+function showSelectionToolbarForRange(selText, msg, fromThinking, rect) {
+  const tb = $("selection-toolbar");
+  if (!tb) return;
+  state.selectionCtx = {
+    text: selText,
+    msg,
+    fromThinking,
+    rect: { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height },
+    askMode: false,
+    askTarget: "auto",
+  };
+  tb.classList.remove("hidden", "ask-mode");
+  tb.innerHTML = `
+    <button type="button" class="sel-act-btn" data-sel-act="copy" title="复制选中文字 (Ctrl+C)">${SVG.copy}<span>复制</span></button>
+    <span class="sel-act-sep"></span>
+    <button type="button" class="sel-act-btn" data-sel-act="quote" title="将选中片段引用到下方输入框">${SVG.reply}<span>引用</span></button>
+    <span class="sel-act-sep"></span>
+    <button type="button" class="sel-act-btn ask" data-sel-act="ask" title="就地针对选中片段快速提问或请求解释">${SVG.ask}<span>询问</span></button>
+  `;
+  positionSelectionToolbar(rect, tb);
+
+  tb.querySelectorAll(".sel-act-btn").forEach((btn) => {
+    btn.addEventListener("mousedown", (e) => e.preventDefault());
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const ctx = state.selectionCtx;
+      if (!ctx) return;
+      const act = btn.dataset.selAct;
+      if (act === "copy") {
+        await copyTextToClipboard(ctx.text);
+        showToast("已复制选中内容", 1800);
+        window.getSelection()?.removeAllRanges();
+        hideSelectionToolbar();
+      } else if (act === "quote") {
+        setPendingReply(ctx.msg, { selectedText: ctx.text, fromThinking: ctx.fromThinking });
+        window.getSelection()?.removeAllRanges();
+        hideSelectionToolbar();
+      } else if (act === "ask") {
+        openSelectionAskMode();
+      }
+    });
+  });
+}
+
+function openSelectionAskMode() {
+  const tb = $("selection-toolbar");
+  const ctx = state.selectionCtx;
+  if (!tb || !ctx) return;
+  ctx.askMode = true;
+  const compact = ctx.text.replace(/\s+/g, " ").trim();
+  const excerpt = compact.length > 72 ? compact.slice(0, 72) + "…" : compact;
+  const roomMems = state.activeRoom?.members || [];
+  const targetChipsHtml = roomMems.length > 1
+    ? `
+      <div class="sel-ask-targets">
+        <button type="button" class="sel-ask-tchip active" data-ask-target="auto" title="按当前房间路由自动发送（有成员忙碌时自动避让）">默认路由</button>
+        ${roomMems.map((id) => `<button type="button" class="sel-ask-tchip" data-ask-target="${escapeHtml(id)}">@${escapeHtml(agentMeta(id).name)}</button>`).join("")}
+        <button type="button" class="sel-ask-tchip" data-ask-target="all">@全体</button>
+      </div>`
+    : "";
+
+  tb.classList.remove("hidden");
+  tb.classList.add("ask-mode");
+  tb.innerHTML = `
+    <div class="sel-ask-head">
+      <span>${ctx.fromThinking ? "思考选段" : "已选中"}：</span>
+      <span class="sel-ask-excerpt" title="${escapeHtml(ctx.text)}">「${escapeHtml(excerpt)}」</span>
+      <button type="button" class="sel-ask-close" id="btn-sel-ask-close" title="关闭 (Esc)">${SVG.close}</button>
+    </div>
+    ${targetChipsHtml}
+    <div class="sel-ask-row">
+      <input type="text" id="sel-ask-input" class="sel-ask-input" placeholder="输入问题回车发送（留空回车将自动请伙伴解释）" />
+      <button type="button" class="queue-btn primary" id="btn-sel-ask-send" style="height:30px;padding:0 11px">发送</button>
+    </div>
+    <div class="sel-ask-foot">
+      <span class="sel-ask-hint">发送后自动附带该选段，伙伴精准针对此处作答</span>
+      <button type="button" class="queue-btn" id="btn-sel-ask-explain" title="一键让伙伴详细解释这段内容">直接解释</button>
+    </div>
+  `;
+  positionSelectionToolbar(ctx.rect, tb);
+
+  const inp = $("sel-ask-input");
+  const submitAsk = async (forcedQuestion = null) => {
+    if (!state.activeRoomId || !state.selectionCtx) return;
+    const c = state.selectionCtx;
+    const rawQ = forcedQuestion !== null ? forcedQuestion : (inp?.value || "").trim();
+    const question = rawQ || "请结合上下文详细解释并分析上面选中的这段内容。";
+    let targets = null;
+    if (c.askTarget === "all") {
+      targets = [...(state.activeRoom?.members || [])];
+    } else if (c.askTarget && c.askTarget !== "auto") {
+      targets = [c.askTarget];
+    }
+    const replyPayload = {
+      msg_id: c.msg?.id || "",
+      sender: c.msg?.sender || "",
+      sender_name: c.msg ? (c.msg.sender === "user" ? "我" : agentMeta(c.msg.sender).name) : "",
+      selected_text: c.text,
+      from_thinking: Boolean(c.fromThinking),
+      include_thinking: false,
+    };
+    window.getSelection()?.removeAllRanges();
+    hideSelectionToolbar();
+    await api(`/api/rooms/${state.activeRoomId}/messages`, {
+      method: "POST",
+      body: JSON.stringify({
+        content: question,
+        attachments: [],
+        targets,
+        live_mode: state.live.active,
+        reply_to: replyPayload,
+      }),
+    });
+  };
+
+  tb.querySelectorAll("[data-ask-target]").forEach((chip) => {
+    chip.addEventListener("click", (e) => {
+      e.stopPropagation();
+      ctx.askTarget = chip.dataset.askTarget;
+      tb.querySelectorAll("[data-ask-target]").forEach((x) => x.classList.toggle("active", x === chip));
+      inp?.focus();
+    });
+  });
+  $("btn-sel-ask-close")?.addEventListener("click", (e) => { e.stopPropagation(); hideSelectionToolbar(); });
+  $("btn-sel-ask-send")?.addEventListener("click", (e) => { e.stopPropagation(); submitAsk(null); });
+  $("btn-sel-ask-explain")?.addEventListener("click", (e) => { e.stopPropagation(); submitAsk("请结合上下文详细解释并分析上面选中的这段内容。"); });
+  inp?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submitAsk(null); }
+    else if (e.key === "Escape") { e.stopPropagation(); hideSelectionToolbar(); }
+  });
+  inp?.focus();
+}
+
+function setupSelectionToolbar() {
+  const msgList = $("message-list");
+  const tb = $("selection-toolbar");
+  if (!msgList || !tb) return;
+
+  let selTimer = null;
+  const evaluateSelection = () => {
+    if (state.selectionCtx?.askMode) return;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      hideSelectionToolbar();
+      return;
+    }
+    const text = sel.toString().trim();
+    if (!text) {
+      hideSelectionToolbar();
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    const anc = range.commonAncestorContainer;
+    const ancEl = anc?.nodeType === 1 ? anc : anc?.parentElement;
+    if (!ancEl || !msgList.contains(ancEl)) {
+      hideSelectionToolbar();
+      return;
+    }
+    if (ancEl.closest("input, textarea, #selection-toolbar")) {
+      hideSelectionToolbar();
+      return;
+    }
+    const anchorEl = sel.anchorNode?.nodeType === 1 ? sel.anchorNode : sel.anchorNode?.parentElement;
+    const focusEl = sel.focusNode?.nodeType === 1 ? sel.focusNode : sel.focusNode?.parentElement;
+    const row = ancEl.closest(".msg-row[data-msg-id]") || anchorEl?.closest(".msg-row[data-msg-id]") || focusEl?.closest(".msg-row[data-msg-id]");
+    const msgId = row?.dataset?.msgId || "";
+    const msg = msgId ? state.messages.find((x) => x.id === msgId) || null : null;
+    const fromThinking = Boolean(anchorEl?.closest(".thinking-body") || focusEl?.closest(".thinking-body"));
+    const rect = range.getBoundingClientRect();
+    if (!rect || (rect.width === 0 && rect.height === 0)) {
+      hideSelectionToolbar();
+      return;
+    }
+    showSelectionToolbarForRange(text, msg, fromThinking, rect);
+  };
+
+  const scheduleEval = () => {
+    clearTimeout(selTimer);
+    selTimer = setTimeout(evaluateSelection, 24);
+  };
+
+  msgList.addEventListener("mouseup", scheduleEval);
+  msgList.addEventListener("keyup", (e) => {
+    if (e.shiftKey || e.key === "a" || e.key === "A") scheduleEval();
+  });
+  msgList.addEventListener("scroll", () => {
+    if (state.selectionCtx && !state.selectionCtx.askMode) hideSelectionToolbar();
+  }, { passive: true });
+
+  tb.addEventListener("mousedown", (e) => e.stopPropagation());
+  tb.addEventListener("click", (e) => e.stopPropagation());
+
+  document.addEventListener("mousedown", (e) => {
+    if (tb.classList.contains("hidden")) return;
+    if (!tb.contains(e.target)) {
+      hideSelectionToolbar();
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && state.selectionCtx) {
+      hideSelectionToolbar();
+    }
+  });
 }
 
 function jumpToMessage(msgId) {
@@ -3858,7 +4143,14 @@ async function sendCurrentMessage() {
   if (!state.activeRoomId) return;
   const atts = [...state.pendingAttachments];
   const replyPayload = state.pendingReply
-    ? { msg_id: state.pendingReply.msg_id, include_thinking: !!state.pendingReply.include_thinking }
+    ? {
+        msg_id: state.pendingReply.msg_id || "",
+        sender: state.pendingReply.sender || "",
+        sender_name: state.pendingReply.sender_name || "",
+        selected_text: state.pendingReply.selected_text || "",
+        from_thinking: !!state.pendingReply.from_thinking,
+        include_thinking: !!state.pendingReply.include_thinking,
+      }
     : null;
 
   // Compute explicit targets ONLY when user toggled [+ 加入排队] without manually typing @
@@ -4388,9 +4680,13 @@ function wireEvents() {
 // ---------- Bootstrap ----------
 
 async function init() {
+  unlockPywebviewTextSelect();
+  window.addEventListener("pywebviewready", unlockPywebviewTextSelect);
+  setTimeout(unlockPywebviewTextSelect, 350);
   const savedTheme = (() => { try { return localStorage.getItem("aether_theme") || "light"; } catch { return "light"; } })();
   applyTheme(savedTheme);
   wireEvents();
+  setupSelectionToolbar();
   connectWS();
   if ("Notification" in window && Notification.permission === "default") {
     Notification.requestPermission().catch(() => {});

@@ -138,13 +138,36 @@ class Coordinator:
         if not isinstance(reply_to, dict):
             return None
         msg_id = str(reply_to.get("msg_id") or "").strip()
-        if not msg_id:
+        selected_text = str(reply_to.get("selected_text") or "").strip()
+        from_thinking = bool(reply_to.get("from_thinking"))
+        src = self.store.get_message(msg_id) if msg_id else None
+        if src and src.get("room_id") != room_id:
+            src = None
+        if not src and not selected_text:
             return None
-        src = self.store.get_message(msg_id)
-        if not src or src.get("room_id") != room_id:
-            return None
-        sender = str(src.get("sender") or "")
-        sender_name = "我" if sender == "user" else ENGINE_LABELS.get(sender, sender or "系统")
+        sender = str((src or {}).get("sender") or reply_to.get("sender") or "")
+        sender_name = (
+            "我"
+            if sender == "user"
+            else ENGINE_LABELS.get(sender, str(reply_to.get("sender_name") or sender or "系统"))
+        )
+        if selected_text:
+            compact = re.sub(r"\s+", " ", selected_text)
+            excerpt = compact[:140] + ("…" if len(compact) > 140 else "")
+            has_thinking = bool(((src or {}).get("thinking") or "").strip())
+            inc_think = bool(reply_to.get("include_thinking")) and has_thinking
+            return {
+                "msg_id": src["id"] if src else "",
+                "sender": sender,
+                "sender_name": sender_name,
+                "excerpt": excerpt,
+                "selected_text": selected_text[:3000],
+                "is_selection": True,
+                "from_thinking": from_thinking,
+                "has_thinking": has_thinking,
+                "include_thinking": inc_think,
+            }
+        assert src is not None
         raw = (src.get("content") or src.get("thinking") or "").strip()
         compact = re.sub(r"\s+", " ", raw)
         excerpt = compact[:120] + ("…" if len(compact) > 120 else "")
@@ -155,17 +178,29 @@ class Coordinator:
             "sender": sender,
             "sender_name": sender_name,
             "excerpt": excerpt or "（无文本内容）",
+            "is_selection": False,
             "has_thinking": has_thinking,
             "include_thinking": inc_think,
         }
 
     def _format_reply_context_block(self, rt: dict[str, Any]) -> str:
-        """Render full quoted source message (and optional thinking) cleanly for ALL engines."""
+        """Render quoted full message OR exact user-selected excerpt (and optional thinking) for ALL engines."""
         src = self.store.get_message(str(rt.get("msg_id") or "")) if rt.get("msg_id") else None
         qsender = str((src or {}).get("sender") or rt.get("sender") or "")
         qwho = "用户" if qsender == "user" else ENGINE_LABELS.get(qsender, rt.get("sender_name") or "伙伴")
-        qcontent = ((src or {}).get("content") or rt.get("excerpt") or "").strip()
+        sel = str(rt.get("selected_text") or "").strip()
         qthinking = ((src or {}).get("thinking") or "").strip() if rt.get("include_thinking") else ""
+        if sel:
+            src_hint = "（来自其思考过程）" if rt.get("from_thinking") else ""
+            parts = [f"（引用了 {qwho} 历史消息中的选中片段{src_hint}，请重点针对该选段回应）"]
+            sel_lines = "\n".join(f"> {ln}" for ln in sel[:3000].splitlines())
+            parts.append(f"> [被引用选段]\n{sel_lines}")
+            if qthinking:
+                t_lines = "\n".join(f"> {ln}" for ln in qthinking[:1800].splitlines())
+                parts.append(f"> [关联思考过程]\n{t_lines}")
+            return "\n".join(parts)
+
+        qcontent = ((src or {}).get("content") or rt.get("excerpt") or "").strip()
         parts = [f"（引用了 {qwho} 的历史消息）"]
         if qcontent:
             q_lines = "\n".join(f"> {ln}" for ln in qcontent[:2600].splitlines())
@@ -923,7 +958,7 @@ class Coordinator:
                 who = ENGINE_LABELS.get(m["sender"], "系统")
             body = (m.get("content") or "").strip()
             rt = m_meta.get("reply_to")
-            if isinstance(rt, dict) and rt.get("msg_id"):
+            if isinstance(rt, dict) and (rt.get("msg_id") or rt.get("selected_text")):
                 qblock = self._format_reply_context_block(rt)
                 if body:
                     transcript_lines.append(f"[{who}]{qblock}\n{body}")
