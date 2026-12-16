@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 import uuid
 import webbrowser
 from pathlib import Path
@@ -310,9 +311,16 @@ class CodexAdapter:
             "execCommandApproval",
             "applyPatchApproval",
         ):
-            if handler and handler.get("auto_approve"):
+            # Zombie guard: never pop up an approval card if no turn is actively running
+            if handler is None:
+                decision = "cancel"
+            elif handler.get("auto_approve"):
+                if handler.get("touch"):
+                    handler["touch"]()
                 decision = "accept"
             elif self._approval_cb:
+                if handler.get("touch"):
+                    handler["touch"]()
                 summary = (
                     params.get("command")
                     or params.get("reason")
@@ -321,7 +329,7 @@ class CodexAdapter:
                 req_payload = {
                     "id": uuid.uuid4().hex[:10],
                     "engine": "codex",
-                    "room_id": handler.get("room_id", "") if handler else "",
+                    "room_id": handler.get("room_id", ""),
                     "method": method,
                     "title": "Codex 执行审批请求",
                     "detail": str(summary),
@@ -332,10 +340,15 @@ class CodexAdapter:
                         {"id": "decline", "label": "拒绝"},
                     ],
                 }
+                handler["awaiting_approval"] = True
                 try:
                     decision = await self._approval_cb(req_payload)
                 except Exception:
                     decision = "decline"
+                finally:
+                    handler["awaiting_approval"] = False
+                    if handler.get("touch"):
+                        handler["touch"]()
             result: dict[str, Any]
             if method == "item/permissions/requestApproval":
                 result = {"permissions": params.get("permissions") or {}, "scope": "turn"} if decision.startswith("accept") else {"permissions": {}}
@@ -367,6 +380,8 @@ class CodexAdapter:
         handler = self._turn_handlers.get(thread_id)
         if not handler:
             return
+        if handler.get("touch"):
+            handler["touch"]()
 
         if method in ("item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
             delta = params.get("delta") or ""
@@ -374,12 +389,38 @@ class CodexAdapter:
                 await handler["on_thinking"](delta)
         elif method == "item/agentMessage/delta":
             delta = params.get("delta") or ""
-            if delta and handler.get("on_text"):
-                await handler["on_text"](delta)
+            if delta:
+                iid = str(params.get("itemId") or "")
+                phase = handler["agent_msg_phases"].get(iid)
+                if iid:
+                    handler["streamed_agent_items"].add(iid)
+                # Route intermediate execution narration (phase == "commentary") into the collapsed
+                # thinking drawer just like Antigravity, keeping the main answer bubble clean!
+                if phase == "commentary":
+                    if handler.get("on_thinking"):
+                        await handler["on_thinking"](delta)
+                else:
+                    if handler.get("on_text"):
+                        await handler["on_text"](delta)
         elif method == "item/started":
             item = params.get("item") or {}
             itype = item.get("type", "")
-            if itype not in ("userMessage", "agentMessage", "reasoning") and handler.get("on_tool"):
+            if itype == "agentMessage":
+                iid = str(item.get("id") or "")
+                phase = item.get("phase")
+                if iid:
+                    handler["agent_msg_phases"][iid] = phase
+                if phase == "commentary":
+                    if handler.get("has_thinking_content") and handler.get("on_thinking"):
+                        await handler["on_thinking"]("\n\n")
+                else:
+                    if handler.get("has_text_content") and handler.get("on_text"):
+                        await handler["on_text"]("\n\n")
+            elif itype not in ("userMessage", "reasoning") and handler.get("on_tool"):
+                # Fallback for relays that strip MessagePhase: if untagged text arrived BEFORE
+                # a tool call, fold that pre-tool progress narration into the collapsed thinking drawer!
+                if handler.get("on_fold_commentary"):
+                    await handler["on_fold_commentary"]()
                 await handler["on_tool"](
                     {
                         "id": item.get("id") or uuid.uuid4().hex[:8],
@@ -402,7 +443,23 @@ class CodexAdapter:
                     ).strip()
                     if joined and handler.get("on_thinking"):
                         await handler["on_thinking"](joined)
-            elif itype not in ("userMessage", "agentMessage") and handler.get("on_tool"):
+            elif itype == "agentMessage":
+                iid = str(item.get("id") or "")
+                phase = item.get("phase") or handler["agent_msg_phases"].get(iid)
+                txt = (item.get("text") or "").strip()
+                if phase == "commentary":
+                    if txt:
+                        handler["last_commentary_text"] = txt
+                    if iid not in handler["streamed_agent_items"] and txt and handler.get("on_thinking"):
+                        prefix = "\n\n" if handler.get("has_thinking_content") else ""
+                        await handler["on_thinking"](prefix + txt)
+                else:
+                    if txt:
+                        handler["last_final_text"] = txt
+                    if iid not in handler["streamed_agent_items"] and txt and handler.get("on_text"):
+                        prefix = "\n\n" if handler.get("has_text_content") else ""
+                        await handler["on_text"](prefix + txt)
+            elif itype != "userMessage" and handler.get("on_tool"):
                 await handler["on_tool"](
                     {
                         "id": item.get("id") or uuid.uuid4().hex[:8],
@@ -601,6 +658,7 @@ class CodexAdapter:
         on_thinking: Callable[[str], Awaitable[None]] | None = None,
         on_text: Callable[[str], Awaitable[None]] | None = None,
         on_tool: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_fold_commentary: Callable[[], Awaitable[None]] | None = None,
         on_usage: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_diff: Callable[[str], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
@@ -638,31 +696,65 @@ class CodexAdapter:
         collected_text: list[str] = []
         collected_thinking: list[str] = []
         usage_holder: dict[str, Any] = {}
+        last_activity = [time.monotonic()]
+
+        def _touch() -> None:
+            last_activity[0] = time.monotonic()
 
         async def _wrap_thinking(d: str) -> None:
+            _touch()
             handler_entry["saw_thinking_delta"] = True
+            if d.strip():
+                handler_entry["has_thinking_content"] = True
             collected_thinking.append(d)
             if on_thinking:
                 await on_thinking(d)
 
         async def _wrap_text(d: str) -> None:
+            _touch()
+            if d.strip():
+                handler_entry["has_text_content"] = True
             collected_text.append(d)
             if on_text:
                 await on_text(d)
 
         async def _wrap_usage(u: dict[str, Any]) -> None:
+            _touch()
             usage_holder.update(u)
             if on_usage:
                 await on_usage(u)
+
+        async def _wrap_fold_commentary() -> None:
+            pre = "".join(collected_text).strip()
+            if not pre:
+                return
+            collected_text.clear()
+            handler_entry["has_text_content"] = False
+            handler_entry["last_commentary_text"] = pre
+            handler_entry["last_final_text"] = ""
+            prefix = "\n\n" if handler_entry.get("has_thinking_content") else ""
+            collected_thinking.append(prefix + pre)
+            handler_entry["has_thinking_content"] = True
+            if on_fold_commentary:
+                await on_fold_commentary()
 
         handler_entry: dict[str, Any] = {
             "room_id": room_id,
             "done_event": done_event,
             "auto_approve": approval_policy == "never",
+            "awaiting_approval": False,
+            "touch": _touch,
             "saw_thinking_delta": False,
+            "has_thinking_content": False,
+            "has_text_content": False,
+            "agent_msg_phases": {},
+            "streamed_agent_items": set(),
+            "last_final_text": "",
+            "last_commentary_text": "",
             "on_thinking": _wrap_thinking,
             "on_text": _wrap_text,
             "on_tool": on_tool,
+            "on_fold_commentary": _wrap_fold_commentary,
             "on_usage": _wrap_usage,
             "on_diff": on_diff,
             "turn_result": None,
@@ -681,22 +773,47 @@ class CodexAdapter:
             turn_params["effort"] = effort
         turn_params["summary"] = "auto"
 
+        # Unlimited endurance for multi-hour / 24h+ autonomous / Persistent tasks (just like native Codex):
+        # Never impose an artificial wall-clock or idle timeout; only check every 2s that codex app-server
+        # is still alive. User can manually stop anytime via Stop button (turn/interrupt).
         turn_id = ""
+        completed_cleanly = False
         try:
             turn_res = await self.rpc("turn/start", turn_params, timeout=30.0)
             turn_id = (turn_res.get("turn") or {}).get("id") or ""
             handler_entry["turn_id"] = turn_id
-            await asyncio.wait_for(done_event.wait(), timeout=600.0)
+            _touch()
+            while not done_event.is_set():
+                try:
+                    await asyncio.wait_for(done_event.wait(), timeout=2.0)
+                    break
+                except asyncio.TimeoutError:
+                    if self._proc is None or self._proc.returncode is not None:
+                        raise RuntimeError("Codex app-server 子进程意外退出，请重试。")
+                    continue
+            completed_cleanly = True
+        except BaseException:
+            if not completed_cleanly:
+                await self.interrupt_thread(thread_id)
+            raise
         finally:
             self._turn_handlers.pop(thread_id, None)
 
         turn_obj = handler_entry.get("turn_result") or {}
-        final_text = "".join(collected_text).strip()
+        final_text = "".join(collected_text).strip() or handler_entry.get("last_final_text") or ""
         if not final_text:
+            # Prefer explicit final_answer or non-commentary items from turn_result
+            fallback_any = ""
             for it in turn_obj.get("items") or []:
                 if isinstance(it, dict) and it.get("type") == "agentMessage":
-                    final_text = it.get("text") or ""
-                    break
+                    t = (it.get("text") or "").strip()
+                    if not t:
+                        continue
+                    fallback_any = t
+                    if it.get("phase") != "commentary":
+                        final_text = t
+            if not final_text:
+                final_text = fallback_any or handler_entry.get("last_commentary_text") or ""
         return {
             "thread_id": thread_id,
             "turn_id": turn_id,

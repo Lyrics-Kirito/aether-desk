@@ -82,9 +82,9 @@ class Coordinator:
             }
         )
         try:
-            return await asyncio.wait_for(fut, timeout=300.0)
-        except asyncio.TimeoutError:
-            return "decline"
+            return await fut
+        except asyncio.CancelledError:
+            return "cancel"
         finally:
             self._pending_approvals.pop(aid, None)
             self._pending_approval_meta.pop(aid, None)
@@ -99,6 +99,19 @@ class Coordinator:
 
     def list_pending_approvals(self) -> list[dict[str, Any]]:
         return list(self._pending_approval_meta.values())
+
+    def _dismiss_pending_approvals(
+        self, room_id: str, engine: str | None = None
+    ) -> None:
+        """Auto-cancel any lingering approval cards when a room stops or an engine turn finishes."""
+        for aid, meta in list(self._pending_approval_meta.items()):
+            if meta.get("room_id") != room_id:
+                continue
+            if engine and meta.get("engine") != engine:
+                continue
+            fut = self._pending_approvals.get(aid)
+            if fut and not fut.done():
+                fut.set_result("cancel")
 
     def parse_mentions(self, text: str, members: list[str]) -> list[str]:
         has_all = bool(MENTION_ALL_RE.search(text))
@@ -221,6 +234,7 @@ class Coordinator:
         t = self._room_tasks.pop(room_id, None)
         if t and not t.done():
             t.cancel()
+        self._dismiss_pending_approvals(room_id)
         self._active_engines.pop(room_id, None)
         await self.broadcast({"type": "room_busy", "room_id": room_id, "engines": []})
 
@@ -476,6 +490,25 @@ class Coordinator:
                 }
             )
 
+        async def on_fold_commentary() -> None:
+            pre = "".join(text_buf).strip()
+            if not pre:
+                return
+            m = await ensure_msg_created()
+            if "".join(thinking_buf).strip():
+                thinking_buf.append("\n\n")
+            thinking_buf.append(pre)
+            text_buf.clear()
+            ordered = [tools_map[i] for i in tools_order]
+            snapshot = {
+                **m,
+                "content": "",
+                "thinking": "".join(thinking_buf),
+                "tool_calls": ordered,
+                "status": "streaming",
+            }
+            await self.broadcast({"type": "message_updated", "message": snapshot})
+
         async def on_usage(u: dict[str, Any]) -> None:
             usage_info.update(u)
 
@@ -529,6 +562,7 @@ class Coordinator:
                             on_thinking=on_thinking,
                             on_text=on_text,
                             on_tool=on_tool,
+                            on_fold_commentary=on_fold_commentary,
                             on_usage=on_usage,
                             on_diff=on_diff,
                         )
@@ -627,10 +661,18 @@ class Coordinator:
             final_thinking = "".join(thinking_buf).strip()
             status = "stopped"
         except Exception as exc:
-            final_text = ("".join(text_buf).strip() + f"\n\n⚠️ 执行出错: {exc}").strip()
+            err_msg = str(exc).strip()
+            if not err_msg:
+                err_msg = (
+                    "请求等待超时，上游长时间未返回新内容"
+                    if isinstance(exc, (TimeoutError, asyncio.TimeoutError))
+                    else f"{type(exc).__name__}"
+                )
+            final_text = ("".join(text_buf).strip() + f"\n\n⚠️ 执行出错: {err_msg}").strip()
             final_thinking = "".join(thinking_buf).strip()
             status = "error"
         finally:
+            self._dismiss_pending_approvals(room_id, engine)
             await self._set_engine_busy(room_id, engine, False)
             if self.account_pool and engine in ("antigravity", "codex"):
                 self.account_pool.schedule_post_turn_refresh(engine)

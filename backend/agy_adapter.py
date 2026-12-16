@@ -42,6 +42,7 @@ class AntigravityAdapter:
         self._session_handlers: dict[str, dict[str, Any]] = {}
         self._session_cwds: dict[str, str] = {}
         self._session_applied_cfg: dict[str, tuple[str, str, str]] = {}
+        self._session_auto_approve: dict[str, bool] = {}
         self._approval_cb: ApprovalCallback | None = None
         self._event_broadcast: Callable[[dict[str, Any]], Awaitable[None]] | None = None
         self._agy_exe: str | None = None
@@ -162,6 +163,7 @@ class AntigravityAdapter:
         self._cli_cache_ts = 0.0
         self._session_cwds.clear()
         self._session_applied_cfg.clear()
+        self._session_auto_approve.clear()
         if self._reader_task:
             self._reader_task.cancel()
             self._reader_task = None
@@ -271,13 +273,34 @@ class AntigravityAdapter:
         if method == "session/request_permission":
             options = params.get("options") or []
             tool_call = params.get("toolCall") or {}
+
+            # Zombie guard: if no active turn is running on this session (already stopped / timed out / finished),
+            # NEVER pop up an orphan approval card! Immediately cancel and tell upstream to stop.
+            if handler is None:
+                await self._send_raw(
+                    {"jsonrpc": "2.0", "id": req_id, "result": {"outcome": {"outcome": "cancelled"}}}
+                )
+                if sid:
+                    asyncio.create_task(self.cancel_session(sid))
+                return
+
+            if handler.get("touch"):
+                handler["touch"]()
+
             # In native full-auto mode, automatically pick the best allow option
-            if handler and handler.get("auto_approve"):
+            if handler.get("auto_approve") or self._session_auto_approve.get(sid):
                 pick = None
                 for opt in options:
-                    if opt.get("kind") in ("allow_always", "allow_once"):
+                    k = str(opt.get("kind") or "").lower()
+                    if k in ("allow_always", "allow_once") or "allow" in k:
                         pick = opt.get("optionId")
-                        if opt.get("kind") == "allow_always":
+                        if k == "allow_always":
+                            break
+                if pick is None:
+                    for opt in options:
+                        lbl = f"{opt.get('name', '')} {opt.get('optionId', '')}".lower()
+                        if "allow" in lbl or "accept" in lbl or "允许" in lbl:
+                            pick = opt.get("optionId")
                             break
                 if pick is None and options:
                     pick = options[0].get("optionId")
@@ -308,17 +331,22 @@ class AntigravityAdapter:
                 req_payload = {
                     "id": uuid.uuid4().hex[:10],
                     "engine": "antigravity",
-                    "room_id": handler.get("room_id", "") if handler else "",
+                    "room_id": handler.get("room_id", ""),
                     "method": method,
                     "title": "Antigravity 权限审批请求",
                     "detail": str(detail),
                     "cwd": self._session_cwds.get(sid, ""),
                     "options": ui_opts,
                 }
+                handler["awaiting_approval"] = True
                 try:
                     chosen = await self._approval_cb(req_payload)
                 except Exception:
                     chosen = ""
+                finally:
+                    handler["awaiting_approval"] = False
+                    if handler.get("touch"):
+                        handler["touch"]()
             valid_ids = {opt.get("optionId") for opt in options}
             outcome = (
                 {"outcome": "selected", "optionId": chosen}
@@ -362,6 +390,8 @@ class AntigravityAdapter:
         handler = self._session_handlers.get(sid)
         if not handler:
             return
+        if handler.get("touch"):
+            handler["touch"]()
 
         if utype == "agent_thought_chunk":
             content = update.get("content") or {}
@@ -665,39 +695,85 @@ class AntigravityAdapter:
         collected_thinking: list[str] = []
         usage_holder: dict[str, Any] = {}
 
+        last_activity = [time.monotonic()]
+
+        def _touch() -> None:
+            last_activity[0] = time.monotonic()
+
         async def _wrap_thinking(d: str) -> None:
+            _touch()
             collected_thinking.append(d)
             if on_thinking:
                 await on_thinking(d)
 
         async def _wrap_text(d: str) -> None:
+            _touch()
             collected_text.append(d)
             if on_text:
                 await on_text(d)
 
         async def _wrap_usage(u: dict[str, Any]) -> None:
+            _touch()
             usage_holder.update(u)
             if on_usage:
                 await on_usage(u)
 
-        self._session_handlers[session_id] = {
+        eff_auto_approve = (mode == "full-auto") if auto_approve is None else bool(auto_approve)
+        self._session_auto_approve[session_id] = eff_auto_approve
+
+        handler_entry: dict[str, Any] = {
             "room_id": room_id,
-            "auto_approve": (mode == "full-auto") if auto_approve is None else auto_approve,
+            "auto_approve": eff_auto_approve,
+            "awaiting_approval": False,
+            "touch": _touch,
             "on_thinking": _wrap_thinking,
             "on_text": _wrap_text,
             "on_tool": on_tool,
             "on_usage": _wrap_usage,
         }
+        self._session_handlers[session_id] = handler_entry
 
+        # Unlimited endurance for multi-hour / 24h+ autonomous tasks (just like native Antigravity):
+        # Never impose an artificial wall-clock or idle timeout; only check every 2s that the ACP
+        # child process is still alive. User can manually stop anytime via Stop button (session/cancel).
+        req_id = self._next_id
+        self._next_id += 1
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._pending[req_id] = fut
+        completed_cleanly = False
+        prompt_res: dict[str, Any] = {}
         try:
-            prompt_res = await self.rpc(
-                "session/prompt",
-                {"sessionId": session_id, "prompt": prompt_blocks},
-                timeout=600.0,
+            await self._send_raw(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "session/prompt",
+                    "params": {"sessionId": session_id, "prompt": prompt_blocks},
+                }
             )
+            while True:
+                try:
+                    resp = await asyncio.wait_for(asyncio.shield(fut), timeout=2.0)
+                    break
+                except asyncio.TimeoutError:
+                    if self._proc is None or self._proc.returncode is not None:
+                        raise RuntimeError("Antigravity ACP 子进程意外退出，请重试。")
+                    continue
+            if "error" in resp and resp["error"] is not None:
+                err = resp["error"]
+                msg = err.get("message") if isinstance(err, dict) else str(err)
+                raise RuntimeError(f"Antigravity ACP session/prompt error: {msg}")
+            prompt_res = resp.get("result") or {}
             if prompt_res.get("usage"):
                 usage_holder.update(prompt_res["usage"])
+            completed_cleanly = True
+        except BaseException:
+            if not completed_cleanly:
+                await self.cancel_session(session_id)
+            raise
         finally:
+            self._pending.pop(req_id, None)
             self._session_handlers.pop(session_id, None)
 
         return {

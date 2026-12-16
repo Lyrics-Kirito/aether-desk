@@ -1026,9 +1026,12 @@ function buildMessageEl(m) {
   const timeStr = new Date((m.created_at || Date.now() / 1000) * 1000).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
 
   // Thinking drawer: ALWAYS collapsed by default!
+  // Both Antigravity & Codex (and all engines) show the pulsing blue dot while actively thinking/working!
+  const isStreaming = m.status === "streaming";
+  const runningTool = (m.tool_calls || []).find((t) => t.status === "running");
   let thinkingHtml = "";
   if (m.thinking) {
-    const isThinkingNow = m.status === "streaming" && !m.content;
+    const isThinkingNow = isStreaming && !m.content;
     const label = isThinkingNow ? `思考中 · ${m.thinking.length} 字` : `已思考 · ${m.thinking.length} 字`;
     thinkingHtml = `
       <details class="drawer">
@@ -1040,9 +1043,11 @@ function buildMessageEl(m) {
   // Tool calls drawer: ALWAYS collapsed by default!
   let toolsHtml = "";
   if (m.tool_calls && m.tool_calls.length) {
-    const runningTool = m.tool_calls.find((t) => t.status === "running");
+    const toolActive = Boolean(runningTool) || (isStreaming && !m.content && !m.thinking);
     const toolSummary = runningTool
       ? `正在运行 ${escapeHtml(runningTool.name)}（共 ${m.tool_calls.length} 步）`
+      : toolActive
+      ? `执行中 · 已完成 ${m.tool_calls.length} 项操作`
       : `已执行 ${m.tool_calls.length} 项操作`;
     const items = m.tool_calls.map((tc) => {
       const badge = tc.status === "running" ? "进行中" : tc.status === "failed" ? "失败" : "完成";
@@ -1050,7 +1055,7 @@ function buildMessageEl(m) {
     }).join("");
     toolsHtml = `
       <details class="drawer">
-        <summary>${SVG.chev}${runningTool ? `<span class="pulse-dot"></span>` : ""}<span>${toolSummary}</span></summary>
+        <summary>${SVG.chev}${toolActive ? `<span class="pulse-dot"></span>` : ""}<span>${toolSummary}</span></summary>
         <div class="tool-list">${items}</div>
       </details>`;
   }
@@ -1079,8 +1084,8 @@ function buildMessageEl(m) {
 
   const contentHtml = m.content
     ? renderMarkdown(m.content)
-    : m.status === "streaming" && !m.thinking && !(m.tool_calls && m.tool_calls.length)
-    ? `<span class="muted-text">正在组织回复…</span>`
+    : isStreaming && !m.thinking && !(m.tool_calls && m.tool_calls.length)
+    ? `<span class="streaming-inline-hint"><span class="pulse-dot"></span><span>正在思考…</span></span>`
     : "";
 
   if (isUser) {
@@ -1117,6 +1122,7 @@ function buildMessageEl(m) {
         <div class="msg-meta">
           <span class="msg-sender-name">${escapeHtml(am.name)}</span>
           ${m.model_badge ? `<span class="msg-badge">${escapeHtml(m.model_badge)}</span>` : ""}
+          ${isStreaming && m.content ? `<span class="streaming-meta-pill"><span class="pulse-dot"></span><span>输出中</span></span>` : ""}
           <span>${timeStr}</span>
         </div>
         <div class="msg-bubble">${thinkingHtml}${toolsHtml}${contentHtml ? `<div class="msg-content">${contentHtml}</div>` : ""}${attHtml}</div>

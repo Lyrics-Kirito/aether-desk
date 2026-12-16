@@ -365,7 +365,14 @@ class ExtraEngineManager:
             env=env,
             creationflags=creationflags,
         )
-        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=300.0)
+        try:
+            out_b, err_b = await proc.communicate()
+        except asyncio.CancelledError:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            raise
         text = out_b.decode("utf-8", errors="replace").strip()
         if not text and err_b:
             text = err_b.decode("utf-8", errors="replace").strip()
@@ -396,7 +403,8 @@ class ExtraEngineManager:
         trust_env = not self._is_domestic_url(url)
         text_buf: list[str] = []
         think_buf: list[str] = []
-        async with httpx.AsyncClient(timeout=180.0, verify=verify_ssl, trust_env=trust_env) as client:
+        stream_timeout = httpx.Timeout(connect=30.0, read=None, write=60.0, pool=30.0)
+        async with httpx.AsyncClient(timeout=stream_timeout, verify=verify_ssl, trust_env=trust_env) as client:
             async with client.stream("POST", url, headers=headers, json=body) as resp:
                 if resp.status_code >= 400:
                     err = (await resp.aread()).decode("utf-8", errors="replace")[:300]
@@ -455,7 +463,8 @@ class ExtraEngineManager:
         trust_env = not self._is_domestic_url(url)
         text_buf: list[str] = []
         think_buf: list[str] = []
-        async with httpx.AsyncClient(timeout=180.0, verify=verify_ssl, trust_env=trust_env) as client:
+        stream_timeout = httpx.Timeout(connect=30.0, read=None, write=60.0, pool=30.0)
+        async with httpx.AsyncClient(timeout=stream_timeout, verify=verify_ssl, trust_env=trust_env) as client:
             async with client.stream("POST", url, headers=headers, json=body) as resp:
                 if resp.status_code >= 400:
                     err = (await resp.aread()).decode("utf-8", errors="replace")[:300]

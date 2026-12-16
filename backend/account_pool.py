@@ -1358,7 +1358,8 @@ class AccountPoolManager:
         text_buf: list[str] = []
         think_buf: list[str] = []
 
-        async with httpx.AsyncClient(timeout=180.0, verify=verify_ssl, trust_env=True) as client:
+        stream_timeout = httpx.Timeout(connect=30.0, read=None, write=60.0, pool=30.0)
+        async with httpx.AsyncClient(timeout=stream_timeout, verify=verify_ssl, trust_env=True) as client:
             if proto == "gemini":
                 root = base if "/v1beta" in base else f"{base}/v1beta"
                 url = f"{root}/models/{use_model}:streamGenerateContent?alt=sse&key={api_key}"
