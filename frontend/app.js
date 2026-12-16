@@ -124,6 +124,7 @@ const state = {
   relayDragIndex: -1,
   pendingApprovals: [],
   busyEngines: [],
+  queuedEngines: {},
   soundEnabled: true,
   ws: null,
   navHistory: [],
@@ -427,6 +428,7 @@ function handleWsEvent(evt) {
     case "room_busy":
       if (evt.room_id === state.activeRoomId) {
         state.busyEngines = evt.engines || [];
+        state.queuedEngines = evt.queued || {};
         renderBusyBar();
       }
       break;
@@ -745,10 +747,13 @@ async function selectRoom(roomId, fromHistory = false) {
   const data = await api(`/api/rooms/${roomId}/messages`);
   state.activeRoom = data.room;
   state.messages = data.messages || [];
+  state.busyEngines = data.busy_engines || [];
+  state.queuedEngines = data.queued_engines || {};
   state.pendingReply = null;
   renderPendingReply();
   renderRoomList();
   renderRoomHeader();
+  renderBusyBar();
   syncBottomControls();
   renderAllMessages();
   refreshGitDiff();
@@ -896,14 +901,44 @@ function renderRoomHeader() {
 }
 
 function renderBusyBar() {
-  const busy = state.busyEngines.length > 0;
+  const busyList = state.busyEngines || [];
+  const qMap = state.queuedEngines || {};
+  const busy = busyList.length > 0;
   $("busy-bar").classList.toggle("hidden", !busy);
   $("btn-stop").classList.toggle("hidden", !busy);
-  $("btn-send").classList.toggle("hidden", busy);
-  if (busy) {
-    const names = state.busyEngines.map((e) => agentMeta(e).name).join(" · ");
-    $("busy-text").textContent = `${names} 正在构思回应…`;
+  // NEVER hide #btn-send while agents are busy! User can always send follow-ups,
+  // steer busy agents, or assign new tasks to idle agents independently!
+  $("btn-send").classList.remove("hidden");
+  $("btn-stop-top").textContent = busyList.length > 1 ? "全部中止" : "中止";
+  if (!busy) {
+    const pills = $("busy-pills");
+    if (pills) pills.innerHTML = "";
+    return;
   }
+  const pills = $("busy-pills");
+  if (!pills) return;
+  pills.innerHTML = busyList.map((eng) => {
+    const am = agentMeta(eng);
+    const qCnt = Number(qMap[eng] || 0);
+    return `
+      <span class="busy-eng-pill pill-${am.cls}" title="点击 × 仅中止 ${escapeHtml(am.name)}（不影响其他正在运行的伙伴）">
+        <span class="pulse-dot"></span>
+        <span class="busy-eng-name">${escapeHtml(am.name)}</span>
+        <span class="busy-eng-state">${qCnt > 0 ? `运行中 · 排队 ${qCnt}` : "运行中"}</span>
+        <button class="busy-eng-stop" type="button" data-stop-eng="${escapeHtml(eng)}" title="仅中止 ${escapeHtml(am.name)}">${SVG.close}</button>
+      </span>
+    `;
+  }).join("") + `<span class="busy-hint-text">可随时发消息引导或 @ 空闲伙伴执行下一步</span>`;
+  pills.querySelectorAll("[data-stop-eng]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (!state.activeRoomId) return;
+      api(`/api/rooms/${state.activeRoomId}/stop`, {
+        method: "POST",
+        body: JSON.stringify({ engine: btn.dataset.stopEng }),
+      }).catch(() => {});
+    });
+  });
 }
 
 // ---------- Daily Curated Suggestions & Welcome Canvas ----------
@@ -3785,11 +3820,11 @@ function wireEvents() {
   };
   $("btn-voice").onclick = toggleComposerVoice;
 
-  // Send & Stop
+  // Send & Stop (never kill long tasks accidentally via Escape key!)
   $("btn-send").onclick = sendCurrentMessage;
-  const doStop = () => state.activeRoomId && api(`/api/rooms/${state.activeRoomId}/stop`, { method: "POST" });
-  $("btn-stop").onclick = doStop;
-  $("btn-stop-top").onclick = doStop;
+  const doStopAll = () => state.activeRoomId && api(`/api/rooms/${state.activeRoomId}/stop`, { method: "POST", body: JSON.stringify({}) });
+  $("btn-stop").onclick = doStopAll;
+  $("btn-stop-top").onclick = doStopAll;
 
   const inp = $("composer-input");
   inp.addEventListener("keydown", (e) => {
@@ -3799,8 +3834,6 @@ function wireEvents() {
         hideMentionPopup();
       } else if (state.pendingReply) {
         clearPendingReply();
-      } else if (state.busyEngines.length) {
-        doStop();
       }
     }
   });

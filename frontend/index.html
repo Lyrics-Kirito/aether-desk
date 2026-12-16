@@ -242,9 +242,8 @@
             </button>
 
             <div id="busy-bar" class="typing-bar hidden">
-              <span class="typing-dots"><i></i><i></i><i></i></span>
-              <span id="busy-text">正在构思回应…</span>
-              <button id="btn-stop-top" class="typing-stop">中止</button>
+              <div id="busy-pills" class="busy-pills"></div>
+              <button id="btn-stop-top" class="typing-stop" title="中止当前会话中全部正在运行的伙伴">全部中止</button>
             </div>
 
             <div id="mention-popup" class="mention-popup hidden"></div>
@@ -272,10 +271,10 @@
                   <div id="at-chips-slot" class="at-chips-slot"></div>
                 </div>
                 <div class="toolbar-right">
-                  <button id="btn-stop" class="send-circle stop hidden" title="中止当前生成">
+                  <button id="btn-stop" class="send-circle stop hidden" title="中止全部正在运行的伙伴">
                     <svg class="svg-14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
                   </button>
-                  <button id="btn-send" class="send-circle" title="发送 (Enter)">
+                  <button id="btn-send" class="send-circle" title="发送 / 随时补充引导或指派空闲伙伴 (Enter)">
                     <svg class="svg-16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
                   </button>
                 </div>

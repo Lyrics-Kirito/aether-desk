@@ -40,10 +40,11 @@ SUPPORTED_ENGINES = ("antigravity", "codex")
 
 QUOTA_ERROR_RE = re.compile(
     r"(?:402|429|payment[\s_-]?required|resource[_\s-]?exhausted|rate[\s_-]?limit|"
-    r"quota[\s_-]?(?:exceeded|exhausted|reached|limit)|usage[\s_-]?limit|limit[\s_-]?reached|"
+    r"quota[\s_-]?(?:exceeded|exhausted|reached|limit)|over[\s_-]?quota|"
+    r"usage[\s_-]?limit|limit[\s_-]?(?:reached|exceeded)|weekly[\s_-]?limit|5-?hour[\s_-]?limit|"
     r"too\s+many\s+requests|insufficient[_\s]?(?:quota|balance|funds|credit)|"
-    r"balance[\s_-]?(?:low|insufficient|exhausted)|spend[_\s]?control|"
-    r"额度已用尽|额度不足|配额不足|余额不足|欠费|触发限流)",
+    r"credit\s+balance|balance[\s_-]?(?:low|insufficient|exhausted)|spend[_\s]?control|"
+    r"额度已用尽|额度不足|配额不足|配额已满|余额不足|欠费|触发限流)",
     re.IGNORECASE,
 )
 
@@ -113,6 +114,7 @@ class AccountPoolManager:
         }
         self._post_refresh_ts: dict[str, float] = {}
         self._bg_refresh_ts: dict[str, float] = {}
+        self._last_switch_info: dict[str, dict[str, Any]] = {}
         self._login_watchers: dict[str, asyncio.Task[None]] = {}
         self._state: dict[str, dict[str, Any]] = self._load_state()
         # Apply persisted active profiles to adapters right away before startup warmup
@@ -1645,6 +1647,14 @@ class AccountPoolManager:
             prev = self._find_profile(engine, prev_id)
             self._state[engine]["active_id"] = profile_id
             self._save_state()
+            self._last_switch_info[engine] = {
+                "ts": time.time(),
+                "from_id": prev_id,
+                "from_label": prev["label"] if prev else "",
+                "to_id": profile_id,
+                "to_label": target["label"],
+                "reason": reason,
+            }
 
             # Only restart native CLI child process when target uses native OAuth / WSL OAuth / BYOK CLI
             # (Gateway / Sub2API profiles switch instantaneously in <20ms without restarting CLI!)
@@ -1682,6 +1692,16 @@ class AccountPoolManager:
                 "to_min_pct": target.get("last_min_pct"),
                 "pool": pool,
             }
+
+    def get_recent_switch(self, engine: str, within_sec: float = 20.0) -> dict[str, Any] | None:
+        """Check if `engine` just switched accounts (manual or automatic) so an interrupted
+        in-flight turn can seamlessly resume on the new account without dropping work."""
+        info = self._last_switch_info.get(engine)
+        if not info:
+            return None
+        if (time.time() - float(info.get("ts") or 0.0)) <= within_sec:
+            return dict(info)
+        return None
 
     def _buckets_for_model(self, engine: str, profile: dict[str, Any], model_id: str = "") -> tuple[int | None, int | None]:
         gb = profile.get("last_group_buckets") or {}

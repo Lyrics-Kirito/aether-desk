@@ -215,6 +215,11 @@ class CodexAdapter:
             if not fut.done():
                 fut.set_exception(RuntimeError("Codex app-server restarted"))
         self._pending.clear()
+        for h in list(self._turn_handlers.values()):
+            h["restarted"] = True
+            ev = h.get("done_event")
+            if ev and not ev.is_set():
+                ev.set()
 
     async def restart(self) -> None:
         async with self._start_lock:
@@ -891,6 +896,8 @@ class CodexAdapter:
                     if self._proc is None or self._proc.returncode is not None:
                         raise RuntimeError("Codex app-server 子进程意外退出，请重试。")
                     continue
+            if handler_entry.get("restarted"):
+                raise RuntimeError("Codex app-server restarted")
             completed_cleanly = True
         except BaseException:
             if not completed_cleanly:

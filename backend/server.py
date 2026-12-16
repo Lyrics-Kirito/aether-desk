@@ -690,6 +690,8 @@ def api_list_messages(room_id: str) -> dict[str, Any]:
         "room": room,
         "messages": store.list_messages(room_id),
         "checklist": store.list_checklist(room_id),
+        "busy_engines": coordinator.get_room_busy(room_id),
+        "queued_engines": coordinator.get_room_queued(room_id),
     }
 
 
@@ -716,9 +718,17 @@ async def api_send_message(room_id: str, req: SendMessageRequest) -> dict[str, A
     return {"message": msg}
 
 
+class StopRoomRequest(BaseModel):
+    engine: str | None = None
+
+
 @app.post("/api/rooms/{room_id}/stop")
-async def api_stop_room(room_id: str) -> dict[str, Any]:
-    await coordinator.stop_room(room_id)
+async def api_stop_room(room_id: str, req: StopRoomRequest | None = None) -> dict[str, Any]:
+    eng = (req.engine or "").strip() if req else ""
+    if eng:
+        await coordinator.stop_engine(room_id, eng)
+    else:
+        await coordinator.stop_room(room_id)
     return {"ok": True}
 
 

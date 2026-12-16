@@ -2249,3 +2249,69 @@ body:not(.light) .acc-badge.primary {
   border-radius: 12px;
   animation: msgFlashHighlight 1.65s ease-out;
 }
+
+/* ---------- Per-Engine Independent Busy / Queue / Selective Stop Pills ---------- */
+
+.busy-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.busy-eng-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 4px 0 8px;
+  border-radius: 99px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  font-size: 11.5px;
+  color: var(--text-primary);
+}
+
+.busy-eng-pill.pill-codex { border-color: color-mix(in srgb, var(--codex-tint) 38%, var(--border-subtle)); }
+.busy-eng-pill.pill-agy { border-color: color-mix(in srgb, var(--agy-tint) 38%, var(--border-subtle)); }
+.busy-eng-pill.pill-claude { border-color: rgba(217, 139, 78, 0.38); }
+.busy-eng-pill.pill-deepseek { border-color: rgba(74, 144, 226, 0.38); }
+.busy-eng-pill.pill-doubao { border-color: rgba(224, 108, 136, 0.38); }
+
+.busy-eng-name { font-weight: 600; }
+.busy-eng-state { font-size: 11px; color: var(--text-muted); }
+
+.busy-eng-stop {
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.busy-eng-stop:hover {
+  background: rgba(239, 68, 68, 0.16);
+  color: #ef4444;
+}
+
+.busy-hint-text {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}

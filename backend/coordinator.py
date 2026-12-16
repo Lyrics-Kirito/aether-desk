@@ -57,6 +57,10 @@ class Coordinator:
         self.account_pool = account_pool
         self.broadcast = broadcast
         self._room_tasks: dict[str, asyncio.Task[None]] = {}
+        self._engine_tasks: dict[str, dict[str, asyncio.Task[None]]] = {}
+        self._engine_queues: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        self._relay_tasks: dict[str, asyncio.Task[None]] = {}
+        self._relay_queues: dict[str, list[dict[str, Any]]] = {}
         self._pending_approvals: dict[str, asyncio.Future[str]] = {}
         self._pending_approval_meta: dict[str, dict[str, Any]] = {}
         self._active_engines: dict[str, set[str]] = {}
@@ -167,6 +171,27 @@ class Coordinator:
             parts.append(f"> [被引用思考过程]\n{t_lines}")
         return "\n".join(parts)
 
+    def get_room_busy(self, room_id: str) -> list[str]:
+        return sorted(self._active_engines.get(room_id, set()))
+
+    def get_room_queued(self, room_id: str) -> dict[str, int]:
+        qs = self._engine_queues.get(room_id, {})
+        return {eng: len(items) for eng, items in qs.items() if items}
+
+    def _is_engine_running(self, room_id: str, engine: str) -> bool:
+        t = self._engine_tasks.get(room_id, {}).get(engine)
+        return bool(t and not t.done())
+
+    async def _broadcast_busy_state(self, room_id: str) -> None:
+        await self.broadcast(
+            {
+                "type": "room_busy",
+                "room_id": room_id,
+                "engines": self.get_room_busy(room_id),
+                "queued": self.get_room_queued(room_id),
+            }
+        )
+
     async def handle_user_message(
         self,
         room_id: str,
@@ -198,45 +223,64 @@ class Coordinator:
         )
         await self.broadcast({"type": "message_created", "message": user_msg})
 
-        # If a room task is already running and user sends a follow-up, steer Codex if active
-        running_task = self._room_tasks.get(room_id)
-        if running_task and not running_task.done():
-            if not live_mode and room.get("codex_thread_id") and "codex" in self._active_engines.get(room_id, set()):
-                steer_text = text
-                if reply_meta:
-                    steer_text = f"{self._format_reply_context_block(reply_meta)}\n\n{text}".strip()
-                steered = await self.codex.steer_thread(room["codex_thread_id"], steer_text)
-                if steered:
-                    div = self.store.add_message(
-                        room_id=room_id,
-                        sender="system",
-                        kind="divider",
-                        content="已将你的插话实时注入正在执行的 Codex 轮次。",
-                    )
-                    await self.broadcast({"type": "message_created", "message": div})
-                    return user_msg
-            # Otherwise interrupt and re-dispatch with fresh context
+        # In real-time live voice barge-in mode, interrupt active speech for snappy turn-taking
+        if live_mode and self.get_room_busy(room_id):
             await self.stop_room(room_id)
 
-        task = asyncio.create_task(
-            self._dispatch_room_turn(room_id, user_msg, forced_targets, live_mode=live_mode)
+        # Non-destructive multi-agent dispatch:
+        # - Idle targeted engines start IMMEDIATELY at T=0ms without touching any other running engine!
+        # - Busy Codex natively receives live real-time steering (`turn/steer`) without interrupting peers!
+        # - Busy Antigravity / other engines queue the follow-up cleanly and auto-run as soon as they finish!
+        wait_task = await self._dispatch_room_turn(
+            room_id,
+            user_msg,
+            forced_targets,
+            live_mode=live_mode,
+            reply_meta=reply_meta,
         )
-        self._room_tasks[room_id] = task
+        if wait_task is not None:
+            self._room_tasks[room_id] = wait_task
         return user_msg
 
+    async def stop_engine(self, room_id: str, engine: str) -> None:
+        """Selectively stop ONLY one engine in a room, leaving all other running engines untouched!"""
+        room = self.store.get_room(room_id)
+        if room:
+            if engine == "codex" and room.get("codex_thread_id"):
+                await self.codex.interrupt_thread(room["codex_thread_id"])
+            elif engine == "antigravity" and room.get("agy_session_id"):
+                await self.agy.cancel_session(room["agy_session_id"])
+        self._engine_queues.get(room_id, {}).pop(engine, None)
+        t = self._engine_tasks.get(room_id, {}).pop(engine, None)
+        if t and not t.done():
+            t.cancel()
+        self._dismiss_pending_approvals(room_id, engine)
+        self._active_engines.get(room_id, set()).discard(engine)
+        await self._broadcast_busy_state(room_id)
+
     async def stop_room(self, room_id: str) -> None:
+        """Stop all running engines, active relay sequences, and pending queues in a room."""
         room = self.store.get_room(room_id)
         if room:
             if room.get("codex_thread_id"):
                 await self.codex.interrupt_thread(room["codex_thread_id"])
             if room.get("agy_session_id"):
                 await self.agy.cancel_session(room["agy_session_id"])
-        t = self._room_tasks.pop(room_id, None)
-        if t and not t.done():
-            t.cancel()
+        self._engine_queues.pop(room_id, None)
+        self._relay_queues.pop(room_id, None)
+        rt = self._relay_tasks.pop(room_id, None)
+        if rt and not rt.done():
+            rt.cancel()
+        eng_map = self._engine_tasks.pop(room_id, {})
+        for t in eng_map.values():
+            if t and not t.done():
+                t.cancel()
+        wt = self._room_tasks.pop(room_id, None)
+        if wt and not wt.done():
+            wt.cancel()
         self._dismiss_pending_approvals(room_id)
         self._active_engines.pop(room_id, None)
-        await self.broadcast({"type": "room_busy", "room_id": room_id, "engines": []})
+        await self._broadcast_busy_state(room_id)
 
     async def _set_engine_busy(self, room_id: str, engine: str, busy: bool) -> None:
         s = self._active_engines.setdefault(room_id, set())
@@ -244,18 +288,14 @@ class Coordinator:
             s.add(engine)
         else:
             s.discard(engine)
-        await self.broadcast(
-            {"type": "room_busy", "room_id": room_id, "engines": sorted(s)}
-        )
+        await self._broadcast_busy_state(room_id)
 
     async def _set_engines_busy_batch(self, room_id: str, engines: list[str]) -> None:
         """Mark all parallel engines busy simultaneously at T=0ms so the UI reflects instant concurrent start."""
         s = self._active_engines.setdefault(room_id, set())
         for eng in engines:
             s.add(eng)
-        await self.broadcast(
-            {"type": "room_busy", "room_id": room_id, "engines": sorted(s)}
-        )
+        await self._broadcast_busy_state(room_id)
 
     def _build_incremental_prompt(
         self,
@@ -349,6 +389,78 @@ class Coordinator:
                 unique_atts.append(a)
 
         return "\n\n".join(lines), unique_atts, latest_seq
+
+    @staticmethod
+    def _build_midtask_handoff_directive(
+        base_directive: str,
+        progress_state: dict[str, Any],
+        tools_order: list[str],
+        tools_map: dict[str, dict[str, Any]],
+        thinking_buf: list[str],
+        text_buf: list[str],
+        diff_holder: list[str],
+        *,
+        from_label: str = "",
+        to_label: str = "",
+    ) -> str:
+        """Build a rich seamless-continuation directive so a newly switched account immediately
+        picks up an interrupted long-running task right where the previous account stopped!"""
+        sections: list[str] = []
+        if base_directive and base_directive.strip():
+            sections.append(base_directive.strip())
+
+        header = (
+            f"【账号无缝切号接力 · 自动续跑当前未完成任务】\n"
+            f"原账号「{from_label or '原账号'}」在执行本轮任务中途切换至新账号「{to_label or '新账号'}」。\n"
+            f"请**无需等待用户确认、无需重复已经完成的步骤**，结合下方切号前的现场快照与工作区当前实际文件状态，"
+            f"直接接着完成剩余工作并交付完整最终结论！"
+        )
+        snap_lines: list[str] = [header]
+
+        steps = progress_state.get("steps") or []
+        if steps:
+            glyphs = {"done": "✓", "in_progress": "●", "failed": "✕", "skipped": "–", "pending": "○"}
+            st_txt = "\n".join(
+                f"  - [{glyphs.get(str(s.get('status') or 'pending'), '○')} {s.get('status', 'pending')}] {s.get('title', '')}"
+                for s in steps
+            )
+            snap_lines.append(f"1. 切号前任务步骤清单：\n{st_txt}")
+
+        focus = str(progress_state.get("focus") or "").strip()
+        if focus:
+            snap_lines.append(f"2. 切号前正在进行的焦点：{focus}")
+
+        if tools_order:
+            recent_ids = tools_order[-15:]
+            t_lines = []
+            for tid in recent_ids:
+                tc = tools_map.get(tid) or {}
+                tname = str(tc.get("name") or "tool")
+                tst = str(tc.get("status") or "done")
+                tdet = " ".join(str(tc.get("detail") or "").split())[:180]
+                t_lines.append(f"  - [{tst}] {tname}" + (f": {tdet}" if tdet else ""))
+            snap_lines.append(
+                f"3. 切号前已执行操作（共 {len(tools_order)} 步，最近 {len(recent_ids)} 步）：\n"
+                + "\n".join(t_lines)
+            )
+
+        think_tail = "".join(thinking_buf).strip()
+        if think_tail:
+            snap_lines.append(f"4. 切号前最后阶段推理与发现摘要：\n{think_tail[-1800:]}")
+
+        partial_txt = "".join(text_buf).strip()
+        if partial_txt:
+            snap_lines.append(
+                f"5. 切号前已草拟的部分回复（请自然衔接并输出完整最终版）：\n{partial_txt[-1800:]}"
+            )
+
+        if diff_holder:
+            last_diff = diff_holder[-1].strip()
+            if last_diff:
+                snap_lines.append(f"6. 切号前工作区已有改动摘要：\n{last_diff[:1200]}")
+
+        sections.append("\n\n".join(snap_lines))
+        return "\n\n".join(sections)
 
     async def _run_engine_turn(
         self,
@@ -625,6 +737,12 @@ class Coordinator:
                         )
                         final_text = "".join(text_buf).strip() or res.get("text", "")
                         final_thinking = "".join(thinking_buf).strip() or res.get("thinking", "")
+                        agy_status = str(res.get("status") or "").lower()
+                        if (
+                            ("error" in agy_status or "quota" in agy_status or "limit" in agy_status)
+                            and is_quota_error_text(final_text or agy_status)
+                        ) or (not tools_order and is_quota_error_text(final_text) and len(final_text) < 400):
+                            raise RuntimeError(final_text or f"Antigravity quota limit ({agy_status})")
                         self.store.update_room(
                             room_id,
                             agy_session_id=res.get("session_id"),
@@ -650,43 +768,120 @@ class Coordinator:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    if (
-                        self.account_pool
+                    exc_str = str(exc)
+                    # Path 1: Mid-task quota / rate-limit / balance error -> failover & auto-continue with handoff snapshot!
+                    # Path 2: Mid-task manual or external account switch restarted the engine -> auto-continue seamlessly!
+                    is_restart_from_switch = (
+                        self.account_pool is not None
                         and engine in ("antigravity", "codex")
-                        and is_quota_error_text(str(exc))
-                    ):
+                        and any(k in exc_str for k in ("ACP server restarted", "app-server restarted", "子进程意外退出"))
+                        and self.account_pool.get_recent_switch(engine, within_sec=20.0) is not None
+                    )
+                    is_quota_fail = (
+                        self.account_pool is not None
+                        and engine in ("antigravity", "codex")
+                        and is_quota_error_text(exc_str)
+                    )
+
+                    sw: dict[str, Any] | None = None
+                    if is_restart_from_switch and self.account_pool:
+                        rec = self.account_pool.get_recent_switch(engine, within_sec=20.0)
+                        if rec and rec.get("to_id") not in tried_profiles:
+                            sw = {
+                                "switched": True,
+                                "reason": rec.get("reason", "manual"),
+                                "from_id": rec.get("from_id", ""),
+                                "from_label": rec.get("from_label", ""),
+                                "to_id": rec.get("to_id", ""),
+                                "to_label": rec.get("to_label", ""),
+                                "to_summary": "",
+                                "to_pct": None,
+                            }
+                    elif is_quota_fail and self.account_pool:
                         sw = await self.account_pool.failover_on_quota_error(
                             engine, active_model, tried_profiles
                         )
-                        if sw and sw.get("switched"):
-                            tried_profiles.add(sw["to_id"])
-                            text_buf.clear()
-                            thinking_buf.clear()
-                            tools_map.clear()
-                            tools_order.clear()
-                            if engine == "antigravity":
-                                self.store.update_room(room_id, agy_session_id=None, agy_last_seen_seq=0)
-                            else:
-                                self.store.update_room(room_id, codex_thread_id=None, codex_last_seen_seq=0)
-                            room = self.store.get_room(room_id) or room
-                            prompt_text, attachments, latest_seq = self._build_incremental_prompt(
-                                room, engine, role_directive, extra_attachments
+
+                    if sw and sw.get("switched"):
+                        tried_profiles.add(sw["to_id"])
+                        done_steps_n = len(tools_order)
+                        has_prior_progress = bool(
+                            tools_order
+                            or progress_state.get("steps")
+                            or "".join(thinking_buf).strip()
+                            or "".join(text_buf).strip()
+                        )
+                        resume_directive = (
+                            self._build_midtask_handoff_directive(
+                                role_directive,
+                                progress_state,
+                                tools_order,
+                                tools_map,
+                                thinking_buf,
+                                text_buf,
+                                diff_holder,
+                                from_label=str(sw.get("from_label") or ""),
+                                to_label=str(sw.get("to_label") or ""),
                             )
-                            eng_name = ENGINE_LABELS.get(engine, engine)
-                            to_sum = f"（{sw['to_summary']}）" if sw.get("to_summary") else (
-                                f"（余 {sw['to_pct']}%）" if sw.get("to_pct") is not None else ""
+                            if has_prior_progress
+                            else role_directive
+                        )
+
+                        # Keep completed progress steps & tools visible while resetting partial text cleanly
+                        had_partial_text = bool("".join(text_buf).strip())
+                        text_buf.clear()
+                        if had_partial_text and msg_holder["msg"] is not None:
+                            await self.broadcast(
+                                {
+                                    "type": "message_updated",
+                                    "message": {
+                                        **msg_holder["msg"],
+                                        "content": "",
+                                        "thinking": "".join(thinking_buf),
+                                        "tool_calls": [tools_map[i] for i in tools_order],
+                                        "meta": {
+                                            **(msg_holder["msg"].get("meta") or {}),
+                                            "progress": {
+                                                "focus": progress_state.get("focus", ""),
+                                                "steps": list(progress_state.get("steps") or []),
+                                            },
+                                        },
+                                        "status": "streaming",
+                                    },
+                                }
                             )
-                            div = self.store.add_message(
-                                room_id=room_id,
-                                sender="system",
-                                kind="divider",
-                                content=(
-                                    f"⚡ {eng_name} 账号「{sw['from_label']}」触发限流或余额不足，"
-                                    f"已无缝切换至「{sw['to_label']}」{to_sum}并自动继续回复"
-                                ),
+                        if engine == "antigravity":
+                            self.store.update_room(room_id, agy_session_id=None, agy_last_seen_seq=0)
+                        else:
+                            self.store.update_room(room_id, codex_thread_id=None, codex_last_seen_seq=0)
+                        room = self.store.get_room(room_id) or room
+                        prompt_text, attachments, latest_seq = self._build_incremental_prompt(
+                            room, engine, resume_directive, extra_attachments
+                        )
+                        eng_name = ENGINE_LABELS.get(engine, engine)
+                        to_sum = f"（{sw['to_summary']}）" if sw.get("to_summary") else (
+                            f"（余 {sw['to_pct']}%）" if sw.get("to_pct") is not None else ""
+                        )
+                        prog_note = f"并携带已完成的 {done_steps_n} 步现场进度" if done_steps_n else ""
+                        if is_restart_from_switch:
+                            div_txt = (
+                                f"⚡ {eng_name} 已切换至「{sw['to_label']}」{to_sum}，"
+                                f"正在{prog_note}自动无缝续跑当前任务，无需人工引导"
                             )
-                            await self.broadcast({"type": "message_created", "message": div})
-                            continue
+                        else:
+                            div_txt = (
+                                f"⚡ {eng_name} 账号「{sw['from_label']}」触发限流或额度不足，"
+                                f"已自动无缝切换至「{sw['to_label']}」{to_sum}{prog_note}继续执行，无需人工引导"
+                            )
+                        div = self.store.add_message(
+                            room_id=room_id,
+                            sender="system",
+                            kind="divider",
+                            content=div_txt,
+                        )
+                        await self.broadcast({"type": "message_created", "message": div})
+                        await on_progress({"focus": f"已无缝切号至「{sw['to_label']}」，正在自动续跑当前任务…"})
+                        continue
                     raise
         except asyncio.CancelledError:
             final_text = "".join(text_buf).strip() or "（已手动中止）"
@@ -757,41 +952,200 @@ class Coordinator:
                 targets.append(peer)
         return targets
 
-    async def _run_organic_handoffs(
+    async def _dispatch_engine_job(
         self,
         room_id: str,
-        recent_msgs: list[dict[str, Any]],
-        members: list[str],
-        max_rounds: int = 2,
+        engine: str,
+        job: dict[str, Any],
+        *,
+        mark_busy_now: bool = True,
+    ) -> tuple[str, asyncio.Task[None] | None]:
+        """Dispatch a job to a single engine's independent execution lane:
+        - If engine is IDLE -> spawn immediately without affecting any other running engine.
+        - If engine is BUSY -> natively steer Codex if supported, otherwise queue cleanly."""
+        if not self._is_engine_running(room_id, engine):
+            if mark_busy_now:
+                await self._set_engine_busy(room_id, engine, True)
+            task = asyncio.create_task(self._engine_lane_runner(room_id, engine, job))
+            self._engine_tasks.setdefault(room_id, {})[engine] = task
+            return "started", task
+
+        # Engine is currently BUSY: try live steering for Codex first (when not read-only/live)
+        room = self.store.get_room(room_id)
+        steer_text = str(job.get("steer_text") or "").strip()
+        if (
+            engine == "codex"
+            and steer_text
+            and not job.get("fast_live")
+            and not job.get("override_readonly")
+            and room
+            and room.get("codex_thread_id")
+        ):
+            steered = await self.codex.steer_thread(room["codex_thread_id"], steer_text)
+            if steered:
+                return "steered", self._engine_tasks.get(room_id, {}).get(engine)
+
+        # Non-destructive follow-up queue: runs automatically right after current turn completes!
+        self._engine_queues.setdefault(room_id, {}).setdefault(engine, []).append(job)
+        await self._broadcast_busy_state(room_id)
+        return "queued", self._engine_tasks.get(room_id, {}).get(engine)
+
+    async def _engine_lane_runner(
+        self,
+        room_id: str,
+        engine: str,
+        first_job: dict[str, Any],
     ) -> None:
-        """Follow agent-initiated @peer handoffs naturally across all room members, bounded to avoid loops."""
-        frontier = list(recent_msgs)
-        for _ in range(max_rounds):
-            next_targets: list[str] = []
-            for m in frontier:
-                if not m or m.get("status") != "done":
-                    continue
-                targets = self._detect_peer_handoff(
-                    m.get("sender", ""), m.get("content", ""), members
+        """Independent per-engine execution lane: runs current turn, handles organic @peer handoffs,
+        and drains any follow-up jobs queued while this engine was busy."""
+        cur_task = asyncio.current_task()
+        current_job: dict[str, Any] | None = first_job
+        try:
+            while current_job is not None:
+                msg = await self._run_engine_turn(
+                    room_id,
+                    engine,
+                    current_job.get("role_directive", ""),
+                    override_readonly=bool(current_job.get("override_readonly", False)),
+                    phase_label=str(current_job.get("phase_label", "")),
+                    fast_live=bool(current_job.get("fast_live", False)),
                 )
-                for target in targets:
-                    if target not in next_targets:
-                        next_targets.append(target)
-            if not next_targets:
-                break
-            handoff_dir = "伙伴刚刚在群里 @ 了你，请自然承接对方的协作请求或给出核查结论；如已闭环则直接收尾，不必再 @ 对方。"
-            if len(next_targets) == 1:
-                nxt = await self._run_engine_turn(room_id, next_targets[0], handoff_dir)
-                frontier = [nxt]
-            else:
-                await self._set_engines_busy_batch(room_id, next_targets)
-                res = await asyncio.gather(
-                    *(
-                        self._run_engine_turn(room_id, t, handoff_dir)
-                        for t in next_targets
-                    )
-                )
-                frontier = list(res)
+                if not msg or msg.get("status") == "stopped":
+                    break
+
+                # Organic @peer handoff (spawns/queues peers independently without killing busy ones!)
+                handoff_rounds = int(current_job.get("handoff_rounds", 0))
+                if (
+                    current_job.get("allow_handoff")
+                    and msg.get("status") == "done"
+                    and handoff_rounds > 0
+                ):
+                    room = self.store.get_room(room_id)
+                    if room:
+                        targets = self._detect_peer_handoff(
+                            engine, msg.get("content", ""), room["members"]
+                        )
+                        if targets:
+                            handoff_dir = "伙伴刚刚在群里 @ 了你，请自然承接对方的协作请求或给出核查结论；如已闭环则直接收尾，不必再 @ 对方。"
+                            for peer in targets:
+                                await self._dispatch_engine_job(
+                                    room_id,
+                                    peer,
+                                    {
+                                        "role_directive": handoff_dir,
+                                        "override_readonly": False,
+                                        "phase_label": "",
+                                        "fast_live": False,
+                                        "allow_handoff": handoff_rounds > 1,
+                                        "handoff_rounds": handoff_rounds - 1,
+                                        "steer_text": "",
+                                    },
+                                )
+
+                # Drain any follow-ups queued for THIS engine while it was busy
+                q = self._engine_queues.get(room_id, {}).get(engine)
+                if q:
+                    batched = list(q)
+                    q.clear()
+                    await self._broadcast_busy_state(room_id)
+                    # Latest directive/flags win (incremental prompt automatically reads ALL queued messages!)
+                    directives = [
+                        str(j.get("role_directive") or "").strip()
+                        for j in batched
+                        if str(j.get("role_directive") or "").strip()
+                    ]
+                    merged_dir = "\n".join(dict.fromkeys(directives))
+                    last = batched[-1]
+                    current_job = {
+                        "role_directive": merged_dir,
+                        "override_readonly": bool(last.get("override_readonly", False)),
+                        "phase_label": str(last.get("phase_label", "")),
+                        "fast_live": bool(last.get("fast_live", False)),
+                        "allow_handoff": any(bool(j.get("allow_handoff")) for j in batched),
+                        "handoff_rounds": max(int(j.get("handoff_rounds", 0)) for j in batched),
+                        "steer_text": "",
+                    }
+                else:
+                    current_job = None
+        except asyncio.CancelledError:
+            pass
+        finally:
+            eng_map = self._engine_tasks.get(room_id)
+            if eng_map and eng_map.get(engine) is cur_task:
+                eng_map.pop(engine, None)
+            await self._broadcast_busy_state(room_id)
+
+    async def _dispatch_targets_parallel(
+        self,
+        room_id: str,
+        targets: list[str],
+        *,
+        role_directive: str,
+        steer_text: str,
+        override_readonly: bool = False,
+        phase_label: str = "",
+        fast_live: bool = False,
+        allow_handoff: bool = True,
+        handoff_rounds: int = 2,
+    ) -> asyncio.Task[None] | None:
+        """Dispatch to 1..N target engines concurrently without interrupting any busy engine."""
+        idle_targets = [eng for eng in targets if not self._is_engine_running(room_id, eng)]
+        if len(idle_targets) >= 2:
+            await self._set_engines_busy_batch(room_id, idle_targets)
+
+        steered_engs: list[str] = []
+        queued_engs: list[str] = []
+        watch_tasks: list[asyncio.Task[None]] = []
+
+        for eng in targets:
+            job = {
+                "role_directive": role_directive,
+                "override_readonly": override_readonly,
+                "phase_label": phase_label,
+                "fast_live": fast_live,
+                "allow_handoff": allow_handoff,
+                "handoff_rounds": handoff_rounds,
+                "steer_text": steer_text,
+            }
+            outcome, task = await self._dispatch_engine_job(
+                room_id, eng, job, mark_busy_now=(len(idle_targets) < 2)
+            )
+            if outcome == "steered":
+                steered_engs.append(eng)
+            elif outcome == "queued":
+                queued_engs.append(eng)
+            if task is not None and task not in watch_tasks:
+                watch_tasks.append(task)
+
+        if steered_engs:
+            names = "、".join(ENGINE_LABELS.get(e, e) for e in steered_engs)
+            div = self.store.add_message(
+                room_id=room_id,
+                sender="system",
+                kind="divider",
+                content=f"已将你的引导实时注入正在运行中的 {names}（其余成员不受影响）。",
+            )
+            await self.broadcast({"type": "message_created", "message": div})
+        if queued_engs:
+            names = "、".join(ENGINE_LABELS.get(e, e) for e in queued_engs)
+            div = self.store.add_message(
+                room_id=room_id,
+                sender="system",
+                kind="divider",
+                content=f"已为正在运行的 {names} 加入后续排队，当前任务不受影响、完成后将自动承接。",
+                meta={"tooltip": "空闲伙伴已立即启动；如需打断某位成员当前任务，可点输入框上方该成员右侧的 × 单独中止。"},
+            )
+            await self.broadcast({"type": "message_created", "message": div})
+
+        if not watch_tasks:
+            return None
+        if len(watch_tasks) == 1:
+            return watch_tasks[0]
+
+        async def _wait_all() -> None:
+            await asyncio.gather(*watch_tasks, return_exceptions=True)
+
+        return asyncio.create_task(_wait_all())
 
     async def _dispatch_room_turn(
         self,
@@ -799,13 +1153,18 @@ class Coordinator:
         user_msg: dict[str, Any],
         forced_targets: list[str] | None = None,
         live_mode: bool = False,
-    ) -> None:
+        reply_meta: dict[str, Any] | None = None,
+    ) -> asyncio.Task[None] | None:
         room = self.store.get_room(room_id)
         if not room:
-            return
+            return None
         members = room["members"]
         text = user_msg.get("content", "")
         mentions = forced_targets if forced_targets else self.parse_mentions(text, members)
+
+        steer_text = text
+        if reply_meta:
+            steer_text = f"{self._format_reply_context_block(reply_meta)}\n\n{text}".strip()
 
         live_hint = (
             "【实时语音通话模式】用户正通过麦克风与你实时口头对话。请用自然亲切、口语化的中文回复，精炼控制在 2~4 句话内（避免朗读不便的 Markdown 表格、星号或大段代码）；如果群里还有另一位伙伴，你们各抒己见、不必客套重复。"
@@ -815,16 +1174,28 @@ class Coordinator:
 
         # Case 1: Single-member room (1-on-1 chat)
         if len(members) == 1:
-            await self._run_engine_turn(room_id, members[0], live_hint, fast_live=live_mode)
-            return
+            return await self._dispatch_targets_parallel(
+                room_id,
+                [members[0]],
+                role_directive=live_hint,
+                steer_text=steer_text,
+                fast_live=live_mode,
+                allow_handoff=False,
+            )
 
-        # Case 2: Explicit single @mention -> wake only that member (still allow organic peer handoff if it @s peer)
+        # Case 2: Explicit single @mention -> wake/steer/queue ONLY that member (other running engines 100% untouched!)
         if len(mentions) == 1:
             target = mentions[0]
             dir_text = f"{live_hint}\n用户直接 @ 了你，请直接回应并完成要求。".strip()
-            msg = await self._run_engine_turn(room_id, target, dir_text, fast_live=live_mode)
-            await self._run_organic_handoffs(room_id, [msg], members, max_rounds=1 if live_mode else 2)
-            return
+            return await self._dispatch_targets_parallel(
+                room_id,
+                [target],
+                role_directive=dir_text,
+                steer_text=steer_text,
+                fast_live=live_mode,
+                allow_handoff=True,
+                handoff_rounds=1 if live_mode else 2,
+            )
 
         # Case 3: Multi-member group dispatch (respect subset if user @-mentioned 2+ specific members)
         active_targets = (
@@ -835,20 +1206,22 @@ class Coordinator:
         collab = normalize_collab_mode(room.get("collab_mode"))
         blind = bool(room.get("blind_proposal", False))
 
-        # Mode A: Live voice mode OR Natural Parallel Collaboration (0ms simultaneous launch!)
+        # Mode A: Live voice mode OR Natural Parallel Collaboration (per-engine independent lanes!)
         if live_mode or collab == "natural":
             directive = live_hint or (
                 "独立回复用户的消息（盲写模式，先给出你的独立观点或方案）。"
                 if blind
                 else ""
             )
-            await self._set_engines_busy_batch(room_id, active_targets)
-            results = await asyncio.gather(
-                *(self._run_engine_turn(room_id, eng, directive, fast_live=live_mode) for eng in active_targets)
+            return await self._dispatch_targets_parallel(
+                room_id,
+                active_targets,
+                role_directive=directive,
+                steer_text=steer_text,
+                fast_live=live_mode,
+                allow_handoff=not live_mode,
+                handoff_rounds=2,
             )
-            if not live_mode:
-                await self._run_organic_handoffs(room_id, list(results), members, max_rounds=2)
-            return
 
         # Mode B: Ordered N-Member Relay (接力串联 — strictly follows per-room customizable relay_order!)
         full_order = normalize_relay_order(members, room.get("relay_order"))
@@ -856,70 +1229,122 @@ class Coordinator:
         if not order:
             order = list(active_targets)
 
-        seq_parts = [
-            f"{CIRCLED_NUMS[i] if i < len(CIRCLED_NUMS) else f'{i + 1}.'} {ENGINE_LABELS.get(eng, eng)}"
-            for i, eng in enumerate(order)
-        ]
-        seq_str = " → ".join(seq_parts)
-        div = self.store.add_message(
-            room_id=room_id,
-            sender="system",
-            kind="divider",
-            content=f"接力串联：{seq_str}",
-            meta={"tooltip": "成员严格按当前接力顺序依次发言并承接前序产出，可在顶部接力顺序栏自由调整。"},
-        )
-        await self.broadcast({"type": "message_created", "message": div})
-
-        total = len(order)
-        completed_all = True
-        for idx, eng in enumerate(order):
-            step_num = idx + 1
-            prev_names = "、".join(ENGINE_LABELS.get(e, e) for e in order[:idx])
-            next_names = "、".join(ENGINE_LABELS.get(e, e) for e in order[idx + 1 :])
-
-            if idx == 0:
-                phase_label = f"接力 1/{total} · 首发"
-                role_dir = (
-                    f"【接力串联 · 第 1/{total} 棒（首发）】本次接力顺序为：{seq_str}。"
-                    f"请先针对用户需求给出清晰完整的首版方案、分析或核心实现；"
-                    f"后续将依次交由 {next_names} 审校深化与收口，请把关键依据、结论或改动路径写清楚，无需再额外 @ 伙伴。"
-                )
-            elif idx < total - 1:
-                phase_label = f"接力 {step_num}/{total} · 深化"
-                role_dir = (
-                    f"【接力串联 · 第 {step_num}/{total} 棒（审校深化）】本次接力顺序为：{seq_str}。"
-                    f"请仔细阅读前面 {prev_names} 的发言，不要重复已正确阐述的内容，直接在此基础上查漏补缺、深化方案、补充验证或推进实现（严禁无故覆盖前一位刚改完的正确部分）；"
-                    f"后续将交由 {next_names} 继续收口，无需再额外 @ 伙伴。"
-                )
-            else:
-                phase_label = f"接力 {total}/{total} · 收口"
-                role_dir = (
-                    f"【接力串联 · 第 {total}/{total} 棒（终审收口）】本次接力顺序为：{seq_str}。"
-                    f"请综合审阅前面 {prev_names} 的全部产出与观点，独立核验关键逻辑与细节；"
-                    f"如有明确遗漏或小问题请顺手补齐修正，最后向用户输出一份清晰简洁的最终结论或交付汇总，无需再额外 @ 伙伴。"
-                )
-
-            res_msg = await self._run_engine_turn(
-                room_id,
-                eng,
-                role_dir,
-                phase_label=phase_label,
+        relay_item = {"order": order}
+        active_relay = self._relay_tasks.get(room_id)
+        if active_relay and not active_relay.done():
+            self._relay_queues.setdefault(room_id, []).append(relay_item)
+            div = self.store.add_message(
+                room_id=room_id,
+                sender="system",
+                kind="divider",
+                content="当前接力串联进行中，本条消息已加入下一轮接力队列（如需单聊某位空闲成员，直接 @ 对方即可并行执行）。",
             )
-            if res_msg and res_msg.get("status") == "stopped":
-                completed_all = False
-                break
+            await self.broadcast({"type": "message_created", "message": div})
+            return active_relay
 
-        if completed_all:
-            await self.broadcast(
-                {
-                    "type": "desktop_notify",
-                    "title": f"群聊「{room['title']}」接力串联已完成",
-                    "body": f"已按 {seq_str} 顺序完成全员接力与收口。",
-                    "engine": "system",
-                    "urgent": False,
-                    "room_id": room_id,
-                }
-            )
+        rtask = asyncio.create_task(self._relay_lane_runner(room_id, relay_item))
+        self._relay_tasks[room_id] = rtask
+        return rtask
+
+    async def _relay_lane_runner(self, room_id: str, first_item: dict[str, Any]) -> None:
+        cur_task = asyncio.current_task()
+        current: dict[str, Any] | None = first_item
+        try:
+            while current is not None:
+                order = list(current["order"])
+                room = self.store.get_room(room_id)
+                if not room:
+                    break
+                seq_parts = [
+                    f"{CIRCLED_NUMS[i] if i < len(CIRCLED_NUMS) else f'{i + 1}.'} {ENGINE_LABELS.get(eng, eng)}"
+                    for i, eng in enumerate(order)
+                ]
+                seq_str = " → ".join(seq_parts)
+                div = self.store.add_message(
+                    room_id=room_id,
+                    sender="system",
+                    kind="divider",
+                    content=f"接力串联：{seq_str}",
+                    meta={"tooltip": "成员严格按当前接力顺序依次发言并承接前序产出，可在顶部接力顺序栏自由调整。"},
+                )
+                await self.broadcast({"type": "message_created", "message": div})
+
+                total = len(order)
+                completed_all = True
+                for idx, eng in enumerate(order):
+                    # Wait politely if this specific member is finishing an independent parallel task
+                    existing_eng_task = self._engine_tasks.get(room_id, {}).get(eng)
+                    if existing_eng_task and not existing_eng_task.done():
+                        try:
+                            await existing_eng_task
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            pass
+
+                    step_num = idx + 1
+                    prev_names = "、".join(ENGINE_LABELS.get(e, e) for e in order[:idx])
+                    next_names = "、".join(ENGINE_LABELS.get(e, e) for e in order[idx + 1 :])
+
+                    if idx == 0:
+                        phase_label = f"接力 1/{total} · 首发"
+                        role_dir = (
+                            f"【接力串联 · 第 1/{total} 棒（首发）】本次接力顺序为：{seq_str}。"
+                            f"请先针对用户需求给出清晰完整的首版方案、分析或核心实现；"
+                            f"后续将依次交由 {next_names} 审校深化与收口，请把关键依据、结论或改动路径写清楚，无需再额外 @ 伙伴。"
+                        )
+                    elif idx < total - 1:
+                        phase_label = f"接力 {step_num}/{total} · 深化"
+                        role_dir = (
+                            f"【接力串联 · 第 {step_num}/{total} 棒（审校深化）】本次接力顺序为：{seq_str}。"
+                            f"请仔细阅读前面 {prev_names} 的发言，不要重复已正确阐述的内容，直接在此基础上查漏补缺、深化方案、补充验证或推进实现（严禁无故覆盖前一位刚改完的正确部分）；"
+                            f"后续将交由 {next_names} 继续收口，无需再额外 @ 伙伴。"
+                        )
+                    else:
+                        phase_label = f"接力 {total}/{total} · 收口"
+                        role_dir = (
+                            f"【接力串联 · 第 {total}/{total} 棒（终审收口）】本次接力顺序为：{seq_str}。"
+                            f"请综合审阅前面 {prev_names} 的全部产出与观点，独立核验关键逻辑与细节；"
+                            f"如有明确遗漏或小问题请顺手补齐修正，最后向用户输出一份清晰简洁的最终结论或交付汇总，无需再额外 @ 伙伴。"
+                        )
+
+                    step_task = asyncio.create_task(
+                        self._run_engine_turn(room_id, eng, role_dir, phase_label=phase_label)
+                    )
+                    self._engine_tasks.setdefault(room_id, {})[eng] = step_task
+                    try:
+                        res_msg = await step_task
+                    finally:
+                        eng_map = self._engine_tasks.get(room_id)
+                        if eng_map and eng_map.get(eng) is step_task:
+                            eng_map.pop(eng, None)
+                    if res_msg and res_msg.get("status") == "stopped":
+                        completed_all = False
+                        break
+
+                if completed_all:
+                    await self.broadcast(
+                        {
+                            "type": "desktop_notify",
+                            "title": f"群聊「{room['title']}」接力串联已完成",
+                            "body": f"已按 {seq_str} 顺序完成全员接力与收口。",
+                            "engine": "system",
+                            "urgent": False,
+                            "room_id": room_id,
+                        }
+                    )
+
+                rq = self._relay_queues.get(room_id)
+                if rq and completed_all:
+                    current = rq.pop(0)
+                else:
+                    current = None
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if self._relay_tasks.get(room_id) is cur_task:
+                self._relay_tasks.pop(room_id, None)
+            await self._broadcast_busy_state(room_id)
 
     async def execute_agreed_plan(self, room_id: str, swapped: bool = False) -> None:
         """Legacy plan_card compatibility handler — gracefully runs across current room members."""
@@ -959,14 +1384,7 @@ class Coordinator:
         await self.trigger_manual_cross_review(room_id)
 
     async def start_cross_review(self, room_id: str) -> None:
-        """Launch parallel N-member cross-review tracked inside _room_tasks so Stop button works cleanly."""
-        running_task = self._room_tasks.get(room_id)
-        if running_task and not running_task.done():
-            await self.stop_room(room_id)
-        task = asyncio.create_task(self.trigger_manual_cross_review(room_id))
-        self._room_tasks[room_id] = task
-
-    async def trigger_manual_cross_review(self, room_id: str) -> None:
+        """Launch parallel N-member cross-review non-destructively (idle start immediately, busy queue cleanly)."""
         room = self.store.get_room(room_id)
         if not room:
             return
@@ -980,19 +1398,20 @@ class Coordinator:
             meta={"tooltip": "所有成员同时以只读权限独立审查最新产出，互不盲从、更快定位隐患。"},
         )
         await self.broadcast({"type": "message_created", "message": div})
-        await self._set_engines_busy_batch(room_id, members)
-        await asyncio.gather(
-            *(
-                self._run_engine_turn(
-                    room_id,
-                    eng,
-                    f"【并行交叉评审·只读】请作为 {ENGINE_LABELS.get(eng, eng)} 严格独立审查群内最新讨论与当前工作区改动（严禁修改文件）。重点找出逻辑缺陷、边界条件遗漏、性能或公式/实现隐患；若确认无误请明确说明依据，有隐患请直接给出位置与修复建议。",
-                    override_readonly=True,
-                    phase_label="交叉评审",
-                )
-                for eng in members
-            )
+        wt = await self._dispatch_targets_parallel(
+            room_id,
+            members,
+            role_directive="【并行交叉评审·只读】请严格独立审查群内最新讨论与当前工作区改动（严禁修改文件）。重点找出逻辑缺陷、边界条件遗漏、性能或公式/实现隐患；若确认无误请明确说明依据，有隐患请直接给出位置与修复建议。",
+            steer_text="",
+            override_readonly=True,
+            phase_label="交叉评审",
+            allow_handoff=False,
         )
+        if wt is not None:
+            self._room_tasks[room_id] = wt
+
+    async def trigger_manual_cross_review(self, room_id: str) -> None:
+        await self.start_cross_review(room_id)
 
     async def quote_to_peer(
         self, room_id: str, msg_id: str, target_engine: str, include_thinking: bool
