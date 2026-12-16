@@ -581,9 +581,13 @@ function renderEngineCards() {
     const pill = $(`status-${id}`);
     const meta = $(`meta-${id}`);
     if (!e || !pill || !meta) continue;
-    pill.textContent = e.ready ? (e.auth_mode === "cli" ? "CLI" : e.auth_mode === "gateway" ? "网关" : "已连") : "未配";
-    pill.className = `dot-pill ${e.ready ? "ok" : ""}`;
-    meta.textContent = e.ready ? `${e.default_model || ""} · 在线` : "点击登录或接入网关";
+    pill.textContent = e.ready
+      ? (e.auth_mode === "cli" ? "账号" : e.auth_mode === "gateway" ? "网关" : "已连")
+      : (e.native_logged_in ? "待启" : "未配");
+    pill.className = `dot-pill ${e.ready ? "ok" : (e.native_logged_in ? "warn" : "")}`;
+    meta.textContent = e.ready
+      ? (e.auth_mode === "cli" ? `官方账号 · ${e.default_model || ""}` : `${e.default_model || ""} · 在线`)
+      : (e.native_logged_in ? "已检测到本机账号 · 点击启用" : (e.supports_native_oauth ? "支持官方账号登录 / 网关" : "点击配置 API / 网关"));
   }
 }
 
@@ -650,7 +654,7 @@ function syncBottomControls() {
       const st = state.engines[id] || {};
       const models = st.models || [];
       const cur = st.default_model || (models[0]?.id || "");
-      const efforts = id === "muse" ? (st.efforts || []) : [];
+      const efforts = ["muse", "claude"].includes(id) ? (st.efforts || []) : [];
       const curEff = st.default_effort || "high";
       const effortSel = efforts.length
         ? `<span class="cap-dot">·</span>
@@ -3590,36 +3594,74 @@ async function openEngineModal(engine) {
       showToast("引擎已重启");
     };
   } else {
-    // Pluggable Extra Engines: Claude Code / Muse / DeepSeek Harness / 豆包
+    // Pluggable Extra Engines: Claude Code / Muse (official OAuth account login!) vs DeepSeek / Doubao (API / Gateway)
     const e = state.engines[engine] || {};
     const am = agentMeta(engine);
     const defaultProto = engine === "claude" ? "anthropic" : "openai";
-    const nativeDesc = engine === "claude"
-      ? "支持拉起本机 `claude login` 原生 OAuth 授权，或前往官方登录页。"
-      : engine === "muse"
-      ? "支持拉起本机 `muse`（Muse Code CLI 浏览器登录 / `/login`）并实时流式执行，或前往 Meta 开发者入口获取官方 API Key。"
-      : "打开官方账号平台获取或管理账号，如本机装有对应 CLI 也可直接绑定。";
-    const nativeBtnLbl = engine === "claude"
-      ? (e.cli_found ? "启动 claude login 授权" : "打开 Claude 官方入口")
-      : engine === "muse"
-      ? (e.cli_found ? "启动 Muse Code 登录并绑定 CLI" : "打开 Meta Muse 官方入口")
-      : `打开 ${am.name} 官方入口`;
-    openModal(`${am.name} · 独立登录与网关接入`, `
+    const modeLabel = e.auth_mode === "cli"
+      ? "官方账号 (OAuth)"
+      : e.auth_mode === "gateway"
+      ? "兼容中转网关"
+      : e.auth_mode === "api_key"
+      ? "官方 API Key"
+      : "未配置";
+
+    let panel1Html = "";
+    if (e.supports_native_oauth) {
+      const acctName = e.account_label || `${am.name} 官方账号`;
+      const storeHintHtml = e.muse_store_detected && !e.cli_found
+        ? `<div class="muted-text" style="margin-top:6px;padding:7px 9px;border-radius:8px;background:var(--agy-soft);color:var(--text-primary);line-height:1.5">
+             💡 <strong>检测到本机已登录微软商店版 Muse 桌面端</strong>：由于商店版登录态处于 Windows 沙盒隔离中，外部软件无法直接读取；点击下方按钮即可<strong>一键安装 Meta 官方 CLI 并用同一 Meta 账号浏览器登录直连</strong>（订阅直用、免 API Key）。
+           </div>`
+        : "";
+      const nativeStatusLine = e.cli_found
+        ? (e.native_logged_in
+            ? `<div class="muted-text" style="color:var(--ok-dot)">✓ 已检测到本机 <strong>${escapeHtml(acctName)}</strong> 登录态，可直接免 API Key 接入群聊。</div>`
+            : `<div class="muted-text">已检测到本机官方运行环境，点击下方按钮即可拉起浏览器完成 <strong>${escapeHtml(acctName)}</strong> OAuth 登录（与 Antigravity / Codex 账号登录一致，无需 API Key）。</div>`)
+        : `<div class="muted-text">尚未检测到本机官方 OAuth 运行组件，点击下方按钮一键安装并自动打开 <strong>${escapeHtml(acctName)}</strong> 浏览器登录。</div>`;
+
+      const actionBtns = e.cli_found
+        ? `
+          <button id="ex-native-login" class="mini-btn">${e.native_logged_in ? `切换 / 重新登录 ${escapeHtml(acctName)}` : `${escapeHtml(acctName)}登录`}</button>
+          ${e.auth_mode !== "cli" ? `<button id="ex-use-cli" class="mini-btn ghost">启用本机已登账号</button>` : ""}
+          <button id="ex-refresh-auth" class="mini-btn ghost">刷新登录状态</button>
+          ${e.ready ? `<button id="ex-logout" class="mini-btn ghost">退出接入</button>` : ""}
+        `
+        : `
+          <button id="ex-install-login" class="mini-btn">⚡ 一键安装并登录 ${escapeHtml(acctName)}</button>
+          <button id="ex-native-login" class="mini-btn ghost">打开官方页面</button>
+          ${e.ready ? `<button id="ex-logout" class="mini-btn ghost">退出接入</button>` : ""}
+        `;
+
+      panel1Html = `
+        <div class="auth-panel">
+          <div><strong>方式一：${escapeHtml(acctName)}登录（官方 OAuth 订阅直连，免 API Key）</strong></div>
+          ${nativeStatusLine}
+          ${storeHintHtml}
+          <div class="auth-row" style="flex-wrap:wrap">${actionBtns}</div>
+          <div id="ex-install-msg" class="muted-text" style="line-height:1.5"></div>
+        </div>`;
+    } else {
+      panel1Html = `
+        <div class="auth-panel">
+          <div><strong>关于官方账号登录</strong></div>
+          <div class="muted-text" style="line-height:1.55">${escapeHtml(e.install_hint || "该平台暂未开放第三方桌面端账号 OAuth 登录协议，请使用下方 API Key 或 Sub2API 等兼容中转网关接入。")}</div>
+          <div class="auth-row">
+            <button id="ex-native-login" class="mini-btn ghost">打开 ${escapeHtml(am.name)} 官方控制台获取 Key</button>
+            ${e.cli_found ? `<button id="ex-use-cli" class="mini-btn ghost">启用本机 CLI</button>` : ""}
+            ${e.ready ? `<button id="ex-logout" class="mini-btn ghost">退出接入</button>` : ""}
+          </div>
+        </div>`;
+    }
+
+    openModal(`${am.name} · 官方账号登录与网关接入`, `
       <div class="auth-panel">
-        <div><strong>当前状态：</strong>${e.ready ? "在线就绪" : "尚未登录"} · 模式 <code>${escapeHtml(e.auth_mode || "unconfigured")}</code>${e.masked_key ? ` · 密钥 <code>${escapeHtml(e.masked_key)}</code>` : ""}</div>
-        <div class="muted-text">${escapeHtml(e.install_hint || "")}</div>
+        <div><strong>当前状态：</strong>${e.ready ? "在线就绪" : "尚未接入"} · 模式 <code>${escapeHtml(modeLabel)}</code>${e.masked_key ? ` · 密钥 <code>${escapeHtml(e.masked_key)}</code>` : ""}</div>
+        ${e.cli_exe ? `<div class="muted-text" style="word-break:break-all">本机官方组件：<code>${escapeHtml(e.cli_exe)}</code></div>` : ""}
       </div>
+      ${panel1Html}
       <div class="auth-panel">
-        <div><strong>方式一：原生账号 / 官方控制台登录</strong></div>
-        <div class="muted-text">${nativeDesc}</div>
-        <div class="auth-row">
-          <button id="ex-native-login" class="mini-btn">${nativeBtnLbl}</button>
-          ${e.cli_found ? `<button id="ex-use-cli" class="mini-btn ghost">启用本机 CLI</button>` : ""}
-          ${e.ready ? `<button id="ex-logout" class="mini-btn ghost">退出登录</button>` : ""}
-        </div>
-      </div>
-      <div class="auth-panel">
-        <div><strong>方式二：官方 API Key / Sub2API 等兼容中转网关</strong></div>
+        <div><strong>${e.supports_native_oauth ? "方式二" : "接入配置"}：官方 API Key / Sub2API 等兼容中转网关</strong></div>
         <div class="field-group">
           <label class="field-label">网关地址（官方默认或你的 Sub2API / 中转 Base URL）</label>
           <input id="ex-base" class="field-input" type="text" value="${escapeHtml(e.base_url || "")}" placeholder="https://..." />
@@ -3643,6 +3685,46 @@ async function openEngineModal(engine) {
         <div id="ex-test-msg" class="muted-text" style="line-height:1.5"></div>
       </div>
     `);
+
+    const instBtn = $("ex-install-login");
+    if (instBtn) {
+      instBtn.onclick = async () => {
+        const msgEl = $("ex-install-msg");
+        const restore = setBtnLoading(instBtn, "正在安装官方 CLI 并拉起账号登录…");
+        if (msgEl) {
+          msgEl.textContent = "正在通过系统代理下载官方组件（约 15～40 秒），安装完成后会自动拉起浏览器账号登录…";
+          msgEl.style.color = "var(--text-secondary)";
+        }
+        try {
+          const r = await api(`/api/engines/${engine}/auth`, { method: "POST", body: JSON.stringify({ action: "install_and_login" }) });
+          showToast(r.message || "已拉起官方账号登录", 5000);
+          await loadEngines(true);
+          openEngineModal(engine);
+        } catch (err) {
+          if (msgEl) {
+            msgEl.textContent = "⚠️ " + (err.message || "安装失败");
+            msgEl.style.color = "var(--err-dot)";
+          }
+          showToast(err.message || "安装失败", 4500);
+        } finally {
+          restore();
+        }
+      };
+    }
+
+    const refBtn = $("ex-refresh-auth");
+    if (refBtn) {
+      refBtn.onclick = async () => {
+        const restore = setBtnLoading(refBtn, "检测中…");
+        try {
+          await loadEngines(true);
+          openEngineModal(engine);
+          showToast(`已刷新 ${am.name} 登录状态`);
+        } finally {
+          restore();
+        }
+      };
+    }
 
     $("ex-test").onclick = async () => {
       const msgEl = $("ex-test-msg");

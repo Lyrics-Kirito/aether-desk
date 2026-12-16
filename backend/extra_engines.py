@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import webbrowser
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -30,24 +31,39 @@ EXTRA_SPECS: dict[str, dict[str, Any]] = {
     "claude": {
         "name": "Claude Code",
         "protocol": "anthropic",  # 'anthropic' | 'openai' | 'cli'
+        "supports_native_oauth": True,
+        "account_label": "Claude 官方账号",
         "official_url": "https://claude.ai/login",
         "default_base_url": "https://api.anthropic.com",
         "cli_candidates": ["claude", "claude.exe", "claude.cmd"],
-        "install_hint": "npm install -g @anthropic-ai/claude-code 或 winget install Anthropic.ClaudeCode",
+        "install_cmd": "irm https://claude.ai/install.ps1 | iex",
+        "install_hint": "支持 Claude 官方账号 OAuth 登录（Pro / Max 订阅直连，自动识别本机已登录态）、Anthropic API Key 或 Sub2API 兼容网关",
         "default_model": "claude-sonnet-4-6",
+        "default_effort": "high",
+        "efforts": [
+            {"value": "low", "label": "Low"},
+            {"value": "medium", "label": "Medium"},
+            {"value": "high", "label": "High"},
+            {"value": "xhigh", "label": "XHigh"},
+            {"value": "max", "label": "Max"},
+        ],
         "models": [
             {"id": "claude-opus-4-6", "name": "Claude Opus 4.6"},
             {"id": "claude-sonnet-4-6", "name": "Claude Sonnet 4.6"},
             {"id": "claude-haiku-4-5", "name": "Claude Haiku 4.5"},
+            {"id": "fable", "name": "Claude Fable (Latest)"},
         ],
     },
     "muse": {
         "name": "Muse",
         "protocol": "openai",
+        "supports_native_oauth": True,
+        "account_label": "Meta 官方账号",
         "official_url": "https://dev.meta.ai/",
         "default_base_url": "https://api.meta.ai/v1",
         "cli_candidates": ["muse", "muse.exe", "muse.cmd"],
-        "install_hint": "支持本机 Muse Code CLI（Windows PowerShell 安装：irm https://dev.meta.ai/install.ps1 | iex）、Meta Model 官方 API Key 或 Sub2API 等兼容网关",
+        "install_cmd": "irm https://dev.meta.ai/install.ps1 | iex",
+        "install_hint": "支持 Meta 官方账号浏览器登录（Muse 订阅直连，通过官方 Muse Code CLI）、Meta Model API Key 或 Sub2API 等兼容网关",
         "default_model": "muse-spark-1.3",
         "default_effort": "high",
         "efforts": [
@@ -70,10 +86,12 @@ EXTRA_SPECS: dict[str, dict[str, Any]] = {
     "deepseek": {
         "name": "DeepSeek Harness",
         "protocol": "openai",
-        "official_url": "https://platform.deepseek.com/",
+        "supports_native_oauth": False,
+        "account_label": "",
+        "official_url": "https://platform.deepseek.com/api_keys",
         "default_base_url": "https://api.deepseek.com/v1",
         "cli_candidates": ["deepseek", "deepseek-harness", "ds-harness"],
-        "install_hint": "支持 DeepSeek 官方 API Key、Sub2API 兼容网关或本机 DeepSeek Harness CLI",
+        "install_hint": "DeepSeek 官方暂未开放第三方桌面端账号 OAuth 登录协议，请使用官方 API Key 或 Sub2API 等兼容中转网关接入",
         "default_model": "deepseek-reasoner",
         "models": [
             {"id": "deepseek-reasoner", "name": "DeepSeek Reasoner (R1)"},
@@ -83,10 +101,12 @@ EXTRA_SPECS: dict[str, dict[str, Any]] = {
     "doubao": {
         "name": "豆包 (Doubao)",
         "protocol": "openai",
-        "official_url": "https://console.volcengine.com/ark",
+        "supports_native_oauth": False,
+        "account_label": "",
+        "official_url": "https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey",
         "default_base_url": "https://ark.cn-beijing.volces.com/api/v3",
         "cli_candidates": ["doubao", "ark"],
-        "install_hint": "支持火山方舟 / 豆包官方 API Key（可填推理接入点 ep-...）或 Sub2API 兼容网关",
+        "install_hint": "豆包桌面端暂未开放第三方账号 OAuth 登录协议，请使用火山方舟 API Key（可填推理接入点 ep-...）或 Sub2API 兼容网关接入",
         "default_model": "doubao-seed-1-6-thinking",
         "models": [
             {"id": "doubao-seed-1-6-thinking", "name": "Doubao Seed 1.6 Thinking"},
@@ -98,23 +118,68 @@ EXTRA_SPECS: dict[str, dict[str, Any]] = {
 }
 
 
-def _find_cli(candidates: list[str], custom_path: str = "") -> str | None:
+def _ver_sort_key(path: Path) -> tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", path.parent.name)]
+    return tuple(nums) if nums else (0,)
+
+
+def _has_muse_store_app() -> bool:
+    """Detect whether the isolated Microsoft Store Meta Muse desktop app is installed."""
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if not local_app:
+        return False
+    p = Path(local_app)
+    return (p / "Microsoft" / "WindowsApps" / "MuseChromeHost.exe").exists() or (
+        p / "Packages" / "Facebook.Muse_8xx8rvfyw5nnt"
+    ).is_dir()
+
+
+def _find_cli(candidates: list[str], custom_path: str = "", engine: str = "") -> str | None:
     if custom_path and Path(custom_path).is_file():
         return custom_path
     for c in candidates:
         found = shutil.which(c)
         if found:
             return found
-    # Check common Windows CLI install locations (npm global, ~/.local/bin, ~/.muse/bin, LocalAppData)
-    extra_dirs: list[Path] = []
+
     appdata = os.environ.get("APPDATA", "")
     local_app = os.environ.get("LOCALAPPDATA", "")
     home = Path.home()
+
+    # Engine-specific official Windows versioned installer paths (e.g. Claude-3p/claude-code/<ver>/claude.exe)
+    if engine == "claude" or "claude.exe" in candidates:
+        versioned_hits: list[Path] = []
+        if local_app:
+            la = Path(local_app)
+            for root in (la / "Claude-3p" / "claude-code", la / "AnthropicClaude", la / "Claude", la / "Programs" / "claude-code"):
+                if root.is_dir():
+                    for p in root.rglob("claude.exe"):
+                        if p.is_file():
+                            versioned_hits.append(p)
+        for root in (home / ".claude" / "local", home / ".local" / "bin"):
+            if root.is_dir():
+                for c in ("claude.exe", "claude.cmd", "claude"):
+                    p = root / c
+                    if p.is_file():
+                        versioned_hits.append(p)
+        if versioned_hits:
+            versioned_hits.sort(key=_ver_sort_key, reverse=True)
+            return str(versioned_hits[0])
+
+    # Check common Windows CLI install locations (npm global, ~/.local/bin, ~/.muse/bin, LocalAppData)
+    extra_dirs: list[Path] = []
     if appdata:
         extra_dirs.append(Path(appdata) / "npm")
     if local_app:
-        extra_dirs.extend([Path(local_app) / "muse" / "bin", Path(local_app) / "Programs" / "muse"])
-    extra_dirs.extend([home / ".muse" / "bin", home / ".local" / "bin", home / ".cargo" / "bin"])
+        la = Path(local_app)
+        extra_dirs.extend([
+            la / "muse" / "bin",
+            la / "muse",
+            la / "Muse" / "bin",
+            la / "Programs" / "muse",
+            la / "Programs" / "muse" / "bin",
+        ])
+    extra_dirs.extend([home / ".muse" / "bin", home / ".muse", home / ".local" / "bin", home / ".cargo" / "bin"])
     for d in extra_dirs:
         if not d.is_dir():
             continue
@@ -126,11 +191,19 @@ def _find_cli(candidates: list[str], custom_path: str = "") -> str | None:
 
 
 class ExtraEngineManager:
-    """Manages configuration, authentication, and streaming turns for Claude / Muse / DeepSeek / Doubao."""
+    """Manages configuration, native OAuth auto-detection, and streaming turns for Claude / Muse / DeepSeek / Doubao."""
 
     def __init__(self, store: Store) -> None:
         self.store = store
         self._active_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._native_auth_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._probe_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._event_broadcast: Callable[[dict[str, Any]], Awaitable[None]] | None = None
+
+    def set_event_broadcast(
+        self, cb: Callable[[dict[str, Any]], Awaitable[None]]
+    ) -> None:
+        self._event_broadcast = cb
 
     def _cfg_key(self, engine: str) -> str:
         return f"engine_cfg_{engine}"
@@ -147,11 +220,26 @@ class ExtraEngineManager:
             "effort": saved.get("effort") or spec.get("default_effort") or "medium",
             "custom_models": saved.get("custom_models") or [],
             "cli_path": saved.get("cli_path") or "",
+            "native_detached": bool(saved.get("native_detached", False)),
+            "last_native_logged_in": bool(saved.get("last_native_logged_in", False)),
+            "last_native_method": str(saved.get("last_native_method") or ""),
         }
 
     def save_config(self, engine: str, updates: dict[str, Any]) -> dict[str, Any]:
         cfg = self.get_config(engine)
-        for k in ("auth_mode", "protocol", "base_url", "api_key", "model", "effort", "custom_models", "cli_path"):
+        for k in (
+            "auth_mode",
+            "protocol",
+            "base_url",
+            "api_key",
+            "model",
+            "effort",
+            "custom_models",
+            "cli_path",
+            "native_detached",
+            "last_native_logged_in",
+            "last_native_method",
+        ):
             if k in updates and updates[k] is not None:
                 cfg[k] = updates[k]
         self.store.set_setting(self._cfg_key(engine), cfg)
@@ -161,16 +249,168 @@ class ExtraEngineManager:
         cfg = self.get_config(engine)
         cfg["auth_mode"] = "unconfigured"
         cfg["api_key"] = ""
+        cfg["native_detached"] = True
         self.store.set_setting(self._cfg_key(engine), cfg)
+        self._native_auth_cache.pop(engine, None)
 
-    def get_status(self, engine: str) -> dict[str, Any]:
+    def _probe_native_auth_sync(self, engine: str, cli_exe: str | None) -> dict[str, Any]:
+        """Fast non-secret local check for official CLI OAuth sign-in state (Claude / Muse)."""
+        if not cli_exe:
+            return {"logged_in": False, "method": ""}
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if engine == "claude":
+            try:
+                res = subprocess.run(
+                    [cli_exe, "auth", "status"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=25.0,
+                    creationflags=creationflags,
+                )
+                raw = (res.stdout or "").strip()
+                if raw:
+                    lbrace = raw.find("{")
+                    rbrace = raw.rfind("}")
+                    if lbrace >= 0 and rbrace > lbrace:
+                        data = json.loads(raw[lbrace : rbrace + 1])
+                        if isinstance(data, dict) and data.get("loggedIn"):
+                            return {
+                                "logged_in": True,
+                                "method": str(data.get("authMethod") or "oauth"),
+                            }
+            except Exception:
+                pass
+            return {"logged_in": False, "method": ""}
+        if engine == "muse":
+            # Check META_API_KEY env or local Muse CLI auth state files (non-secret existence check)
+            if os.environ.get("META_API_KEY") or os.environ.get("MODEL_API_KEY"):
+                return {"logged_in": True, "method": "env_key"}
+            home = Path.home()
+            appdata = os.environ.get("APPDATA", "")
+            local_app = os.environ.get("LOCALAPPDATA", "")
+            candidate_roots = [home / ".muse", home / ".config" / "muse"]
+            if appdata:
+                candidate_roots.append(Path(appdata) / "muse")
+            if local_app:
+                candidate_roots.append(Path(local_app) / "muse")
+            for root in candidate_roots:
+                if not root.is_dir():
+                    continue
+                for fname in ("auth.json", "credentials.json", "session.json", "token.json", "oauth.json", "config.json"):
+                    f = root / fname
+                    if f.is_file() and f.stat().st_size > 8:
+                        return {"logged_in": True, "method": "meta_oauth"}
+            try:
+                res = subprocess.run(
+                    [cli_exe, "auth", "status"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=4.0,
+                    creationflags=creationflags,
+                )
+                out = f"{res.stdout or ''} {res.stderr or ''}".lower()
+                if res.returncode == 0 and any(k in out for k in ("logged in", "authenticated", "signed in", "active")):
+                    return {"logged_in": True, "method": "meta_oauth"}
+            except Exception:
+                pass
+            return {"logged_in": False, "method": ""}
+        return {"logged_in": False, "method": ""}
+
+    def _get_native_auth_cached(
+        self, engine: str, cli_exe: str | None, force_refresh: bool = False
+    ) -> dict[str, Any]:
+        if engine not in ("claude", "muse") or not cli_exe:
+            return {"logged_in": False, "method": ""}
+        now = time.monotonic()
+        cached = self._native_auth_cache.get(engine)
+        if cached and not force_refresh and (now - cached[0]) < 120.0:
+            return cached[1]
+        if not force_refresh:
+            # Zero-blocking fast path: return last persisted native state in <1ms
+            # and refresh the real CLI auth status asynchronously in the background!
+            cfg = self.get_config(engine)
+            self._schedule_bg_probe(engine, cli_exe)
+            return {
+                "logged_in": bool(cfg.get("last_native_logged_in")),
+                "method": str(cfg.get("last_native_method") or ""),
+            }
+        info = self._probe_native_auth_sync(engine, cli_exe)
+        self._native_auth_cache[engine] = (now, info)
+        self.save_config(
+            engine,
+            {
+                "last_native_logged_in": bool(info.get("logged_in")),
+                "last_native_method": str(info.get("method") or ""),
+            },
+        )
+        return info
+
+    def _schedule_bg_probe(self, engine: str, cli_exe: str) -> None:
+        existing = self._probe_tasks.get(engine)
+        if existing and not existing.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _run() -> None:
+            info = await asyncio.to_thread(self._probe_native_auth_sync, engine, cli_exe)
+            self._native_auth_cache[engine] = (time.monotonic(), info)
+            cfg = self.get_config(engine)
+            prev_li = bool(cfg.get("last_native_logged_in"))
+            new_li = bool(info.get("logged_in"))
+            updates: dict[str, Any] = {
+                "last_native_logged_in": new_li,
+                "last_native_method": str(info.get("method") or ""),
+            }
+            if (
+                new_li
+                and cfg.get("auth_mode") == "unconfigured"
+                and not cfg.get("native_detached")
+            ):
+                updates["auth_mode"] = "cli"
+                updates["cli_path"] = cli_exe
+            self.save_config(engine, updates)
+            if (new_li != prev_li or "auth_mode" in updates) and self._event_broadcast:
+                await self._event_broadcast({"type": "engine_auth_updated", "engine": engine})
+
+        self._probe_tasks[engine] = loop.create_task(_run())
+
+    async def get_all_statuses_async(self, force_refresh: bool = False) -> dict[str, dict[str, Any]]:
+        """Probe native CLI auth concurrently in worker threads so startup never blocks."""
+        async def _one(eng: str) -> tuple[str, dict[str, Any]]:
+            return eng, await asyncio.to_thread(self.get_status, eng, force_refresh)
+
+        pairs = await asyncio.gather(*(_one(e) for e in EXTRA_SPECS))
+        return dict(pairs)
+
+    def get_status(self, engine: str, force_refresh: bool = False) -> dict[str, Any]:
         spec = EXTRA_SPECS[engine]
         cfg = self.get_config(engine)
-        cli_exe = _find_cli(spec["cli_candidates"], cfg.get("cli_path", ""))
+        cli_exe = _find_cli(spec["cli_candidates"], cfg.get("cli_path", ""), engine=engine)
         has_key = bool(cfg.get("api_key", "").strip())
         auth_mode = cfg.get("auth_mode", "unconfigured")
         if auth_mode == "cli" and not cli_exe:
             auth_mode = "unconfigured"
+
+        native_info = self._get_native_auth_cached(engine, cli_exe, force_refresh=force_refresh)
+        native_logged_in = bool(native_info.get("logged_in"))
+
+        # Auto-recognize already signed-in local official CLI accounts (just like Antigravity & Codex!)
+        if (
+            auth_mode == "unconfigured"
+            and native_logged_in
+            and cli_exe
+            and not cfg.get("native_detached")
+        ):
+            auth_mode = "cli"
+            self.save_config(engine, {"auth_mode": "cli", "cli_path": cli_exe, "native_detached": False})
+
         ready = (auth_mode in ("api_key", "gateway") and has_key) or (auth_mode == "cli" and bool(cli_exe))
         # Build merged model list (preset + custom models)
         models = list(spec["models"])
@@ -192,12 +432,18 @@ class ExtraEngineManager:
             "name": spec["name"],
             "ready": ready,
             "auth_mode": auth_mode,
+            "supports_native_oauth": bool(spec.get("supports_native_oauth", False)),
+            "account_label": spec.get("account_label") or "",
+            "native_logged_in": native_logged_in,
+            "native_auth_method": native_info.get("method") or "",
+            "muse_store_detected": _has_muse_store_app() if engine == "muse" else False,
             "protocol": cfg["protocol"],
             "base_url": cfg["base_url"],
             "has_key": has_key,
             "masked_key": masked_key,
             "cli_found": bool(cli_exe),
             "cli_exe": cli_exe or "",
+            "install_cmd": spec.get("install_cmd") or "",
             "official_url": spec["official_url"],
             "install_hint": spec["install_hint"],
             "default_model": cfg["model"],
@@ -285,31 +531,75 @@ class ExtraEngineManager:
         action = payload.get("action", "")
 
         if action == "native_login":
-            cli_exe = _find_cli(spec["cli_candidates"], payload.get("cli_path", ""))
+            cli_exe = _find_cli(spec["cli_candidates"], payload.get("cli_path", ""), engine=engine)
             if engine == "claude" and cli_exe:
                 env = _get_windows_proxy_env()
-                subprocess.Popen([cli_exe, "login"], env=env)
-                self.save_config(engine, {"auth_mode": "cli", "cli_path": cli_exe})
-                return {"ok": True, "message": "已启动 Claude Code 原生 OAuth 登录窗口，请完成授权。"}
+                subprocess.Popen([cli_exe, "auth", "login"], env=env)
+                self.save_config(engine, {"auth_mode": "cli", "cli_path": cli_exe, "native_detached": False})
+                self._native_auth_cache.pop(engine, None)
+                return {"ok": True, "message": "已启动 Claude 官方账号浏览器 OAuth 登录，授权完成后点击「刷新状态」即可使用。"}
             if engine == "muse" and cli_exe:
                 env = _get_windows_proxy_env()
-                subprocess.Popen([cli_exe], env=env)
-                self.save_config(engine, {"auth_mode": "cli", "cli_path": cli_exe})
-                return {"ok": True, "message": "已启动本机 Muse Code CLI（可在终端完成浏览器登录或 /login），并自动切换为本机 CLI 模式。"}
-            # Open official web login / console portal in browser
+                subprocess.Popen([cli_exe, "login"], env=env)
+                self.save_config(engine, {"auth_mode": "cli", "cli_path": cli_exe, "native_detached": False})
+                self._native_auth_cache.pop(engine, None)
+                return {"ok": True, "message": "已启动 Meta Muse 官方账号浏览器登录（muse login），授权完成后点击「刷新状态」即可使用。"}
+            # Open official web console / portal in browser
             webbrowser.open(spec["official_url"])
             return {
                 "ok": True,
                 "cli_found": bool(cli_exe),
-                "message": f"已在浏览器打开 {spec['name']} 官方账号入口。如已安装本地 CLI 可直接切换 CLI 模式，或复制 API Key / 网关密钥粘贴到下方即可启用。",
+                "message": f"已在浏览器打开 {spec['name']} 官方入口。",
+            }
+
+        if action == "install_and_login":
+            install_cmd = spec.get("install_cmd") or ""
+            if not install_cmd:
+                raise RuntimeError(f"{spec['name']} 暂不支持一键安装官方账号 CLI，请使用下方 API Key 或兼容网关。")
+            env = _get_windows_proxy_env()
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = await asyncio.create_subprocess_exec(
+                "powershell.exe",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                install_cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+                creationflags=creationflags,
+            )
+            try:
+                out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=180.0)
+            except asyncio.TimeoutError:
+                proc.kill()
+                raise RuntimeError(f"下载安装 {spec['name']} 官方 CLI 超时，请检查代理网络后重试。")
+            out_s = (out_b or b"").decode("utf-8", errors="replace").strip()
+            err_s = (err_b or b"").decode("utf-8", errors="replace").strip()
+            cli_exe = _find_cli(spec["cli_candidates"], "", engine=engine)
+            if not cli_exe:
+                detail = (err_s or out_s)[-260:]
+                raise RuntimeError(
+                    f"官方安装脚本已执行（退出码 {proc.returncode}），但暂未检测到可执行文件。{detail}"
+                )
+            self.save_config(engine, {"auth_mode": "cli", "cli_path": cli_exe, "native_detached": False})
+            self._native_auth_cache.pop(engine, None)
+            login_args = [cli_exe, "auth", "login"] if engine == "claude" else [cli_exe, "login"]
+            subprocess.Popen(login_args, env=env)
+            return {
+                "ok": True,
+                "cli_exe": cli_exe,
+                "message": f"已安装 {spec['name']} 官方 CLI 并拉起浏览器账号登录，请在弹出的页面完成授权后点击「刷新状态」！",
             }
 
         if action == "enable_cli":
-            cli_exe = _find_cli(spec["cli_candidates"], payload.get("cli_path", ""))
+            cli_exe = _find_cli(spec["cli_candidates"], payload.get("cli_path", ""), engine=engine)
             if not cli_exe:
                 raise RuntimeError(f"未在本机找到 {spec['name']} CLI。安装方式：{spec['install_hint']}")
-            self.save_config(engine, {"auth_mode": "cli", "cli_path": cli_exe})
-            return {"ok": True, "message": f"已绑定本机 {spec['name']} CLI：{cli_exe}"}
+            self.save_config(engine, {"auth_mode": "cli", "cli_path": cli_exe, "native_detached": False})
+            self._native_auth_cache.pop(engine, None)
+            return {"ok": True, "message": f"已启用本机 {spec['name']} 官方账号通道：{cli_exe}"}
 
         if action == "api_key":
             key = (payload.get("api_key") or "").strip()
@@ -384,12 +674,26 @@ class ExtraEngineManager:
         if att_block:
             full_text = f"{prompt_text}\n\n{att_block}"
 
+        use_effort = effort or cfg.get("effort") or spec.get("default_effort") or "medium"
+
         if cfg["auth_mode"] == "cli":
             if engine == "muse":
                 return await self._run_muse_cli_turn(
                     cfg,
                     cwd,
                     full_text,
+                    on_thinking=on_thinking,
+                    on_text=on_text,
+                    on_tool=on_tool,
+                    on_progress=on_progress,
+                )
+            if engine == "claude":
+                return await self._run_claude_cli_turn(
+                    cfg,
+                    cwd,
+                    full_text,
+                    model=use_model,
+                    effort=use_effort,
                     on_thinking=on_thinking,
                     on_text=on_text,
                     on_tool=on_tool,
@@ -403,7 +707,6 @@ class ExtraEngineManager:
         if not api_key:
             raise RuntimeError(f"{spec['name']} 尚未登录或配置密钥，请点击左侧「{spec['name']}」卡片完成配置。")
 
-        use_effort = effort or cfg.get("effort") or spec.get("default_effort") or "medium"
         if cfg.get("protocol") == "anthropic":
             return await self._stream_anthropic(
                 cfg, use_model, use_effort, full_text, on_thinking, on_text,
@@ -430,7 +733,7 @@ class ExtraEngineManager:
         on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         spec = EXTRA_SPECS[engine]
-        cli_exe = _find_cli(spec["cli_candidates"], cfg.get("cli_path", ""))
+        cli_exe = _find_cli(spec["cli_candidates"], cfg.get("cli_path", ""), engine=engine)
         if not cli_exe:
             raise RuntimeError(f"未找到 {engine} CLI 可执行文件")
         if on_progress:
@@ -473,6 +776,160 @@ class ExtraEngineManager:
                 await on_text(text)
         return {"text": text, "thinking": "", "status": "done"}
 
+    async def _run_claude_cli_turn(
+        self,
+        cfg: dict[str, Any],
+        cwd: str,
+        full_text: str,
+        *,
+        model: str = "",
+        effort: str = "high",
+        on_thinking: Callable[[str], Awaitable[None]] | None = None,
+        on_text: Callable[[str], Awaitable[None]] | None = None,
+        on_tool: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    ) -> dict[str, Any]:
+        """Run native Claude Code CLI with official OAuth account login using `--output-format stream-json`
+        and `--no-session-persistence` (isolated from standalone Claude Code history, prompt via stdin)."""
+        spec = EXTRA_SPECS["claude"]
+        cli_exe = _find_cli(spec["cli_candidates"], cfg.get("cli_path", ""), engine="claude")
+        if not cli_exe:
+            raise RuntimeError(f"未找到本机 Claude Code CLI。安装方式：{spec['install_hint']}")
+        if on_progress:
+            await on_progress({"focus": "正在通过本机 Claude 官方账号思考与执行…"})
+
+        env = _get_windows_proxy_env()
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        args = [
+            cli_exe,
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--no-session-persistence",
+            "--permission-mode",
+            "bypassPermissions",
+        ]
+        if model:
+            args.extend(["--model", model])
+        if effort in ("low", "medium", "high", "xhigh", "max"):
+            args.extend(["--effort", effort])
+
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            cwd=cwd or None,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+            creationflags=creationflags,
+            limit=16 * 1024 * 1024,
+        )
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        proc.stdin.write(full_text.encode("utf-8"))
+        await proc.stdin.drain()
+        proc.stdin.close()
+
+        text_buf: list[str] = []
+        think_buf: list[str] = []
+        result_fallback = ""
+        seen_tools: set[str] = set()
+        try:
+            while True:
+                raw = await proc.stdout.readline()
+                if not raw:
+                    break
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                etype = str(ev.get("type") or "")
+                if etype == "stream_event":
+                    inner = ev.get("event") or {}
+                    itype = str(inner.get("type") or "")
+                    if itype == "content_block_start" and on_tool:
+                        blk = inner.get("content_block") or {}
+                        if blk.get("type") == "tool_use":
+                            tid = str(blk.get("id") or f"cl-t-{inner.get('index', 0)}")
+                            if tid not in seen_tools:
+                                seen_tools.add(tid)
+                                await on_tool({
+                                    "id": tid,
+                                    "name": self._short_extra_tool_name(blk.get("name") or "工具"),
+                                    "type": "tool",
+                                    "status": "running",
+                                    "detail": "",
+                                })
+                    elif itype == "content_block_delta":
+                        d = inner.get("delta") or {}
+                        dtype = d.get("type")
+                        if dtype == "thinking_delta" and d.get("thinking"):
+                            if not think_buf and on_progress:
+                                await on_progress({"focus": ""})
+                            think_buf.append(d["thinking"])
+                            if on_thinking:
+                                await on_thinking(d["thinking"])
+                        elif dtype == "text_delta" and d.get("text"):
+                            if not text_buf and on_progress:
+                                await on_progress({"focus": ""})
+                            text_buf.append(d["text"])
+                            if on_text:
+                                await on_text(d["text"])
+                elif etype == "assistant":
+                    msg = ev.get("message") or {}
+                    for blk in msg.get("content") or []:
+                        if not isinstance(blk, dict):
+                            continue
+                        if blk.get("type") == "tool_use" and on_tool:
+                            tid = str(blk.get("id") or "")
+                            if tid:
+                                seen_tools.add(tid)
+                                inp = blk.get("input") or {}
+                                det = json.dumps(inp, ensure_ascii=False)[:220] if inp else ""
+                                await on_tool({
+                                    "id": tid,
+                                    "name": self._short_extra_tool_name(blk.get("name") or "工具"),
+                                    "type": "tool",
+                                    "status": "done",
+                                    "detail": det,
+                                })
+                elif etype == "result":
+                    if ev.get("is_error"):
+                        err_txt = str(ev.get("result") or ev.get("error") or "Claude CLI 返回错误")
+                        raise RuntimeError(err_txt[:300])
+                    res_s = str(ev.get("result") or "").strip()
+                    if res_s:
+                        result_fallback = res_s
+
+            err_b = await proc.stderr.read()
+            rc = await proc.wait()
+        except asyncio.CancelledError:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            raise
+
+        final_text = "".join(text_buf).strip()
+        if not final_text and result_fallback:
+            final_text = result_fallback
+            if on_text:
+                await on_text(result_fallback)
+        if not final_text and rc != 0:
+            err_s = (err_b or b"").decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"Claude Code CLI 退出码 {rc}：{err_s[:300]}")
+        return {
+            "text": final_text,
+            "thinking": "".join(think_buf).strip(),
+            "status": "done",
+        }
+
     async def _run_muse_cli_turn(
         self,
         cfg: dict[str, Any],
@@ -487,7 +944,7 @@ class ExtraEngineManager:
         """Run local Meta Muse Code CLI (`muse exec --json --no-session-log --prompt-file ...`)
         with real-time JSONL progress, checklist, tool, reasoning, and text streaming."""
         spec = EXTRA_SPECS["muse"]
-        cli_exe = _find_cli(spec["cli_candidates"], cfg.get("cli_path", ""))
+        cli_exe = _find_cli(spec["cli_candidates"], cfg.get("cli_path", ""), engine="muse")
         if not cli_exe:
             raise RuntimeError(f"未找到本机 Muse Code CLI。安装方式：{spec['install_hint']}")
         if on_progress:

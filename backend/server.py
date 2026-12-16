@@ -93,6 +93,7 @@ class ConnectionHub:
 
 
 hub = ConnectionHub()
+extra_engines.set_event_broadcast(hub.broadcast)
 account_pool = AccountPoolManager(store, agy, codex, hub.broadcast)
 coordinator = Coordinator(
     store, codex, agy, hub.broadcast, extra=extra_engines, account_pool=account_pool
@@ -158,10 +159,11 @@ async def ws_endpoint(ws: WebSocket) -> None:
 
 @app.get("/api/engines/status")
 async def engines_status(refresh: bool = False) -> dict[str, Any]:
-    c_stat, a_stat = await asyncio.gather(
-        codex.get_status(), agy.get_status(force_refresh=refresh)
+    c_stat, a_stat, extras = await asyncio.gather(
+        codex.get_status(),
+        agy.get_status(force_refresh=refresh),
+        extra_engines.get_all_statuses_async(force_refresh=refresh),
     )
-    extras = extra_engines.get_all_statuses()
     return {
         "codex": c_stat,
         "antigravity": a_stat,

@@ -2,6 +2,12 @@
 
 记录「星屿 · Aether」从初始版本到当前版本的完整迭代历程。
 
+## v1.5.1 (2026-12-16)
+- **Muse 与 Claude Code 全面升级为官方账号 OAuth 一键登录 + 本机已登录态自动识别**：
+  - **Claude Code**：扩展扫描 Windows 官方多版本安装路径（含 `%LOCALAPPDATA%\Claude-3p\claude-code\*`、`AnthropicClaude` 等），启动时自动调用 `claude auth status` 识别本机已登录的官方 OAuth 订阅账号（直接显示 `账号` 在线、免 API Key）；支持点击拉起 `claude auth login` 官方浏览器账号授权与一键安装；CLI 执行全面升级为 `--output-format stream-json --no-session-persistence` 实时流式输出思维链/工具调用且零污染本机会话历史，底部同步支持 5 档推理强度胶囊。
+  - **Muse**：支持通过官方 `muse login` 拉起 Meta 官方账号浏览器 OAuth 订阅直连（免 API Key）并自动识别本机已登状态；若本机尚未安装 `Muse Code CLI`，弹窗内提供 **`⚡ 一键安装并登录 Meta 官方账号`**（自动通过系统代理安装官方 CLI 并直接拉起浏览器授权），同时智能检测微软商店版 `Facebook.Muse` 桌面端并清晰说明为何无法跨沙盒读取其登录态。
+  - **DeepSeek Harness & 豆包**：如实标明官方暂未开放第三方桌面端账号 OAuth 登录协议，提供直达官方 API Key 控制台与 Sub2API 兼容网关的清爽配置引导。
+
 ## v1.5.0 (2026-12-16)
 - **全新接入第六位成员：Meta「Muse」（Muse Code CLI / Muse Spark · Wonder · Ember）**：
   - **三模式全兼容登录与配置**：

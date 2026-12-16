@@ -1134,8 +1134,8 @@ class Coordinator:
         else:
             ecfg = self.extra.get_config(engine) if self.extra else {}
             mdl = ecfg.get("model") or engine
-            if engine == "muse" and ecfg.get("effort"):
-                eff = "minimal" if fast_live else ecfg["effort"]
+            if engine in ("muse", "claude") and ecfg.get("effort"):
+                eff = ("minimal" if engine == "muse" else "low") if fast_live else ecfg["effort"]
                 badge = f"{mdl} · {eff}"
             else:
                 badge = mdl
