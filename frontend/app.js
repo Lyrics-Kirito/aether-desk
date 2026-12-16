@@ -1662,7 +1662,10 @@ function buildMessageEl(m) {
       }
     });
   });
-  row.querySelectorAll("[data-preview-src]").forEach((img) => img.addEventListener("click", () => { $("lightbox-img").src = img.dataset.previewSrc; $("lightbox").classList.remove("hidden"); }));
+  row.querySelectorAll("[data-preview-src]").forEach((img) => {
+    img.addEventListener("click", () => { $("lightbox-img").src = img.dataset.previewSrc; $("lightbox").classList.remove("hidden"); });
+    img.addEventListener("load", () => { if (state.stickToBottom) scrollToBottom(); });
+  });
   const copyBtn = row.querySelector("[data-copy-msg]");
   if (copyBtn) {
     copyBtn.addEventListener("click", () => {
@@ -1919,6 +1922,7 @@ function openSelectionAskMode() {
     };
     window.getSelection()?.removeAllRanges();
     hideSelectionToolbar();
+    scrollToBottom(true);
     await api(`/api/rooms/${state.activeRoomId}/messages`, {
       method: "POST",
       body: JSON.stringify({
@@ -1929,6 +1933,7 @@ function openSelectionAskMode() {
         reply_to: replyPayload,
       }),
     });
+    scrollToBottom(true);
   };
 
   tb.querySelectorAll("[data-ask-target]").forEach((chip) => {
@@ -2035,6 +2040,8 @@ function jumpToMessage(msgId) {
   setTimeout(() => target.classList.remove("msg-flash-highlight"), 1700);
 }
 
+let _scrollPinRaf = 0;
+
 function updateScrollBottomBtn() {
   const list = $("message-list");
   const btn = $("btn-scroll-bottom");
@@ -2055,15 +2062,40 @@ function scrollToBottom(force = false, smooth = false) {
     return;
   }
   state.stickToBottom = true;
+  const pinNow = () => {
+    if (!state.stickToBottom) return;
+    list.scrollTop = list.scrollHeight;
+  };
   if (smooth) {
     list.scrollTo({ top: list.scrollHeight, behavior: "smooth" });
   } else {
-    list.scrollTop = list.scrollHeight;
+    pinNow();
+    if (_scrollPinRaf) cancelAnimationFrame(_scrollPinRaf);
+    _scrollPinRaf = requestAnimationFrame(() => {
+      _scrollPinRaf = 0;
+      pinNow();
+      if (force) {
+        requestAnimationFrame(pinNow);
+      }
+    });
   }
   if (btn) {
     btn.classList.add("hidden");
     btn.classList.remove("has-new");
   }
+}
+
+function setupMessageListAutoPin() {
+  const list = $("message-list");
+  if (!list || typeof ResizeObserver === "undefined") return;
+  // When composer / busy-bar / routing-preview / queue-strip expands, message-list shrinks in height.
+  // Keep scroll pinned to the exact bottom pixel whenever stickToBottom is active!
+  const ro = new ResizeObserver(() => {
+    if (state.stickToBottom) {
+      list.scrollTop = list.scrollHeight;
+    }
+  });
+  ro.observe(list);
 }
 
 // ---------- Approvals & Attachments ----------
@@ -4175,6 +4207,7 @@ async function sendCurrentMessage() {
   hideMentionPopup();
   updateComposerActionBtn();
   renderRoutingPreview();
+  scrollToBottom(true);
   await api(`/api/rooms/${state.activeRoomId}/messages`, {
     method: "POST",
     body: JSON.stringify({
@@ -4185,6 +4218,7 @@ async function sendCurrentMessage() {
       reply_to: replyPayload,
     }),
   });
+  scrollToBottom(true);
 }
 
 async function handleMentionAutocomplete() {
@@ -4687,6 +4721,7 @@ async function init() {
   applyTheme(savedTheme);
   wireEvents();
   setupSelectionToolbar();
+  setupMessageListAutoPin();
   connectWS();
   if ("Notification" in window && Notification.permission === "default") {
     Notification.requestPermission().catch(() => {});
