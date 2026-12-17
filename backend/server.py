@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .account_pool import EXTRA_POOL_ENGINES, SUPPORTED_ENGINES, AccountPoolManager
-from .agy_adapter import AntigravityAdapter
+from .agy_adapter import AntigravityAdapter, find_agy_exe
 from .attachments import (
     inspect_local_path,
     open_with_default_app,
@@ -137,10 +137,20 @@ cli_installer = CliInstallerManager(
 )
 
 
+_warmup_agy_task: asyncio.Task[None] | None = None
+_warmup_agy_booting: bool = False
+_warmup_agy_done_evt: asyncio.Event | None = None
+_bg_pool_refresh_task: asyncio.Task[None] | None = None
+
+
 @app.on_event("startup")
 async def on_startup() -> None:
-    # Warm up both native runtimes in background so UI loads instantaneously
-    asyncio.create_task(_warmup())
+    global _warmup_agy_task, _warmup_agy_booting, _warmup_agy_done_evt
+    # Warm up native runtimes in background so UI loads instantaneously
+    _warmup_agy_booting = True
+    _warmup_agy_done_evt = asyncio.Event()
+    _warmup_agy_task = asyncio.create_task(_warmup_agy())
+    asyncio.create_task(_warmup_rest())
     asyncio.create_task(_auto_check_update_on_boot())
 
 
@@ -154,16 +164,77 @@ async def _auto_check_update_on_boot() -> None:
         pass
 
 
-async def _warmup() -> None:
+def _finish_agy_boot_phase() -> None:
+    global _warmup_agy_booting
+    _warmup_agy_booting = False
+    if _warmup_agy_done_evt is not None and not _warmup_agy_done_evt.is_set():
+        _warmup_agy_done_evt.set()
+
+
+async def _warmup_agy() -> None:
+    broadcasted_final = False
+    try:
+        # 1. If active Antigravity profile uses WSL 2, wake WSL 2 + proxy bridge FIRST
+        #    before any concurrent CLI probes pile on!
+        if agy._wsl_user and account_pool.wsl_mgr:
+            try:
+                await account_pool.wsl_mgr.ensure_proxy_env()
+            except Exception:
+                pass
+        # 2. Boot Antigravity ACP runtime and pre-load models/metadata (includes 1x auto-retry)
+        st = await agy.get_status(force_refresh=False)
+        if st.get("ready"):
+            _finish_agy_boot_phase()
+            broadcasted_final = True
+            await hub.broadcast({"type": "engine_auth_updated", "engine": "antigravity", "force": False})
+        # 3. Refresh Antigravity multi-account pool now that WSL 2 is warm
+        try:
+            await account_pool.refresh_all_profiles("antigravity")
+        except Exception:
+            pass
+        # 4. Self-heal guard: if pool discovered online accounts while initial ACP boot had failed,
+        #    retry once now that WSL 2 & keyring are warm and push fresh status to the UI!
+        if not broadcasted_final:
+            try:
+                apool = account_pool.get_pool_view("antigravity")
+                if apool.get("signed_in_count", 0) > 0 and not agy.is_ready():
+                    await agy.get_status(force_refresh=True)
+            except Exception:
+                pass
+    finally:
+        _finish_agy_boot_phase()
+        if not broadcasted_final:
+            try:
+                await hub.broadcast({"type": "engine_auth_updated", "engine": "antigravity", "force": False})
+            except Exception:
+                pass
+
+
+async def _warmup_rest() -> None:
+    try:
+        await codex.ensure_started()
+    except Exception:
+        pass
+    other_engines = [eng for eng in SUPPORTED_ENGINES if eng != "antigravity"]
     await asyncio.gather(
-        codex.ensure_started(),
-        agy.ensure_started(),
+        *(account_pool.refresh_all_profiles(eng) for eng in other_engines),
         return_exceptions=True,
     )
-    await asyncio.gather(
-        *(account_pool.refresh_all_profiles(eng) for eng in SUPPORTED_ENGINES),
-        return_exceptions=True,
-    )
+
+
+def _trigger_bg_pool_refresh() -> asyncio.Task[None]:
+    global _bg_pool_refresh_task
+    if _bg_pool_refresh_task is not None and not _bg_pool_refresh_task.done():
+        return _bg_pool_refresh_task
+
+    async def _run() -> None:
+        await asyncio.gather(
+            *(account_pool.refresh_all_profiles(eng) for eng in SUPPORTED_ENGINES),
+            return_exceptions=True,
+        )
+
+    _bg_pool_refresh_task = asyncio.create_task(_run())
+    return _bg_pool_refresh_task
 
 
 @app.on_event("shutdown")
@@ -194,11 +265,43 @@ async def ws_endpoint(ws: WebSocket) -> None:
 
 @app.get("/api/engines/status")
 async def engines_status(refresh: bool = False) -> dict[str, Any]:
+    async def _get_agy() -> dict[str, Any]:
+        # During cold startup (especially WSL 2 cold boot), wait briefly so warm starts resolve in 1 shot,
+        # and if WSL 2 is still waking up, report `starting: True` so the UI keeps pulsing `…` instead of flashing `离线`!
+        if not refresh and _warmup_agy_booting and _warmup_agy_done_evt is not None and not agy.is_ready():
+            try:
+                await asyncio.wait_for(_warmup_agy_done_evt.wait(), timeout=1.8)
+            except asyncio.TimeoutError:
+                win_cli = find_agy_exe()
+                return {
+                    "engine": "antigravity",
+                    "ready": False,
+                    "starting": True,
+                    "is_wsl": bool(agy._wsl_user),
+                    "exe": agy._agy_exe,
+                    "cli_found": bool(win_cli or agy._wsl_user),
+                    "cli_exe": win_cli or "",
+                    "profile_id": agy._profile_id,
+                    "auth_mode": "starting",
+                    "models": agy._cached_models,
+                    "efforts": agy._cached_efforts,
+                    "error": None,
+                }
+            except Exception:
+                pass
+        return await agy.get_status(force_refresh=refresh)
+
+    pool_task = _trigger_bg_pool_refresh() if refresh else None
     c_stat, a_stat, extras = await asyncio.gather(
         codex.get_status(),
-        agy.get_status(force_refresh=refresh),
+        _get_agy(),
         extra_engines.get_all_statuses_async(force_refresh=refresh),
     )
+    if pool_task is not None and not pool_task.done():
+        try:
+            await asyncio.wait_for(asyncio.shield(pool_task), timeout=4.0)
+        except Exception:
+            pass
     return {
         "codex": c_stat,
         "antigravity": a_stat,
@@ -899,10 +1002,23 @@ async def api_approve_plan(room_id: str, req: ApprovePlanRequest) -> dict[str, A
     return {"ok": True}
 
 
+class CrossReviewRequest(BaseModel):
+    content: str = ""
+    attachments: list[dict[str, Any]] = []
+    targets: list[str] | None = None
+    reply_to: dict[str, Any] | None = None
+
+
 @app.post("/api/rooms/{room_id}/cross-review")
-async def api_cross_review(room_id: str) -> dict[str, Any]:
-    await coordinator.start_cross_review(room_id)
-    return {"ok": True}
+async def api_cross_review(room_id: str, req: CrossReviewRequest | None = None) -> dict[str, Any]:
+    msg = await coordinator.start_cross_review(
+        room_id,
+        content=(req.content if req else ""),
+        attachments=(req.attachments if req else []),
+        targets=(req.targets if req else None),
+        reply_to=(req.reply_to if req else None),
+    )
+    return {"ok": True, "message": msg}
 
 
 class QuoteRequest(BaseModel):

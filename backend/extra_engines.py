@@ -9,6 +9,7 @@ Each engine supports:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -38,7 +39,8 @@ EXTRA_SPECS: dict[str, dict[str, Any]] = {
         "cli_candidates": ["claude", "claude.exe", "claude.cmd"],
         "install_cmd": "irm https://claude.ai/install.ps1 | iex",
         "install_hint": "支持 Claude 官方账号 OAuth 登录（Pro / Max 订阅直连，自动识别本机已登录态）、Anthropic API Key 或 Sub2API 兼容网关",
-        "default_model": "claude-sonnet-4-6",
+        "default_model": "claude-sonnet-5-5",
+        "cli_default_model": "sonnet",
         "default_effort": "high",
         "efforts": [
             {"value": "low", "label": "Low"},
@@ -47,11 +49,21 @@ EXTRA_SPECS: dict[str, dict[str, Any]] = {
             {"value": "xhigh", "label": "XHigh"},
             {"value": "max", "label": "Max"},
         ],
+        "cli_models": [
+            {"id": "sonnet", "name": "Claude Sonnet (CLI 最新)"},
+            {"id": "opus", "name": "Claude Opus (CLI 最新)"},
+            {"id": "fable", "name": "Claude Fable (CLI 最新)"},
+            {"id": "haiku", "name": "Claude Haiku (CLI 最新)"},
+            {"id": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+            {"id": "claude-fable-5-2", "name": "Claude Fable 5.2"},
+            {"id": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5"},
+            {"id": "claude-haiku-5-5", "name": "Claude Haiku 5.5"},
+        ],
         "models": [
-            {"id": "claude-opus-4-6", "name": "Claude Opus 4.6"},
-            {"id": "claude-sonnet-4-6", "name": "Claude Sonnet 4.6"},
-            {"id": "claude-haiku-4-5", "name": "Claude Haiku 4.5"},
-            {"id": "fable", "name": "Claude Fable (Latest)"},
+            {"id": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+            {"id": "claude-fable-5-2", "name": "Claude Fable 5.2"},
+            {"id": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5"},
+            {"id": "claude-haiku-5-5", "name": "Claude Haiku 5.5"},
         ],
     },
     "muse": {
@@ -92,10 +104,12 @@ EXTRA_SPECS: dict[str, dict[str, Any]] = {
         "default_base_url": "https://api.deepseek.com/v1",
         "cli_candidates": ["deepseek", "deepseek-harness", "ds-harness"],
         "install_hint": "DeepSeek 官方暂未开放第三方桌面端账号 OAuth 登录协议，请使用官方 API Key 或 Sub2API 等兼容中转网关接入",
-        "default_model": "deepseek-reasoner",
+        "default_model": "deepseek-v4-pro",
         "models": [
-            {"id": "deepseek-reasoner", "name": "DeepSeek Reasoner (R1)"},
-            {"id": "deepseek-chat", "name": "DeepSeek Chat (V3)"},
+            {"id": "deepseek-v4-pro", "name": "DeepSeek V4 Pro"},
+            {"id": "deepseek-flash", "name": "DeepSeek V4.1 Flash"},
+            {"id": "deepseek-reasoner", "name": "DeepSeek Reasoner (官方别名)"},
+            {"id": "deepseek-chat", "name": "DeepSeek Chat (官方别名)"},
         ],
     },
     "doubao": {
@@ -107,15 +121,27 @@ EXTRA_SPECS: dict[str, dict[str, Any]] = {
         "default_base_url": "https://ark.cn-beijing.volces.com/api/v3",
         "cli_candidates": ["doubao", "ark"],
         "install_hint": "豆包桌面端暂未开放第三方账号 OAuth 登录协议，请使用火山方舟 API Key（可填推理接入点 ep-...）或 Sub2API 兼容网关接入",
-        "default_model": "doubao-seed-1-6-thinking",
+        "default_model": "doubao-seed-2.1-pro",
         "models": [
-            {"id": "doubao-seed-1-6-thinking", "name": "Doubao Seed 1.6 Thinking"},
-            {"id": "doubao-seed-1-6", "name": "Doubao Seed 1.6"},
-            {"id": "doubao-1-5-thinking-pro", "name": "Doubao 1.5 Thinking Pro"},
-            {"id": "doubao-1-5-pro-32k", "name": "Doubao 1.5 Pro 32K"},
+            {"id": "doubao-seed-2.1-pro", "name": "Doubao Seed 2.1 Pro"},
+            {"id": "doubao-seed-2.1-turbo", "name": "Doubao Seed 2.1 Turbo"},
+            {"id": "doubao-seed-2.1-lite", "name": "Doubao Seed 2.1 Lite"},
+            {"id": "doubao-seed-2.0-pro", "name": "Doubao Seed 2.0 Pro"},
+            {"id": "doubao-seed-2.0-lite", "name": "Doubao Seed 2.0 Lite"},
         ],
     },
 }
+
+LEGACY_PRESET_MODELS: dict[str, set[str]] = {
+    "deepseek": {"deepseek-reasoner", "deepseek-chat"},
+    "claude": {"claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5", "sonnet", "opus", "haiku", "fable"},
+    "doubao": {"doubao-seed-1-6-thinking", "doubao-seed-1-6", "doubao-1-5-thinking-pro", "doubao-1-5-pro-32k"},
+    "muse": set(),
+}
+NON_CHAT_MODEL_RE = re.compile(
+    r"(?:^|/|-|_)(?:embed|embedding|whisper|tts|dall-e|moderation|rerank|bge|text-embedding|omni-moderation|audio|transcribe)",
+    re.IGNORECASE,
+)
 
 
 def _ver_sort_key(path: Path) -> tuple[int, ...]:
@@ -214,6 +240,9 @@ class ExtraEngineManager:
         self._active_tasks: dict[str, asyncio.Task[Any]] = {}
         self._native_auth_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._probe_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._remote_models_cache: dict[str, tuple[float, str, list[dict[str, str]]]] = {}
+        self._models_probe_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._main_loop: asyncio.AbstractEventLoop | None = None
         self._event_broadcast: Callable[[dict[str, Any]], Awaitable[None]] | None = None
         self._profile_ids: dict[str, str] = {}
         self._profile_envs: dict[str, dict[str, str]] = {}
@@ -256,10 +285,13 @@ class ExtraEngineManager:
             "native_detached": bool(saved.get("native_detached", False)),
             "last_native_logged_in": bool(saved.get("last_native_logged_in", False)),
             "last_native_method": str(saved.get("last_native_method") or ""),
+            "discovered_models": list(saved.get("discovered_models") or []),
+            "discovered_key": str(saved.get("discovered_key") or ""),
         }
 
     def save_config(self, engine: str, updates: dict[str, Any]) -> dict[str, Any]:
         cfg = self.get_config(engine)
+        endpoint_changed = False
         for k in (
             "auth_mode",
             "protocol",
@@ -272,9 +304,15 @@ class ExtraEngineManager:
             "native_detached",
             "last_native_logged_in",
             "last_native_method",
+            "discovered_models",
+            "discovered_key",
         ):
             if k in updates and updates[k] is not None:
+                if k in ("auth_mode", "protocol", "base_url", "api_key") and cfg.get(k) != updates[k]:
+                    endpoint_changed = True
                 cfg[k] = updates[k]
+        if endpoint_changed:
+            self._remote_models_cache.pop(engine, None)
         self.store.set_setting(self._cfg_key(engine), cfg)
         return cfg
 
@@ -283,8 +321,11 @@ class ExtraEngineManager:
         cfg["auth_mode"] = "unconfigured"
         cfg["api_key"] = ""
         cfg["native_detached"] = True
+        cfg["discovered_models"] = []
+        cfg["discovered_key"] = ""
         self.store.set_setting(self._cfg_key(engine), cfg)
         self._native_auth_cache.pop(engine, None)
+        self._remote_models_cache.pop(engine, None)
 
     def _probe_native_auth_sync(
         self,
@@ -400,13 +441,18 @@ class ExtraEngineManager:
         )
         return info
 
-    def _schedule_bg_probe(self, engine: str, cli_exe: str) -> None:
-        existing = self._probe_tasks.get(engine)
-        if existing and not existing.done():
-            return
+    def _resolve_event_loop(self) -> asyncio.AbstractEventLoop | None:
         try:
-            loop = asyncio.get_running_loop()
+            return asyncio.get_running_loop()
         except RuntimeError:
+            loop = self._main_loop
+            if loop is not None and not loop.is_closed():
+                return loop
+            return None
+
+    def _schedule_bg_probe(self, engine: str, cli_exe: str) -> None:
+        loop = self._resolve_event_loop()
+        if loop is None:
             return
 
         async def _run() -> None:
@@ -428,12 +474,210 @@ class ExtraEngineManager:
                 updates["cli_path"] = cli_exe
             self.save_config(engine, updates)
             if (new_li != prev_li or "auth_mode" in updates) and self._event_broadcast:
-                await self._event_broadcast({"type": "engine_auth_updated", "engine": engine})
+                await self._event_broadcast({"type": "engine_auth_updated", "engine": engine, "force": False})
 
-        self._probe_tasks[engine] = loop.create_task(_run())
+        def _spawn() -> None:
+            existing = self._probe_tasks.get(engine)
+            if existing and not existing.done():
+                return
+            self._probe_tasks[engine] = loop.create_task(_run())
+
+        loop.call_soon_threadsafe(_spawn)
+
+    @staticmethod
+    def _endpoint_cache_key(cfg: dict[str, Any]) -> str:
+        mode = str(cfg.get("auth_mode") or "")
+        base = str(cfg.get("base_url") or "").strip().rstrip("/")
+        proto = str(cfg.get("protocol") or "openai").strip().lower()
+        key = str(cfg.get("api_key") or "").strip()
+        kh = hashlib.sha256(key.encode("utf-8")).hexdigest()[:8] if key else ""
+        return f"{mode}|{base}|{proto}|{kh}"
+
+    @staticmethod
+    def _pick_preferred_model(engine: str, models: list[dict[str, str]]) -> str:
+        if not models:
+            return EXTRA_SPECS[engine]["default_model"]
+        ids = [m["id"] for m in models if m.get("id")]
+        preferred: dict[str, tuple[str, ...]] = {
+            "deepseek": ("deepseek-v4-pro", "deepseek-v4", "deepseek-flash", "deepseek-reasoner"),
+            "claude": ("claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2", "claude-sonnet"),
+            "doubao": ("doubao-seed-2.1-pro", "doubao-seed-2.0-pro", "doubao-seed"),
+            "muse": ("muse-spark-1.3", "muse-wonder-1.0", "muse-spark"),
+        }
+        for want in preferred.get(engine, ()):
+            for mid in ids:
+                if mid == want or mid.startswith(want):
+                    return mid
+        return ids[0]
+
+    def _fetch_remote_models_sync(
+        self, engine: str, cfg: dict[str, Any], *, timeout: float = 8.0
+    ) -> list[dict[str, str]] | None:
+        """Query live `/models` endpoint for OpenAI-compatible (DeepSeek / Ark / Meta / Sub2API) or Anthropic APIs."""
+        api_key = (cfg.get("api_key") or "").strip()
+        base = (cfg.get("base_url") or "").strip().rstrip("/")
+        proto = str(cfg.get("protocol") or EXTRA_SPECS[engine]["protocol"]).strip().lower()
+        if not api_key or not base:
+            return None
+        for suf in ("/chat/completions", "/messages"):
+            if base.endswith(suf):
+                base = base[: -len(suf)]
+                break
+        if proto == "anthropic":
+            urls = [f"{base}/models" if base.endswith("/v1") else f"{base}/v1/models"]
+            headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
+        else:
+            if base.endswith(("/v1", "/v2", "/v3", "/v4")):
+                urls = [f"{base}/models"]
+                if "api.deepseek.com" in base.lower():
+                    urls.append(f"{base.rsplit('/', 1)[0]}/models")
+            else:
+                urls = [f"{base}/models", f"{base}/v1/models"]
+            headers = {"Authorization": f"Bearer {api_key}"}
+
+        verify_ssl = not self._is_ip_or_local(base)
+        trust_env = not self._is_domestic_url(base)
+        raw_items: list[Any] | None = None
+        try:
+            with httpx.Client(timeout=timeout, verify=verify_ssl, trust_env=trust_env) as client:
+                for u in urls:
+                    try:
+                        resp = client.get(u, headers=headers)
+                        if resp.status_code == 200:
+                            payload = resp.json()
+                            if isinstance(payload, dict):
+                                arr = payload.get("data")
+                                if not isinstance(arr, list):
+                                    arr = payload.get("models")
+                                if isinstance(arr, list):
+                                    raw_items = arr
+                                    break
+                            elif isinstance(payload, list):
+                                raw_items = payload
+                                break
+                    except Exception:
+                        continue
+        except Exception:
+            return None
+
+        if not raw_items:
+            return None
+
+        parsed: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for item in raw_items:
+            if isinstance(item, str):
+                mid, disp = item.strip(), ""
+            elif isinstance(item, dict):
+                mid = str(item.get("id") or item.get("model") or "").strip()
+                disp = str(item.get("display_name") or item.get("name") or "").strip()
+            else:
+                continue
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            label = disp if disp else mid
+            parsed.append({"id": mid, "name": label})
+
+        if len(parsed) > 5:
+            chat_only = [m for m in parsed if not NON_CHAT_MODEL_RE.search(m["id"])]
+            if chat_only:
+                parsed = chat_only
+
+        # Prioritize flagship / latest models cleanly at the top for DeepSeek / Claude / Doubao
+        if engine == "deepseek":
+            rank = {"deepseek-v4-pro": 0, "deepseek-flash": 1, "deepseek-reasoner": 2, "deepseek-chat": 3}
+            parsed.sort(key=lambda m: (rank.get(m["id"], 10), m["id"]))
+        return parsed or None
+
+    def _apply_discovered_models(
+        self, engine: str, cfg: dict[str, Any], cache_key: str, models: list[dict[str, str]]
+    ) -> bool:
+        prev_models = cfg.get("discovered_models") or []
+        prev_key = cfg.get("discovered_key") or ""
+        cur_model = (cfg.get("model") or "").strip()
+        live_ids = {m["id"] for m in models}
+        updates: dict[str, Any] = {
+            "discovered_models": models,
+            "discovered_key": cache_key,
+        }
+        # Auto-upgrade obsolete hardcoded defaults (e.g. old deepseek-reasoner/R1 -> live deepseek-v4-pro)
+        # when the live /models endpoint does not include that legacy default!
+        if cur_model not in live_ids and cur_model in LEGACY_PRESET_MODELS.get(engine, set()):
+            updates["model"] = self._pick_preferred_model(engine, models)
+        changed = (prev_models != models) or (prev_key != cache_key) or ("model" in updates)
+        if changed:
+            self.save_config(engine, updates)
+        return changed
+
+    def _get_remote_models_cached(
+        self, engine: str, cfg: dict[str, Any], force_refresh: bool = False
+    ) -> list[dict[str, str]]:
+        if cfg.get("auth_mode") not in ("api_key", "gateway") or not (cfg.get("api_key") or "").strip():
+            return []
+        ck = self._endpoint_cache_key(cfg)
+        now = time.monotonic()
+        cached = self._remote_models_cache.get(engine)
+        if cached and not force_refresh and cached[1] == ck and (now - cached[0]) < 300.0:
+            return cached[2]
+
+        if not force_refresh:
+            # Zero-blocking fast path: return persisted discovered_models if endpoint matches,
+            # and refresh asynchronously in background so model dropdowns always stay live!
+            persisted = cfg.get("discovered_models") or []
+            persisted_ok = isinstance(persisted, list) and bool(persisted) and cfg.get("discovered_key") == ck
+            self._schedule_bg_models_probe(engine, dict(cfg), ck)
+            return list(persisted) if persisted_ok else []
+
+        live = self._fetch_remote_models_sync(engine, cfg)
+        if live:
+            self._remote_models_cache[engine] = (now, ck, live)
+            self._apply_discovered_models(engine, cfg, ck, live)
+            return live
+        if cfg.get("discovered_key") == ck and isinstance(cfg.get("discovered_models"), list):
+            return list(cfg["discovered_models"])
+        return []
+
+    def _schedule_bg_models_probe(self, engine: str, cfg: dict[str, Any], cache_key: str) -> None:
+        loop = self._resolve_event_loop()
+        if loop is None:
+            return
+
+        async def _run() -> None:
+            live = await asyncio.to_thread(self._fetch_remote_models_sync, engine, cfg)
+            if not live:
+                return
+            latest_cfg = self.get_config(engine)
+            if self._endpoint_cache_key(latest_cfg) != cache_key:
+                return
+            self._remote_models_cache[engine] = (time.monotonic(), cache_key, live)
+            changed = self._apply_discovered_models(engine, latest_cfg, cache_key, live)
+            if changed and self._event_broadcast:
+                await self._event_broadcast({"type": "engine_auth_updated", "engine": engine, "force": False})
+
+        def _spawn() -> None:
+            existing = self._models_probe_tasks.get(engine)
+            if existing and not existing.done():
+                return
+            self._models_probe_tasks[engine] = loop.create_task(_run())
+
+        loop.call_soon_threadsafe(_spawn)
+
+    async def refresh_remote_models_async(self, engine: str) -> list[dict[str, str]]:
+        cfg = self.get_config(engine)
+        if cfg.get("auth_mode") not in ("api_key", "gateway") or not (cfg.get("api_key") or "").strip():
+            return []
+        ck = self._endpoint_cache_key(cfg)
+        live = await asyncio.to_thread(self._fetch_remote_models_sync, engine, cfg)
+        if live:
+            self._remote_models_cache[engine] = (time.monotonic(), ck, live)
+            self._apply_discovered_models(engine, cfg, ck, live)
+            return live
+        return []
 
     async def get_all_statuses_async(self, force_refresh: bool = False) -> dict[str, dict[str, Any]]:
-        """Probe native CLI auth concurrently in worker threads so startup never blocks."""
+        """Probe native CLI auth and remote `/models` concurrently in worker threads so startup never blocks."""
+        self._main_loop = asyncio.get_running_loop()
         async def _one(eng: str) -> tuple[str, dict[str, Any]]:
             return eng, await asyncio.to_thread(self.get_status, eng, force_refresh)
 
@@ -463,8 +707,25 @@ class ExtraEngineManager:
             self.save_config(engine, {"auth_mode": "cli", "cli_path": cli_exe, "native_detached": False})
 
         ready = (auth_mode in ("api_key", "gateway") and has_key) or (auth_mode == "cli" and bool(cli_exe))
-        # Build merged model list (preset + custom models)
-        models = list(spec["models"])
+        # Dynamically sync live models from API / Gateway `/models` (just like Codex & Antigravity!),
+        # or use CLI rolling latest aliases for Claude Code CLI!
+        discovered = (
+            self._get_remote_models_cached(engine, cfg, force_refresh=force_refresh)
+            if auth_mode in ("api_key", "gateway") and has_key
+            else []
+        )
+        # Re-read cfg in case _get_remote_models_cached auto-upgraded a stale legacy default model
+        cfg = self.get_config(engine)
+
+        if auth_mode == "cli" and engine == "claude":
+            if cfg.get("model") in ("claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"):
+                cfg = self.save_config(engine, {"model": spec.get("cli_default_model") or "sonnet"})
+            models = list(spec.get("cli_models") or spec["models"])
+        elif discovered:
+            models = list(discovered)
+        else:
+            models = list(spec["models"])
+
         seen = {m["id"] for m in models}
         for cm in cfg.get("custom_models") or []:
             cid = str(cm).strip()
@@ -483,6 +744,7 @@ class ExtraEngineManager:
             "name": spec["name"],
             "ready": ready,
             "auth_mode": auth_mode,
+            "models_live": bool(discovered),
             "supports_native_oauth": bool(spec.get("supports_native_oauth", False)),
             "account_label": spec.get("account_label") or "",
             "native_logged_in": native_logged_in,
@@ -669,6 +931,7 @@ class ExtraEngineManager:
                     "protocol": protocol,
                 },
             )
+            await self.refresh_remote_models_async(engine)
             return {"ok": True, "message": f"{spec['name']} 官方 API 已保存并上线"}
 
         if action == "gateway":
@@ -694,6 +957,7 @@ class ExtraEngineManager:
                     "custom_models": custom_models,
                 },
             )
+            await self.refresh_remote_models_async(engine)
             return {"ok": True, "message": f"{spec['name']} 兼容网关已接入并上线"}
 
         if action == "logout":
@@ -887,6 +1151,7 @@ class ExtraEngineManager:
         text_buf: list[str] = []
         think_buf: list[str] = []
         result_fallback = ""
+        actual_model = ""
         seen_tools: set[str] = set()
         try:
             while True:
@@ -903,10 +1168,16 @@ class ExtraEngineManager:
                 if not isinstance(ev, dict):
                     continue
                 etype = str(ev.get("type") or "")
-                if etype == "stream_event":
+                if etype == "system" and ev.get("model"):
+                    actual_model = str(ev.get("model") or "").strip()
+                elif etype == "stream_event":
                     inner = ev.get("event") or {}
                     itype = str(inner.get("type") or "")
-                    if itype == "content_block_start" and on_tool:
+                    if itype == "message_start":
+                        m_obj = inner.get("message") or {}
+                        if isinstance(m_obj, dict) and m_obj.get("model"):
+                            actual_model = str(m_obj.get("model") or "").strip()
+                    elif itype == "content_block_start" and on_tool:
                         blk = inner.get("content_block") or {}
                         if blk.get("type") == "tool_use":
                             tid = str(blk.get("id") or f"cl-t-{inner.get('index', 0)}")
@@ -936,6 +1207,8 @@ class ExtraEngineManager:
                                 await on_text(d["text"])
                 elif etype == "assistant":
                     msg = ev.get("message") or {}
+                    if isinstance(msg, dict) and msg.get("model"):
+                        actual_model = str(msg.get("model") or "").strip()
                     for blk in msg.get("content") or []:
                         if not isinstance(blk, dict):
                             continue
@@ -980,6 +1253,7 @@ class ExtraEngineManager:
         return {
             "text": final_text,
             "thinking": "".join(think_buf).strip(),
+            "actual_model": actual_model,
             "status": "done",
         }
 
@@ -1188,6 +1462,7 @@ class ExtraEngineManager:
         trust_env = not self._is_domestic_url(url)
         text_buf: list[str] = []
         think_buf: list[str] = []
+        actual_model = ""
         seen_tools: set[str] = set()
         if on_progress:
             await on_progress({"focus": f"正在等待 {model} 思考与响应…"})
@@ -1207,6 +1482,8 @@ class ExtraEngineManager:
                         chunk = json.loads(data_str)
                     except json.JSONDecodeError:
                         continue
+                    if not actual_model and isinstance(chunk, dict) and chunk.get("model"):
+                        actual_model = str(chunk.get("model") or "").strip()
                     choices = chunk.get("choices") or []
                     if not choices:
                         continue
@@ -1240,7 +1517,12 @@ class ExtraEngineManager:
                         text_buf.append(ct)
                         if on_text:
                             await on_text(ct)
-        return {"text": "".join(text_buf).strip(), "thinking": "".join(think_buf).strip(), "status": "done"}
+        return {
+            "text": "".join(text_buf).strip(),
+            "thinking": "".join(think_buf).strip(),
+            "actual_model": actual_model,
+            "status": "done",
+        }
 
     async def _stream_anthropic(
         self,
@@ -1272,6 +1554,7 @@ class ExtraEngineManager:
         trust_env = not self._is_domestic_url(url)
         text_buf: list[str] = []
         think_buf: list[str] = []
+        actual_model = ""
         if on_progress:
             await on_progress({"focus": f"正在等待 {model} 思考与响应…"})
         stream_timeout = httpx.Timeout(connect=30.0, read=None, write=60.0, pool=30.0)
@@ -1291,7 +1574,11 @@ class ExtraEngineManager:
                     except json.JSONDecodeError:
                         continue
                     etype = ev.get("type")
-                    if etype == "content_block_start" and on_tool:
+                    if etype == "message_start":
+                        m_obj = ev.get("message") or {}
+                        if isinstance(m_obj, dict) and m_obj.get("model"):
+                            actual_model = str(m_obj.get("model") or "").strip()
+                    elif etype == "content_block_start" and on_tool:
                         blk = ev.get("content_block") or {}
                         if blk.get("type") == "tool_use":
                             await on_tool({
@@ -1313,4 +1600,9 @@ class ExtraEngineManager:
                             text_buf.append(d["text"])
                             if on_text:
                                 await on_text(d["text"])
-        return {"text": "".join(text_buf).strip(), "thinking": "".join(think_buf).strip(), "status": "done"}
+        return {
+            "text": "".join(text_buf).strip(),
+            "thinking": "".join(think_buf).strip(),
+            "actual_model": actual_model,
+            "status": "done",
+        }

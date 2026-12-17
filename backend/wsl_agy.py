@@ -342,16 +342,12 @@ class WslProxyBridge:
     def is_running(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
 
-    async def ensure_running(self) -> bool:
-        async with self._start_lock:
-            if self.is_running():
-                return True
-            await self._stop_unlocked()
-            wsl = find_wsl_exe()
-            if not wsl:
-                return False
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            wsl_env = {**os.environ, "WSL_UTF8": "1"}
+    async def _cleanup_stale_mux_unlocked(self) -> None:
+        wsl = find_wsl_exe()
+        if not wsl:
+            return
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
             proc = await asyncio.create_subprocess_exec(
                 wsl,
                 "-d",
@@ -359,48 +355,101 @@ class WslProxyBridge:
                 "-u",
                 "root",
                 "--",
-                "/usr/bin/python3",
-                "-u",
-                "/usr/local/bin/aether-proxy-mux",
-                str(self.port),
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=wsl_env,
+                "sh",
+                "-c",
+                "pkill -f aether-proxy-mux 2>/dev/null || true",
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                env={**os.environ, "WSL_UTF8": "1"},
                 creationflags=creationflags,
-                limit=4 * 1024 * 1024,
             )
-            self._proc = proc
-            ready = False
-            ready_marker = f"MUX_READY:{self.port}".encode("ascii")
-            err_lines: list[str] = []
-            deadline = time.monotonic() + 8.0
-            assert proc.stderr is not None
-            while time.monotonic() < deadline:
-                if proc.returncode is not None:
-                    break
-                try:
-                    line = await asyncio.wait_for(proc.stderr.readline(), timeout=1.0)
-                except asyncio.TimeoutError:
-                    continue
-                if not line:
-                    break
-                if ready_marker in line:
-                    ready = True
-                    break
-                txt = decode_wsl_bytes(line)
-                if f"MUX_READY:{self.port}" in txt:
-                    ready = True
-                    break
-                if txt:
-                    err_lines.append(txt)
-            if not ready:
-                self.last_error = " | ".join(err_lines[-6:]) or f"rc={proc.returncode}"
-                await self._stop_unlocked()
-                return False
-            self.last_error = ""
-            self._reader_task = asyncio.create_task(self._read_loop(proc))
-            return True
+            await asyncio.wait_for(proc.wait(), timeout=6.0)
+        except Exception:
+            pass
+
+    async def _start_once_unlocked(self, *, timeout: float = 28.0) -> tuple[bool, bool]:
+        await self._stop_unlocked()
+        wsl = find_wsl_exe()
+        if not wsl:
+            self.last_error = "未找到 wsl.exe"
+            return False, False
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        wsl_env = {**os.environ, "WSL_UTF8": "1"}
+        proc = await asyncio.create_subprocess_exec(
+            wsl,
+            "-d",
+            self.distro,
+            "-u",
+            "root",
+            "--",
+            "/usr/bin/python3",
+            "-u",
+            "/usr/local/bin/aether-proxy-mux",
+            str(self.port),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=wsl_env,
+            creationflags=creationflags,
+            limit=4 * 1024 * 1024,
+        )
+        self._proc = proc
+        ready = False
+        ready_marker = f"MUX_READY:{self.port}".encode("ascii")
+        err_lines: list[str] = []
+        deadline = time.monotonic() + timeout
+        assert proc.stderr is not None
+        while time.monotonic() < deadline:
+            if proc.returncode is not None:
+                break
+            try:
+                line = await asyncio.wait_for(proc.stderr.readline(), timeout=1.0)
+            except asyncio.TimeoutError:
+                continue
+            if not line:
+                break
+            if ready_marker in line:
+                ready = True
+                break
+            txt = decode_wsl_bytes(line)
+            if f"MUX_READY:{self.port}" in txt:
+                ready = True
+                break
+            if txt:
+                err_lines.append(txt)
+        if not ready:
+            err_summary = " | ".join(err_lines[-6:])
+            low = err_summary.lower()
+            addr_in_use = ("address already in use" in low) or ("errno 98" in low)
+            self.last_error = err_summary or (
+                f"WSL 2 代理桥启动超时 ({int(timeout)}s)"
+                if proc.returncode is None
+                else f"rc={proc.returncode}"
+            )
+            await self._stop_unlocked()
+            return False, addr_in_use
+        self.last_error = ""
+        self._reader_task = asyncio.create_task(self._read_loop(proc))
+        return True, False
+
+    async def ensure_running(self) -> bool:
+        async with self._start_lock:
+            if self.is_running():
+                return True
+            for attempt in range(2):
+                ok, addr_in_use = await self._start_once_unlocked(
+                    timeout=28.0 if attempt == 0 else 18.0
+                )
+                if ok:
+                    return True
+                if attempt == 0:
+                    if addr_in_use:
+                        await self._cleanup_stale_mux_unlocked()
+                        await asyncio.sleep(0.3)
+                    else:
+                        await asyncio.sleep(0.5)
+            return False
 
     async def _send_frame(self, proc: asyncio.subprocess.Process, cmd: int, cid: int, payload: bytes = b"") -> None:
         if not proc.stdin or proc.returncode is not None:
@@ -475,6 +524,11 @@ class WslProxyBridge:
         finally:
             for cid in list(self._conns.keys()):
                 self._close_cid(cid)
+            if self._proc is proc and proc.returncode is None:
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+                except Exception:
+                    pass
 
     def _close_cid(self, cid: int) -> None:
         entry = self._conns.pop(cid, None)
@@ -1050,7 +1104,8 @@ class WslAgyManager:
             return {}
         ok = await self.proxy_bridge.ensure_running()
         if not ok:
-            return {}
+            detail = self.proxy_bridge.last_error or "WSL 2 沙盒暂未响应"
+            raise RuntimeError(f"WSL 2 代理桥启动失败：{detail}")
         url = f"http://127.0.0.1:{WSL_PROXY_PORT}"
         return {
             "HTTP_PROXY": url,

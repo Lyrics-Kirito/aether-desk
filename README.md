@@ -12,7 +12,7 @@
 
 **让 Codex、Antigravity、Claude Code、Muse、DeepSeek Harness 与豆包坐在同一个群聊里——共享上下文、自主分工、交叉核验、多账号原生隔离无感接力、实时多人语音协作。**
 
-[立即下载 v1.6.2 安装包](https://github.com/Lyrics-Kirito/aether-desk/releases/latest) · [实机界面预览](#实机界面一览) · [六大引擎多账号隔离](#2-多账号池wsl-2-原生隔离与多维额度智能切换) · [核心能力矩阵](#多维度核心能力全景) · [系统架构](#系统架构) · [新电脑兼容速查](#安装与上手) · [版本演进](CHANGELOG.md)
+[立即下载 v1.6.3 安装包](https://github.com/Lyrics-Kirito/aether-desk/releases/latest) · [实机界面预览](#实机界面一览) · [六大引擎多账号隔离](#2-多账号池wsl-2-原生隔离与多维额度智能切换) · [核心能力矩阵](#多维度核心能力全景) · [系统架构](#系统架构) · [新电脑兼容速查](#安装与上手) · [版本演进](CHANGELOG.md)
 
 </div>
 
@@ -80,8 +80,8 @@
 | **Antigravity** | 方案规划、深度调研、论文排版、多模态创作 | 主号直连本机 `agy.exe acp --stdio`；辅号支持 **WSL 2 官方原生独立沙盒（无限 Pro/Ultra 常驻、免反代、零干扰桌面版）** / Gemini API Key BYOK / Sub2API 兼容中转 | 独立模型、思考强度、原生权限模式 |
 | **Claude Code** | 深度架构分析、精细代码审查与长上下文写作 | **官方账号浏览器 OAuth 登录（`claude auth login` 自动识别本机已登态、`--no-session-persistence` 零污染实时流）** / Anthropic 官方 API / 兼容网关 | 独立配置模型、5 档推理强度（Low → Max）与在线连通实测 |
 | **Muse** | Meta 长上下文工程推理与多步仓库自治（Muse Spark / Wonder / Ember） | **Meta 官方账号浏览器 OAuth 登录（内置一键安装官方 CLI 并拉起 `muse login`，`--no-session-log` 零污染实时 JSONL 流）** / Meta Model 官方 API / Sub2API 兼容网关 | 独立模型切换 + 6 档 `reasoning_effort`（Minimal → Max）与实时步骤/工具流 |
-| **DeepSeek Harness** | 深度思维链推理（R1 / V3）、逻辑校验 | 官方 API Key（国内直连自动绕过代理）/ 本地 CLI / 兼容网关 | 完整折叠展示 `reasoning_content` 思考链 |
-| **豆包（Doubao）** | 火山方舟 Seed / Pro 中文创作与快速应答 | 火山方舟官方接入点（`ep-...`）/ 兼容网关 | 独立模型切换与自定义 Base URL 实测 |
+| **DeepSeek Harness** | DeepSeek V4 Pro / V4.1 Flash 深度推理与逻辑校验 | 官方 API Key（国内直连自动绕过代理，自动同步 `/models` 实时模型列表）/ 本地 CLI / 兼容网关 | 完整折叠展示 `reasoning_content` 思考链与实际响应模型徽章 |
+| **豆包（Doubao）** | 火山方舟 Seed 2.1 / 2.0 中文创作与快速应答 | 火山方舟官方接入点（`ep-...`）/ 兼容网关（自动同步 `/models` 列表） | 独立模型切换与自定义 Base URL 实测 |
 
 ### 2. 多账号池、WSL 2 原生隔离与多维额度智能切换
 

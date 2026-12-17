@@ -16,7 +16,13 @@ from .paths import get_default_workspace_dir
 
 from .attachments import format_attachments_for_prompt, read_image_base64
 from .codex_adapter import ApprovalCallback, _get_windows_proxy_env
-from .wsl_agy import WslAgyManager, win_to_wsl_path, wsl_to_win_path
+from .wsl_agy import (
+    WslAgyManager,
+    decode_wsl_bytes,
+    detect_windows_proxy_host_port,
+    win_to_wsl_path,
+    wsl_to_win_path,
+)
 
 
 def find_agy_exe() -> str | None:
@@ -64,6 +70,24 @@ class AntigravityAdapter:
         self._profile_env: dict[str, str] = {}
         self._wsl_user: str | None = None
         self._wsl_mgr: WslAgyManager | None = None
+        self._started_with_proxy: bool = False
+        self._stderr_tail: list[str] = []
+
+    def is_ready(self) -> bool:
+        return bool(
+            self._proc is not None
+            and self._proc.returncode is None
+            and self._initialized
+            and self._meta_loaded
+            and self._cached_models
+        )
+
+    @staticmethod
+    def _format_error(exc: BaseException) -> str:
+        if isinstance(exc, asyncio.TimeoutError):
+            return "连接 Antigravity 引擎超时（请检查 WSL 2 沙盒或代理网络）"
+        msg = str(exc).strip()
+        return msg or f"引擎异常 ({type(exc).__name__})"
 
     def set_wsl_manager(self, mgr: WslAgyManager) -> None:
         self._wsl_mgr = mgr
@@ -130,22 +154,38 @@ class AntigravityAdapter:
                 and self._proc.returncode is None
                 and self._initialized
             ):
+                if self._wsl_user and self._wsl_mgr:
+                    has_win_proxy = bool(detect_windows_proxy_host_port())
+                    if has_win_proxy:
+                        if not self._started_with_proxy:
+                            await self._start_unlocked()
+                            return
+                        if not self._wsl_mgr.proxy_bridge.is_running():
+                            ok = await self._wsl_mgr.proxy_bridge.ensure_running()
+                            if not ok:
+                                await self._start_unlocked()
+                                return
                 return
             await self._start_unlocked()
 
     async def _start_unlocked(self) -> None:
         await self.stop()
+        self._stderr_tail.clear()
+        self._started_with_proxy = False
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         if self._wsl_user:
             if not self._wsl_mgr:
                 raise RuntimeError("WSL 2 隔离管理器未初始化")
             cmd = await self._wsl_mgr.build_agy_cmd(self._wsl_user, ["acp", "--stdio"])
+            self._started_with_proxy = any("HTTPS_PROXY=" in a for a in cmd)
             self._agy_exe = f"wsl:{self._wsl_user}:/usr/local/bin/agy"
+            wsl_env = {**os.environ, "WSL_UTF8": "1"}
             self._proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=wsl_env,
                 creationflags=creationflags,
                 limit=16 * 1024 * 1024,
             )
@@ -170,18 +210,22 @@ class AntigravityAdapter:
             )
         self._reader_task = asyncio.create_task(self._read_loop())
         self._stderr_task = asyncio.create_task(self._stderr_loop())
-        self._init_result = await self.rpc(
-            "initialize",
-            {
-                "protocolVersion": 1,
-                "clientCapabilities": {
-                    "fs": {"readTextFile": True, "writeTextFile": True},
-                    "terminal": True,
+        try:
+            self._init_result = await self.rpc(
+                "initialize",
+                {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {
+                        "fs": {"readTextFile": True, "writeTextFile": True},
+                        "terminal": True,
+                    },
+                    "clientInfo": {"name": "dual-agent-desk", "version": "0.1.0"},
                 },
-                "clientInfo": {"name": "dual-agent-desk", "version": "0.1.0"},
-            },
-            timeout=25.0,
-        )
+                timeout=40.0 if self._wsl_user else 25.0,
+            )
+        except BaseException:
+            await self.stop()
+            raise
         self._initialized = True
 
     async def stop(self) -> None:
@@ -254,22 +298,38 @@ class AntigravityAdapter:
         return resp.get("result") or {}
 
     async def _stderr_loop(self) -> None:
-        if not self._proc or not self._proc.stderr:
+        proc = self._proc
+        if not proc or not proc.stderr:
             return
         try:
             while True:
-                line = await self._proc.stderr.readline()
+                line = await proc.stderr.readline()
                 if not line:
                     break
+                txt = (
+                    decode_wsl_bytes(line)
+                    if self._wsl_user
+                    else line.decode("utf-8", errors="replace").strip()
+                )
+                if not txt:
+                    continue
+                low = txt.lower()
+                if "localhost" in low and "wsl" in low and ("nat" in low or "mirror" in low or "镜像" in txt):
+                    continue
+                self._stderr_tail.append(txt[:240])
+                if len(self._stderr_tail) > 10:
+                    del self._stderr_tail[:-10]
         except asyncio.CancelledError:
             pass
 
     async def _read_loop(self) -> None:
-        if not self._proc or not self._proc.stdout:
+        proc = self._proc
+        if not proc or not proc.stdout:
             return
+        cancelled = False
         try:
             while True:
-                raw = await self._proc.stdout.readline()
+                raw = await proc.stdout.readline()
                 if not raw:
                     break
                 text = raw.decode("utf-8", errors="replace").strip()
@@ -288,7 +348,15 @@ class AntigravityAdapter:
                 elif "method" in msg:
                     asyncio.create_task(self._handle_notification(msg))
         except asyncio.CancelledError:
-            pass
+            cancelled = True
+        finally:
+            if not cancelled and self._proc is proc:
+                self._initialized = False
+                tail = " | ".join(self._stderr_tail[-3:]).strip()
+                err_msg = f"Antigravity ACP 进程意外退出（{tail}）" if tail else "Antigravity ACP 进程意外退出"
+                for fut in list(self._pending.values()):
+                    if not fut.done():
+                        fut.set_exception(RuntimeError(err_msg))
 
     async def _handle_server_request(self, msg: dict[str, Any]) -> None:
         req_id = msg["id"]
@@ -545,122 +613,146 @@ class AntigravityAdapter:
             return ""
 
     async def get_status(self, force_refresh: bool = False) -> dict[str, Any]:
-        try:
-            await self.ensure_started()
-            if force_refresh or not self._meta_loaded or not self._cached_models:
-                # Probe a single temporary session to fetch live configOptions/models/modes, then close it
-                probe_cwd = str(get_default_workspace_dir())
-                if self._wsl_user:
-                    probe_cwd = win_to_wsl_path(probe_cwd)
-                res = await self.rpc("session/new", {"cwd": probe_cwd, "mcpServers": []}, timeout=25.0)
-                probe_sid = res.get("sessionId")
-                cfg_opts = res.get("configOptions") or []
-                model_list: list[dict[str, Any]] = []
-                effort_opts: list[dict[str, str]] = []
-                for opt in cfg_opts:
-                    if opt.get("id") == "model":
-                        for o in opt.get("options") or []:
-                            model_list.append(
-                                {
-                                    "id": o.get("value"),
-                                    "name": o.get("name") or o.get("value"),
-                                }
-                            )
-                    elif opt.get("id") == "thought_level":
-                        for o in opt.get("options") or []:
-                            effort_opts.append(
-                                {
-                                    "value": o.get("value"),
-                                    "label": o.get("name") or o.get("value"),
-                                }
-                            )
-                if not model_list:
-                    seen: set[str] = set()
-                    for m in (res.get("models") or {}).get("availableModels") or []:
-                        mid = m.get("modelId") or ""
-                        base = mid
-                        for suf in ("-xhigh", "-high", "-medium", "-low"):
-                            if base.endswith(suf):
-                                base = base[: -len(suf)]
-                                break
-                        if base and base not in seen:
-                            seen.add(base)
-                            model_list.append({"id": base, "name": m.get("name") or base})
-                if model_list:
-                    self._cached_models = model_list
-                    self._meta_loaded = True
-                if effort_opts:
-                    self._cached_efforts = effort_opts
-                if probe_sid:
-                    try:
-                        await self.rpc("session/close", {"sessionId": probe_sid}, timeout=5.0)
-                    except Exception:
-                        pass
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                await self.ensure_started()
+                if force_refresh or not self._meta_loaded or not self._cached_models:
+                    # Probe a single temporary session to fetch live configOptions/models/modes, then close it
+                    probe_cwd = str(get_default_workspace_dir())
+                    if self._wsl_user:
+                        probe_cwd = win_to_wsl_path(probe_cwd)
+                    res = await self.rpc(
+                        "session/new",
+                        {"cwd": probe_cwd, "mcpServers": []},
+                        timeout=35.0 if self._wsl_user else 25.0,
+                    )
+                    probe_sid = res.get("sessionId")
+                    cfg_opts = res.get("configOptions") or []
+                    model_list: list[dict[str, Any]] = []
+                    effort_opts: list[dict[str, str]] = []
+                    for opt in cfg_opts:
+                        if opt.get("id") == "model":
+                            for o in opt.get("options") or []:
+                                model_list.append(
+                                    {
+                                        "id": o.get("value"),
+                                        "name": o.get("name") or o.get("value"),
+                                    }
+                                )
+                        elif opt.get("id") == "thought_level":
+                            for o in opt.get("options") or []:
+                                effort_opts.append(
+                                    {
+                                        "value": o.get("value"),
+                                        "label": o.get("name") or o.get("value"),
+                                    }
+                                )
+                    if not model_list:
+                        seen: set[str] = set()
+                        for m in (res.get("models") or {}).get("availableModels") or []:
+                            mid = m.get("modelId") or ""
+                            base = mid
+                            for suf in ("-xhigh", "-high", "-medium", "-low"):
+                                if base.endswith(suf):
+                                    base = base[: -len(suf)]
+                                    break
+                            if base and base not in seen:
+                                seen.add(base)
+                                model_list.append({"id": base, "name": m.get("name") or base})
+                    if model_list:
+                        self._cached_models = model_list
+                        self._meta_loaded = True
+                    if effort_opts:
+                        self._cached_efforts = effort_opts
+                    if probe_sid:
+                        try:
+                            await self.rpc("session/close", {"sessionId": probe_sid}, timeout=5.0)
+                        except Exception:
+                            pass
 
-            now = time.time()
-            if force_refresh or (now - self._cli_cache_ts) > 60.0:
-                usage_txt, plugins_txt, mcp_txt = await asyncio.gather(
-                    self._run_agy_cli("usage", timeout=10.0),
-                    self._run_agy_cli("plugins", "list", timeout=8.0),
-                    self._run_agy_cli("mcp", "list", timeout=8.0),
-                )
-                usage_rows = []
-                for line in usage_txt.splitlines():
-                    parts = [p.strip() for p in line.split("\t") if p.strip()]
-                    if len(parts) >= 3:
-                        usage_rows.append({"group": parts[0], "window": parts[1], "remaining": parts[2]})
-                self._cached_usage = usage_rows
-                self._cached_plugins = [
-                    line.lstrip("- ").strip()
-                    for line in plugins_txt.splitlines()
-                    if line.strip().startswith("- ")
-                ]
-                self._cached_mcp = mcp_txt
-                self._cli_cache_ts = now
+                now = time.time()
+                if force_refresh or (now - self._cli_cache_ts) > 60.0:
+                    cli_results = await asyncio.gather(
+                        self._run_agy_cli("usage", timeout=10.0),
+                        self._run_agy_cli("plugins", "list", timeout=8.0),
+                        self._run_agy_cli("mcp", "list", timeout=8.0),
+                        return_exceptions=True,
+                    )
+                    usage_txt = cli_results[0] if isinstance(cli_results[0], str) else ""
+                    plugins_txt = cli_results[1] if isinstance(cli_results[1], str) else ""
+                    mcp_txt = cli_results[2] if isinstance(cli_results[2], str) else ""
+                    usage_rows = []
+                    for line in usage_txt.splitlines():
+                        parts = [p.strip() for p in line.split("\t") if p.strip()]
+                        if len(parts) >= 3:
+                            usage_rows.append({"group": parts[0], "window": parts[1], "remaining": parts[2]})
+                    if usage_rows or not self._cached_usage:
+                        self._cached_usage = usage_rows
+                    if plugins_txt or not self._cached_plugins:
+                        self._cached_plugins = [
+                            line.lstrip("- ").strip()
+                            for line in plugins_txt.splitlines()
+                            if line.strip().startswith("- ")
+                        ]
+                    if mcp_txt or not self._cached_mcp:
+                        self._cached_mcp = mcp_txt
+                    self._cli_cache_ts = now
 
-            usage_rows = self._cached_usage
-            plugins = self._cached_plugins
-            mcp_txt = self._cached_mcp
+                usage_rows = self._cached_usage
+                plugins = self._cached_plugins
+                mcp_txt = self._cached_mcp
 
-            logged_in = bool(self._cached_models)
-            win_cli = find_agy_exe()
-            return {
-                "engine": "antigravity",
-                "ready": True,
-                "exe": self._agy_exe,
-                "cli_found": bool(win_cli),
-                "cli_exe": win_cli or "",
-                "profile_id": self._profile_id,
-                "auth_mode": "google_oauth" if logged_in else "logged_out",
-                "auth_methods": self._init_result.get("authMethods") or [],
-                "models": self._cached_models,
-                "efforts": self._cached_efforts,
-                "default_model": "gemini-4-neon",
-                "default_effort": "high",
-                "mode_options": [
-                    {"value": "plan", "label": "规划只读 (Plan)"},
-                    {"value": "default", "label": "询问确认 (Default)"},
-                    {"value": "accept-edits", "label": "自动编辑 (Accept Edits)"},
-                    {"value": "full-auto", "label": "完全批准 (Skip Permissions)"},
-                ],
-                "usage": usage_rows,
-                "plugins": plugins,
-                "mcp_summary": mcp_txt,
-                "error": None,
-            }
-        except Exception as exc:
-            win_cli = find_agy_exe()
-            return {
-                "engine": "antigravity",
-                "ready": False,
-                "exe": self._agy_exe,
-                "cli_found": bool(win_cli),
-                "cli_exe": win_cli or "",
-                "auth_mode": "error",
-                "models": self._cached_models,
-                "efforts": self._cached_efforts,
-                "error": str(exc),
-            }
+                logged_in = bool(self._cached_models)
+                win_cli = find_agy_exe()
+                return {
+                    "engine": "antigravity",
+                    "ready": True,
+                    "starting": False,
+                    "is_wsl": bool(self._wsl_user),
+                    "exe": self._agy_exe,
+                    "cli_found": bool(win_cli or self._wsl_user),
+                    "cli_exe": win_cli or "",
+                    "profile_id": self._profile_id,
+                    "auth_mode": "google_oauth" if logged_in else "logged_out",
+                    "auth_methods": self._init_result.get("authMethods") or [],
+                    "models": self._cached_models,
+                    "efforts": self._cached_efforts,
+                    "default_model": "gemini-4-neon",
+                    "default_effort": "high",
+                    "mode_options": [
+                        {"value": "plan", "label": "规划只读 (Plan)"},
+                        {"value": "default", "label": "询问确认 (Default)"},
+                        {"value": "accept-edits", "label": "自动编辑 (Accept Edits)"},
+                        {"value": "full-auto", "label": "完全批准 (Skip Permissions)"},
+                    ],
+                    "usage": usage_rows,
+                    "plugins": plugins,
+                    "mcp_summary": mcp_txt,
+                    "error": None,
+                }
+            except Exception as exc:
+                last_exc = exc
+                if attempt == 0:
+                    await self.stop()
+                    await asyncio.sleep(0.4)
+                    continue
+                break
+
+        win_cli = find_agy_exe()
+        return {
+            "engine": "antigravity",
+            "ready": False,
+            "starting": False,
+            "is_wsl": bool(self._wsl_user),
+            "exe": self._agy_exe,
+            "cli_found": bool(win_cli or self._wsl_user),
+            "cli_exe": win_cli or "",
+            "auth_mode": "error",
+            "models": self._cached_models,
+            "efforts": self._cached_efforts,
+            "error": self._format_error(last_exc) if last_exc is not None else "引擎暂未就绪",
+        }
 
     async def start_google_login(self) -> dict[str, Any]:
         """Launch official interactive `agy login` Google OAuth browser flow."""

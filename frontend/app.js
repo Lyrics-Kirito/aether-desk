@@ -61,7 +61,7 @@ const AGENT_REGISTRY = [
   {
     id: "deepseek",
     name: "DeepSeek Harness",
-    desc: "深度推理 R1/V3 · 官方 API / 本地 CLI / 兼容网关",
+    desc: "DeepSeek V4 Pro / Flash · 自动同步官方 API 与兼容网关模型",
     icon: SVG.deepseek,
     cls: "deepseek",
     builtin: false,
@@ -69,7 +69,7 @@ const AGENT_REGISTRY = [
   {
     id: "doubao",
     name: "豆包",
-    desc: "火山方舟 Seed/Pro · 官方接入点 / 兼容网关",
+    desc: "火山方舟 Seed 2.1 / 接入点 · 自动同步官方与兼容网关模型",
     icon: SVG.doubao,
     cls: "doubao",
     builtin: false,
@@ -120,6 +120,9 @@ const state = {
   accountPools: { antigravity: null, codex: null, claude: null, muse: null, deepseek: null, doubao: null },
   cliInstallers: { antigravity: null, codex: null, claude: null, muse: null },
   engineModalOpen: null,
+  enginesInitialized: false,
+  enginesRefreshing: false,
+  refreshHintTimer: null,
   wslStatus: null,
   wslPendingLogins: {},
   voiceConfig: { neural_voices: [], default_voices: {}, realtime: null },
@@ -135,6 +138,8 @@ const state = {
   },
   pendingAttachments: [],
   pendingReply: null,
+  crossReviewMode: false,
+  crossReviewTargets: new Set(),
   relayDragIndex: -1,
   pendingApprovals: [],
   busyEngines: [],
@@ -466,7 +471,7 @@ function handleWsEvent(evt) {
       triggerDesktopNotify(evt);
       break;
     case "engine_auth_updated":
-      loadEngines(true);
+      loadEngines(evt.force !== false);
       break;
     case "account_pool_updated":
       if (evt.engine && evt.pool) {
@@ -540,12 +545,95 @@ function handleWsEvent(evt) {
 
 // ---------- Engines ----------
 
-async function loadEngines(force = false) {
+function setEnginesRefreshUi(mode, text = "") {
+  const btn = $("btn-refresh-engines");
+  const hint = $("engines-refresh-hint");
+  if (state.refreshHintTimer) {
+    clearTimeout(state.refreshHintTimer);
+    state.refreshHintTimer = null;
+  }
+  if (mode === "loading") {
+    if (btn) {
+      btn.classList.add("refreshing");
+      btn.setAttribute("aria-busy", "true");
+      btn.title = text ? `正在${text.replace(/…$/, "")}…` : "正在刷新全部伙伴状态与配额…";
+    }
+    if (hint) {
+      hint.textContent = text || "刷新中…";
+      hint.classList.remove("hidden", "done");
+    }
+  } else if (mode === "done") {
+    if (btn) {
+      btn.classList.remove("refreshing");
+      btn.removeAttribute("aria-busy");
+      btn.title = "刷新全部伙伴状态与配额";
+    }
+    if (hint) {
+      hint.textContent = text || "已更新";
+      hint.classList.remove("hidden");
+      hint.classList.add("done");
+      state.refreshHintTimer = setTimeout(() => {
+        if (!state.enginesRefreshing && !state.engines.antigravity?.starting) {
+          hint.classList.add("hidden");
+          hint.classList.remove("done");
+        }
+      }, 2200);
+    }
+  } else {
+    if (btn) {
+      btn.classList.remove("refreshing");
+      btn.removeAttribute("aria-busy");
+      btn.title = "刷新全部伙伴状态与配额";
+    }
+    if (hint) {
+      hint.classList.add("hidden");
+      hint.classList.remove("done");
+    }
+  }
+}
+
+function markAllEnginePillsDetecting() {
+  const pairs = [
+    ["codex", "status-codex", "meta-codex"],
+    ["antigravity", "status-agy", "meta-agy"],
+    ["claude", "status-claude", "meta-claude"],
+    ["muse", "status-muse", "meta-muse"],
+    ["deepseek", "status-deepseek", "meta-deepseek"],
+    ["doubao", "status-doubao", "meta-doubao"],
+  ];
+  for (const [id, pillId, metaId] of pairs) {
+    if (_formatCliRunningTag(id)) continue;
+    const pill = $(pillId);
+    const meta = $(metaId);
+    if (pill) {
+      pill.textContent = "…";
+      pill.className = "dot-pill loading";
+    }
+    if (meta && (!state.engines[id] || !state.engines[id].ready)) {
+      meta.textContent = "检测中…";
+    }
+  }
+}
+
+async function loadEngines(force = false, opts = {}) {
+  const manual = !!opts.manual;
+  if (manual && state.enginesRefreshing) {
+    showToast("正在刷新全部伙伴状态，请稍候…", 1800);
+    return;
+  }
+  if (manual) {
+    state.enginesRefreshing = true;
+    setEnginesRefreshUi("loading", "刷新中…");
+    markAllEnginePillsDetecting();
+  } else if (!state.enginesInitialized && !state.enginesRefreshing) {
+    setEnginesRefreshUi("loading", "检测中…");
+  }
   try {
     const [data, vcfg] = await Promise.all([
       api(force ? "/api/engines/status?refresh=true" : "/api/engines/status"),
       api("/api/voice/config").catch(() => null),
     ]);
+    state.enginesInitialized = true;
     state.engines.codex = data.codex;
     state.engines.antigravity = data.antigravity;
     state.engines.claude = data.claude || null;
@@ -571,6 +659,7 @@ async function loadEngines(force = false) {
       state.voiceConfig = vcfg;
       populateLiveVoiceSelectors();
     }
+    if (manual) state.enginesRefreshing = false;
     renderEngineCards();
     if (state.engineModalOpen && ["antigravity", "codex", "claude", "muse"].includes(state.engineModalOpen)) {
       const ist = state.cliInstallers[state.engineModalOpen];
@@ -581,8 +670,28 @@ async function loadEngines(force = false) {
     syncBottomControls();
     renderPluginsPane();
     renderApprovals();
+    if (manual) {
+      const onlineCnt = ["codex", "antigravity", "claude", "muse", "deepseek", "doubao"]
+        .filter((id) => state.engines[id]?.ready).length;
+      setEnginesRefreshUi("done", "已更新");
+      showToast(`已刷新全部伙伴状态（在线 ${onlineCnt} / 6）`, 2400);
+    } else if (!state.enginesRefreshing) {
+      if (state.engines.antigravity?.starting) {
+        setEnginesRefreshUi("loading", "连接中…");
+      } else {
+        setEnginesRefreshUi("idle");
+      }
+    }
   } catch (e) {
     console.error("loadEngines failed:", e);
+    if (manual) {
+      state.enginesRefreshing = false;
+      renderEngineCards();
+      setEnginesRefreshUi("idle");
+      showToast("刷新伙伴状态失败，请稍后重试", 3200);
+    } else if (!state.enginesRefreshing) {
+      setEnginesRefreshUi("idle");
+    }
   }
 }
 
@@ -599,6 +708,7 @@ function _formatCliRunningTag(engine) {
 }
 
 function renderEngineCards() {
+  if (state.enginesRefreshing) return;
   const c = state.engines.codex;
   const cPool = state.accountPools.codex;
   const cInst = _formatCliRunningTag("codex");
@@ -628,6 +738,10 @@ function renderEngineCards() {
       pill.textContent = aInst.pill;
       pill.className = "dot-pill warn";
       $("meta-agy").textContent = aInst.meta;
+    } else if (a.starting) {
+      pill.textContent = "…";
+      pill.className = "dot-pill loading";
+      $("meta-agy").textContent = a.is_wsl ? "正在唤醒 WSL 2 沙盒…" : "连接中…";
     } else {
       pill.textContent = a.ready ? (a.auth_mode === "google_oauth" ? "已登" : "未登") : "离线";
       pill.className = `dot-pill ${a.ready ? (a.auth_mode === "google_oauth" ? "ok" : "warn") : "err"}`;
@@ -894,6 +1008,7 @@ async function selectRoom(roomId, fromHistory = false) {
   closeHeaderMenus();
   hideSelectionToolbar();
   state.pendingReply = null;
+  setCrossReviewMode(false, { focus: false });
   renderPendingReply();
   renderRoomList();
   renderRoomHeader();
@@ -1041,6 +1156,11 @@ function renderRoomHeader() {
   const shareVal = ["facts", "digest", "off"].includes(r.thought_share) ? r.thought_share : "facts";
   renderHeaderModeControls(isGroup, modeVal, shareVal);
   $("btn-cross-review").classList.toggle("hidden", !isGroup);
+  if (!isGroup && state.crossReviewMode) {
+    setCrossReviewMode(false, { focus: false });
+  } else if (state.crossReviewMode) {
+    renderCrossReviewBar();
+  }
   renderRelayOrderBar();
   renderRoutingPreview();
 }
@@ -1110,8 +1230,130 @@ function parseDraftMentions(text, members) {
   return members.filter((m) => DRAFT_MENTION_PATTERNS[m] && DRAFT_MENTION_PATTERNS[m].test(s));
 }
 
+const DEFAULT_COMPOSER_PLACEHOLDER = "发消息给星屿… 输入 @ 可指定伙伴或引用工作区文件，支持拖拽与 Ctrl+V 贴图";
+const CROSS_REVIEW_PLACEHOLDER = "请输入要交叉评审的目标、范围或关注重点（也可拖拽文件或引用历史消息），按 Enter 发起同步只读盲评…";
+const CROSS_REVIEW_STARTERS = [
+  { label: "审查最新代码改动", text: "请严格审查当前工作区最新的代码改动，重点排查逻辑缺陷、边界条件与潜在回归。" },
+  { label: "审查上一轮方案与结论", text: "请独立审查上一轮讨论中给出的方案与结论，找出遗漏前提、推理漏洞或更优替代思路。" },
+  { label: "排查性能与并发隐患", text: "请重点排查核心链路的性能瓶颈、并发竞态与异常处理隐患，并给出可落地的改进建议。" },
+];
+
+function setCrossReviewMode(enabled, { focus = true } = {}) {
+  const r = state.activeRoom;
+  const canEnable = Boolean(enabled && r && Array.isArray(r.members) && r.members.length > 1);
+  state.crossReviewMode = canEnable;
+  if (canEnable) {
+    state.crossReviewTargets = new Set(r.members);
+  } else {
+    state.crossReviewTargets.clear();
+  }
+  const btn = $("btn-cross-review");
+  if (btn) {
+    btn.classList.toggle("cross-review-on", canEnable);
+    btn.setAttribute("aria-pressed", canEnable ? "true" : "false");
+    btn.title = canEnable
+      ? "当前处于交叉评审模式（点击退出，或按 Esc 退出）"
+      : "进入 / 退出交叉评审模式：输入评审目标与关注点后，由所选伙伴同步以只读权限独立盲评";
+  }
+  const card = $("composer-card");
+  if (card) card.classList.toggle("cross-review-active", canEnable);
+  const inp = $("composer-input");
+  if (inp) {
+    inp.placeholder = canEnable ? CROSS_REVIEW_PLACEHOLDER : DEFAULT_COMPOSER_PLACEHOLDER;
+    if (canEnable && focus) inp.focus();
+  }
+  renderCrossReviewBar();
+  updateComposerActionBtn();
+  renderRoutingPreview();
+}
+
+function renderCrossReviewBar() {
+  const bar = $("cross-review-bar");
+  if (!bar) return;
+  const r = state.activeRoom;
+  if (!state.crossReviewMode || !r || r.members.length <= 1) {
+    bar.classList.add("hidden");
+    bar.innerHTML = "";
+    return;
+  }
+  const mems = r.members;
+  for (const id of [...state.crossReviewTargets]) {
+    if (!mems.includes(id)) state.crossReviewTargets.delete(id);
+  }
+  if (state.crossReviewTargets.size === 0) {
+    for (const id of mems) state.crossReviewTargets.add(id);
+  }
+  const selCnt = state.crossReviewTargets.size;
+  const peersHtml = mems.map((id) => {
+    const am = agentMeta(id);
+    const on = state.crossReviewTargets.has(id);
+    return `<button type="button" class="cr-peer-chip ${on ? "selected" : ""}" data-cr-peer="${escapeHtml(id)}" title="${on ? `点击取消让 ${escapeHtml(am.name)} 参与本次评审` : `点击加入 ${escapeHtml(am.name)} 参与本次评审`}"><span class="cr-peer-check">${on ? "✓" : "○"}</span><span>${escapeHtml(am.name)}</span></button>`;
+  }).join("");
+  const allBtn = selCnt < mems.length
+    ? `<button type="button" class="cr-select-all" id="btn-cr-select-all">全选</button>`
+    : "";
+  const startersHtml = CROSS_REVIEW_STARTERS.map((s, idx) =>
+    `<button type="button" class="cr-quick-chip" data-cr-starter="${idx}" title="点击填入输入框，可修改后再发送">${escapeHtml(s.label)}</button>`
+  ).join("");
+
+  bar.classList.remove("hidden");
+  bar.innerHTML = `
+    <div class="cr-bar-head">
+      <div class="cr-bar-title-wrap">
+        <span class="cr-badge">交叉评审模式 · 只读盲评</span>
+        <span class="cr-desc">请先描述要评审的目标与关注点，发送后所选伙伴同步独立盲评（屏蔽彼此思绪、严禁改文件），发完自动退出</span>
+      </div>
+      <button type="button" id="btn-exit-cross-review" class="cr-exit-btn" title="退出交叉评审模式 (Esc)">退出评审 ×</button>
+    </div>
+    <div class="cr-bar-row">
+      <span class="cr-row-label">参评伙伴（${selCnt}/${mems.length}）：</span>
+      ${peersHtml}
+      ${allBtn}
+    </div>
+    <div class="cr-bar-row">
+      <span class="cr-row-label">快速填入：</span>
+      ${startersHtml}
+    </div>
+  `;
+
+  $("btn-exit-cross-review")?.addEventListener("click", () => setCrossReviewMode(false, { focus: false }));
+  $("btn-cr-select-all")?.addEventListener("click", () => {
+    for (const id of mems) state.crossReviewTargets.add(id);
+    renderCrossReviewBar();
+    $("composer-input")?.focus();
+  });
+  bar.querySelectorAll("[data-cr-peer]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.crPeer;
+      if (state.crossReviewTargets.has(id)) {
+        if (state.crossReviewTargets.size <= 1) {
+          showToast("至少需要保留 1 位参评伙伴", 2000);
+          return;
+        }
+        state.crossReviewTargets.delete(id);
+      } else {
+        state.crossReviewTargets.add(id);
+      }
+      renderCrossReviewBar();
+      $("composer-input")?.focus();
+    });
+  });
+  bar.querySelectorAll("[data-cr-starter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const s = CROSS_REVIEW_STARTERS[Number(btn.dataset.crStarter)];
+      if (!s) return;
+      const inp = $("composer-input");
+      if (!inp) return;
+      inp.value = s.text;
+      autoGrowInput();
+      inp.focus();
+      inp.setSelectionRange(inp.value.length, inp.value.length);
+    });
+  });
+}
+
 function isStopActionMode() {
-  const hasDraft = Boolean(($("composer-input")?.value || "").trim() || state.pendingAttachments.length);
+  const hasDraft = Boolean(($("composer-input")?.value || "").trim() || state.pendingAttachments.length || (state.crossReviewMode && state.pendingReply));
   return (state.busyEngines || []).length > 0 && !hasDraft;
 }
 
@@ -1120,15 +1362,21 @@ function updateComposerActionBtn() {
   if (!btn) return;
   const stopMode = isStopActionMode();
   btn.classList.toggle("stop", stopMode);
+  btn.classList.toggle("cross-review", !stopMode && state.crossReviewMode);
   btn.innerHTML = stopMode ? SVG.stop : SVG.send;
   btn.title = stopMode
     ? "中止全部正在运行的伙伴（输入文字将自动切换为发送）"
-    : "发送 (Enter)";
+    : (state.crossReviewMode ? "发起交叉评审 (Enter)" : "发送 (Enter)");
 }
 
 function renderRoutingPreview() {
   const bar = $("routing-preview-bar");
   if (!bar) return;
+  if (state.crossReviewMode) {
+    bar.classList.add("hidden");
+    bar.innerHTML = "";
+    return;
+  }
   const r = state.activeRoom;
   const busySet = new Set(state.busyEngines || []);
   // Prune any extra queued toggles that are no longer busy
@@ -1709,9 +1957,21 @@ function buildMessageEl(m) {
 
   if (isUser) {
     const liveTag = m.meta?.live ? `<span class="msg-badge" style="margin-right:6px">语音</span>` : "";
-    const tEngs = m.meta?.is_targeted && Array.isArray(m.meta?.target_engines) ? m.meta.target_engines : [];
+    const isCrossReview = Boolean(m.meta?.cross_review);
+    const revEngs = isCrossReview && Array.isArray(m.meta?.review_targets) ? m.meta.review_targets : [];
+    const tEngs = !isCrossReview && m.meta?.is_targeted && Array.isArray(m.meta?.target_engines) ? m.meta.target_engines : [];
     let targetRowHtml = "";
-    if (tEngs.length) {
+    if (isCrossReview) {
+      const chips = revEngs.map((id) => {
+        const am = agentMeta(id);
+        return `<span class="msg-target-chip chip-${am.cls}">${escapeHtml(am.name)}</span>`;
+      }).join("");
+      targetRowHtml = `
+        <div class="msg-review-row" title="由标注的伙伴同步以只读权限独立盲评（自动屏蔽彼此思绪摘要）">
+          <span class="msg-review-badge">交叉评审 · 只读盲评</span>
+          ${chips}
+        </div>`;
+    } else if (tEngs.length) {
       const chips = tEngs.map((id) => {
         const am = agentMeta(id);
         return `<span class="msg-target-chip chip-${am.cls}">${escapeHtml(am.name)}</span>`;
@@ -1834,6 +2094,7 @@ function setPendingReply(m, opts = {}) {
 function clearPendingReply() {
   if (!state.pendingReply) return;
   state.pendingReply = null;
+  setCrossReviewMode(false, { focus: false });
   renderPendingReply();
 }
 
@@ -2747,10 +3008,11 @@ function openCreateRoomModal(mode) {
     const cardsHtml = AGENT_REGISTRY.map((ag) => {
       const stObj = state.engines[ag.id];
       const isReady = !!stObj?.ready;
+      const isStarting = !!stObj?.starting || (!state.enginesInitialized && !stObj);
       const isSel = isReady && selected.has(ag.id);
-      const badge = isReady ? "在线" : "未登录";
+      const badge = isReady ? "在线" : (isStarting ? "连接中…" : "未登录");
       return `
-        <div class="agent-pick-card ${isGroup ? "multi" : "single"} ${isSel ? "selected" : ""} ${!isReady ? "disabled" : ""}" data-agent-pick="${ag.id}" title="${isReady ? (isSel ? "点击取消选择" : "点击选择该伙伴") : "该伙伴尚未登录，请先点击右侧「去登录」"}">
+        <div class="agent-pick-card ${isGroup ? "multi" : "single"} ${isSel ? "selected" : ""} ${!isReady ? "disabled" : ""}" data-agent-pick="${ag.id}" title="${isReady ? (isSel ? "点击取消选择" : "点击选择该伙伴") : (isStarting ? "正在连接检测该伙伴，请稍候…" : "该伙伴尚未登录，请先点击右侧「去登录」")}">
           <span class="agent-pick-check">${isSel ? "✓" : ""}</span>
           <span class="engine-emblem ${ag.cls}">${ag.icon}</span>
           <div style="flex:1;min-width:0">
@@ -2759,7 +3021,9 @@ function openCreateRoomModal(mode) {
           </div>
           ${isReady
             ? `<span class="dot-pill ok">${badge}</span>`
-            : `<button class="subtle-pill" type="button" data-goto-login="${ag.id}">去登录</button>`}
+            : (isStarting
+                ? `<span class="dot-pill loading">连接中…</span>`
+                : `<button class="subtle-pill" type="button" data-goto-login="${ag.id}">去登录</button>`)}
         </div>`;
     }).join("");
 
@@ -3575,7 +3839,7 @@ function renderAccountPoolSlot(engine) {
                 <input class="auth-input" type="password" data-key-input="${escapeHtml(p.id)}" placeholder="${p.has_api_key ? "留空保持原密钥，或粘贴新 API Key" : escapeHtml(meta.apiPlaceholder)}" />
               </div>
               <div class="acc-gw-row">
-                <input class="auth-input" type="text" value="${escapeHtml(p.api_model || "")}" data-api-model="${escapeHtml(p.id)}" placeholder="${engine === "doubao" ? "模型或推理接入点 ID（如 ep-... 或 doubao-seed-1-6-thinking）" : "默认模型 ID（留空沿用当前所选模型）"}" />
+                <input class="auth-input" type="text" value="${escapeHtml(p.api_model || "")}" data-api-model="${escapeHtml(p.id)}" placeholder="${engine === "doubao" ? "模型或推理接入点 ID（如 ep-... 或 doubao-seed-2.1-pro）" : "默认模型 ID（留空自动同步接口最新模型）"}" />
                 <select class="header-select" data-api-proto="${escapeHtml(p.id)}" title="API 协议">
                   <option value="openai" ${apiProto === "openai" ? "selected" : ""}>OpenAI 兼容</option>
                   <option value="anthropic" ${apiProto === "anthropic" ? "selected" : ""}>Anthropic 协议</option>
@@ -4596,8 +4860,54 @@ function autoGrowInput() {
 async function sendCurrentMessage() {
   const input = $("composer-input");
   const content = input.value.trim();
-  if (!content && !state.pendingAttachments.length) return;
   if (!state.activeRoomId) return;
+  if (state.crossReviewMode) {
+    if (!content && !state.pendingAttachments.length && !state.pendingReply) {
+      showToast("请先描述需要交叉评审的内容或重点（也可拖拽文件或引用历史消息）", 2800);
+      input.focus();
+      return;
+    }
+    const r = state.activeRoom;
+    const revTargets = r ? r.members.filter((m) => state.crossReviewTargets.has(m)) : [];
+    if (!revTargets.length) {
+      showToast("请至少选择 1 位参评伙伴", 2200);
+      return;
+    }
+    const atts = [...state.pendingAttachments];
+    const replyPayload = state.pendingReply
+      ? {
+          msg_id: state.pendingReply.msg_id || "",
+          sender: state.pendingReply.sender || "",
+          sender_name: state.pendingReply.sender_name || "",
+          selected_text: state.pendingReply.selected_text || "",
+          from_thinking: !!state.pendingReply.from_thinking,
+          include_thinking: !!state.pendingReply.include_thinking,
+        }
+      : null;
+
+    input.value = "";
+    autoGrowInput();
+    state.pendingAttachments = [];
+    state.extraQueuedTargets.clear();
+    renderPendingAttachments();
+    clearPendingReply();
+    hideMentionPopup();
+    setCrossReviewMode(false, { focus: false });
+    scrollToBottom(true);
+    await api(`/api/rooms/${state.activeRoomId}/cross-review`, {
+      method: "POST",
+      body: JSON.stringify({
+        content,
+        attachments: atts,
+        targets: revTargets,
+        reply_to: replyPayload,
+      }),
+    });
+    scrollToBottom(true);
+    return;
+  }
+
+  if (!content && !state.pendingAttachments.length) return;
   const atts = [...state.pendingAttachments];
   const replyPayload = state.pendingReply
     ? {
@@ -4863,6 +5173,8 @@ function wireEvents() {
         hideMentionPopup();
       } else if (state.pendingReply) {
         clearPendingReply();
+      } else if (state.crossReviewMode) {
+        setCrossReviewMode(false, { focus: false });
       }
     } else if (e.code === "Space" && state.live.active && document.activeElement?.tagName !== "TEXTAREA" && document.activeElement?.tagName !== "INPUT") {
       e.preventDefault();
@@ -4872,7 +5184,7 @@ function wireEvents() {
 
   // Theme, Engines, Modals
   $("btn-theme").onclick = () => applyTheme(document.body.classList.contains("light") ? "dark" : "light");
-  $("btn-refresh-engines").onclick = () => loadEngines(true);
+  $("btn-refresh-engines").onclick = () => loadEngines(true, { manual: true });
   $("card-codex").onclick = () => openEngineModal("codex");
   $("card-agy").onclick = () => openEngineModal("antigravity");
   $("card-claude").onclick = () => openEngineModal("claude");
@@ -4981,7 +5293,8 @@ function wireEvents() {
     }
   });
   $("btn-cross-review").onclick = () => {
-    if (state.activeRoomId) api(`/api/rooms/${state.activeRoomId}/cross-review`, { method: "POST" });
+    if (!state.activeRoom || state.activeRoom.members.length <= 1) return;
+    setCrossReviewMode(!state.crossReviewMode);
   };
   $("btn-sound").onclick = () => {
     state.soundEnabled = !state.soundEnabled;
@@ -5085,6 +5398,8 @@ function wireEvents() {
         hideMentionPopup();
       } else if (state.pendingReply) {
         clearPendingReply();
+      } else if (state.crossReviewMode) {
+        setCrossReviewMode(false, { focus: false });
       }
     }
   });

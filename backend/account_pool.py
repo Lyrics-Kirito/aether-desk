@@ -1174,7 +1174,13 @@ class AccountPoolManager:
                     if save:
                         self._save_state()
                     return p
-                rc, out, err = await self.wsl_mgr.run_agy_cli(wsl_user, ["login", "--status"], timeout=14.0)
+                try:
+                    rc, out, err = await self.wsl_mgr.run_agy_cli(wsl_user, ["login", "--status"], timeout=18.0)
+                except Exception:
+                    return p
+                # Preserve previously known sign-in state on transient cold-start timeout
+                if rc == -1 and err == "timeout":
+                    return p
                 signed_in = rc == 0 and "signed in" in (out + " " + err).lower()
                 p["last_signed_in"] = signed_in
                 if signed_in:
@@ -1182,7 +1188,10 @@ class AccountPoolManager:
                     if m:
                         p["last_email"] = m.group(1).strip()
                     p["last_plan"] = "Google 官方账号 · WSL 2 独立隔离"
-                    rc_u, out_u, _ = await self.wsl_mgr.run_agy_cli(wsl_user, ["usage", "--json"], timeout=18.0)
+                    try:
+                        rc_u, out_u, _ = await self.wsl_mgr.run_agy_cli(wsl_user, ["usage", "--json"], timeout=18.0)
+                    except Exception:
+                        rc_u, out_u = -1, ""
                     if rc_u == 0 and out_u:
                         rows, gpcts, gbuckets, min_pct, short_pct, weekly_pct = self._parse_agy_usage(out_u)
                         p["last_usage"] = rows
@@ -1739,6 +1748,8 @@ class AccountPoolManager:
         await self.probe_profile(engine, profile_id, save=True)
         if self._state[engine]["active_id"] == profile_id:
             self._sync_adapter_profile_config(engine)
+            if engine in EXTRA_POOL_ENGINES and self.extra is not None:
+                await self.extra.refresh_remote_models_async(engine)
             await self.broadcast({"type": "engine_auth_updated", "engine": engine})
         await self._broadcast_pool(engine)
         return {"ok": True, "pool": self.get_pool_view(engine)}
@@ -1802,6 +1813,8 @@ class AccountPoolManager:
         await self.probe_profile(engine, profile_id, save=True)
         if self._state[engine]["active_id"] == profile_id:
             self._sync_adapter_profile_config(engine)
+            if engine in EXTRA_POOL_ENGINES and self.extra is not None:
+                await self.extra.refresh_remote_models_async(engine)
             await self.broadcast({"type": "engine_auth_updated", "engine": engine})
         await self._broadcast_pool(engine)
         return {"ok": True, "pool": self.get_pool_view(engine)}
@@ -2282,6 +2295,8 @@ class AccountPoolManager:
             # For Antigravity & Codex, only restart child process when target uses native/WSL/BYOK CLI.
             if engine in EXTRA_POOL_ENGINES:
                 self._sync_adapter_profile_config(engine)
+                if self.extra is not None:
+                    await self.extra.refresh_remote_models_async(engine)
             elif target.get("auth_type") != "gateway":
                 self._sync_adapter_profile_config(engine)
                 if engine == "antigravity":

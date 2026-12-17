@@ -97,7 +97,7 @@
           </div>
         </div>
 
-        <button id="btn-cross-review" class="icon-btn" title="全员并行交叉评审：所有伙伴同时以只读权限独立审查最新产出，自动屏蔽思绪摘要确保盲评不盲从">
+        <button id="btn-cross-review" class="icon-btn" title="进入 / 退出交叉评审模式：输入评审目标与关注点后，由所选伙伴同步以只读权限独立盲评">
           <svg class="svg-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
         </button>
 
@@ -157,9 +157,12 @@
         <div class="engines-dock">
           <div class="sidebar-section-row">
             <span class="sidebar-section-label">伙伴与账号</span>
-            <button id="btn-refresh-engines" class="icon-btn xs" title="刷新引擎状态与配额">
-              <svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
-            </button>
+            <span class="sidebar-section-actions">
+              <span id="engines-refresh-hint" class="engines-refresh-hint hidden">检测中…</span>
+              <button id="btn-refresh-engines" class="icon-btn xs" title="刷新全部伙伴状态与配额">
+                <svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
+              </button>
+            </span>
           </div>
 
           <button class="engine-row" id="card-codex" type="button">
@@ -168,9 +171,9 @@
             </span>
             <span class="engine-row-info">
               <span class="engine-row-name">Codex</span>
-              <span id="meta-codex" class="engine-row-meta">连接中…</span>
+              <span id="meta-codex" class="engine-row-meta">检测中…</span>
             </span>
-            <span id="status-codex" class="dot-pill">…</span>
+            <span id="status-codex" class="dot-pill loading">…</span>
           </button>
 
           <button class="engine-row" id="card-agy" type="button">
@@ -179,9 +182,9 @@
             </span>
             <span class="engine-row-info">
               <span class="engine-row-name">Antigravity</span>
-              <span id="meta-agy" class="engine-row-meta">连接中…</span>
+              <span id="meta-agy" class="engine-row-meta">检测中…</span>
             </span>
-            <span id="status-agy" class="dot-pill">…</span>
+            <span id="status-agy" class="dot-pill loading">…</span>
           </button>
 
           <button class="engine-row" id="card-claude" type="button">
@@ -190,9 +193,9 @@
             </span>
             <span class="engine-row-info">
               <span class="engine-row-name">Claude Code</span>
-              <span id="meta-claude" class="engine-row-meta">点击登录或接入网关</span>
+              <span id="meta-claude" class="engine-row-meta">检测中…</span>
             </span>
-            <span id="status-claude" class="dot-pill">未配</span>
+            <span id="status-claude" class="dot-pill loading">…</span>
           </button>
 
           <button class="engine-row" id="card-muse" type="button">
@@ -201,9 +204,9 @@
             </span>
             <span class="engine-row-info">
               <span class="engine-row-name">Muse</span>
-              <span id="meta-muse" class="engine-row-meta">点击登录或接入网关</span>
+              <span id="meta-muse" class="engine-row-meta">检测中…</span>
             </span>
-            <span id="status-muse" class="dot-pill">未配</span>
+            <span id="status-muse" class="dot-pill loading">…</span>
           </button>
 
           <button class="engine-row" id="card-deepseek" type="button">
@@ -212,9 +215,9 @@
             </span>
             <span class="engine-row-info">
               <span class="engine-row-name">DeepSeek Harness</span>
-              <span id="meta-deepseek" class="engine-row-meta">点击登录或接入网关</span>
+              <span id="meta-deepseek" class="engine-row-meta">检测中…</span>
             </span>
-            <span id="status-deepseek" class="dot-pill">未配</span>
+            <span id="status-deepseek" class="dot-pill loading">…</span>
           </button>
 
           <button class="engine-row" id="card-doubao" type="button">
@@ -223,9 +226,9 @@
             </span>
             <span class="engine-row-info">
               <span class="engine-row-name">豆包</span>
-              <span id="meta-doubao" class="engine-row-meta">点击登录或接入网关</span>
+              <span id="meta-doubao" class="engine-row-meta">检测中…</span>
             </span>
-            <span id="status-doubao" class="dot-pill">未配</span>
+            <span id="status-doubao" class="dot-pill loading">…</span>
           </button>
         </div>
       </aside>
@@ -297,7 +300,8 @@
 
             <div id="mention-popup" class="mention-popup hidden"></div>
 
-            <div class="composer-card">
+            <div id="composer-card" class="composer-card">
+              <div id="cross-review-bar" class="cross-review-bar hidden"></div>
               <div id="quote-reply-bar" class="quote-reply-bar hidden"></div>
               <div id="pending-attachments" class="pending-attachments hidden"></div>
               <textarea

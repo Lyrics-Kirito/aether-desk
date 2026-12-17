@@ -1426,6 +1426,16 @@ class Coordinator:
                         )
                         final_text = "".join(text_buf).strip() or res.get("text", "")
                         final_thinking = "".join(thinking_buf).strip() or res.get("thinking", "")
+                        served_mdl = str(res.get("actual_model") or "").strip()
+                        if served_mdl:
+                            new_badge = (
+                                f"{served_mdl} · {eff_val}"
+                                if engine in ("muse", "claude") and ecfg.get("effort")
+                                else served_mdl
+                            )
+                            if phase_label:
+                                new_badge = f"{new_badge} · {phase_label}"
+                            badge = new_badge
                     else:
                         raise RuntimeError(f"未注册的引擎：{engine}")
                     break
@@ -1587,6 +1597,7 @@ class Coordinator:
             content=final_text,
             thinking=final_thinking,
             tool_calls=ordered_tools,
+            model_badge=badge,
             meta=final_meta,
             status=status,
         )
@@ -2116,25 +2127,86 @@ class Coordinator:
         )
         await self.trigger_manual_cross_review(room_id)
 
-    async def start_cross_review(self, room_id: str) -> None:
-        """Launch parallel N-member cross-review non-destructively (idle start immediately, busy queue cleanly)."""
+    async def start_cross_review(
+        self,
+        room_id: str,
+        *,
+        content: str = "",
+        attachments: list[dict[str, Any]] | None = None,
+        targets: list[str] | None = None,
+        reply_to: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Launch parallel N-member read-only blind cross-review for an explicit user target
+        (or legacy auto-review fallback), non-destructively (idle start immediately, busy queue cleanly)."""
         room = self.store.get_room(room_id)
         if not room:
-            return
+            return None
         members = list(room["members"])
-        names = " · ".join(ENGINE_LABELS.get(m, m) for m in members)
+        if targets:
+            reviewers = [m for m in members if m in targets]
+        else:
+            parsed = self.parse_mentions(content, members) if content else []
+            reviewers = [m for m in members if m in parsed] if parsed else list(members)
+        if not reviewers:
+            reviewers = list(members)
+
+        clean_content = (content or "").strip()
+        clean_atts = list(attachments or [])
+        reply_meta = self._build_reply_meta(room_id, reply_to)
+        user_msg: dict[str, Any] | None = None
+
+        if clean_content or clean_atts or reply_meta:
+            msg_meta: dict[str, Any] = {
+                **self._make_target_meta(members, reviewers),
+                "cross_review": True,
+                "review_targets": list(reviewers),
+            }
+            if reply_meta:
+                msg_meta["reply_to"] = reply_meta
+            user_msg = self.store.add_message(
+                room_id=room_id,
+                sender="user",
+                kind="chat",
+                content=clean_content,
+                attachments=clean_atts,
+                meta=msg_meta,
+                status="done",
+            )
+            await self.broadcast({"type": "message_created", "message": user_msg})
+
+        names = " · ".join(ENGINE_LABELS.get(m, m) for m in reviewers)
+        n_rev = len(reviewers)
         div = self.store.add_message(
             room_id=room_id,
             sender="system",
             kind="divider",
-            content=f"全员并行交叉评审（{names} 同步只读独立审查）",
-            meta={"tooltip": "所有成员同时以只读权限独立审查最新产出，互不盲从、更快定位隐患。"},
+            content=f"交叉评审启动 · {names}（{n_rev} 位同步只读盲评）",
+            meta={
+                "tooltip": "所有参评伙伴同时以只读权限独立审查本次指定目标，自动屏蔽彼此思绪摘要，互不盲从、更快定位隐患。"
+            },
         )
         await self.broadcast({"type": "message_created", "message": div})
+
+        if clean_content or clean_atts or reply_meta:
+            role_directive = (
+                f"【并行交叉评审 · 只读盲评】本次共有 {n_rev} 位伙伴（{names}）同步独立盲评，严禁修改任何文件，"
+                f"也不要依赖或等待其他评审者的结论。请严格围绕群主刚刚指定的评审目标、关注重点、附件或引用内容"
+                f"（必要时可只读查阅相关工作区文件）展开独立审查，并清晰输出："
+                f"1) 逻辑漏洞、边界条件遗漏、性能或实现隐患（附具体位置与依据）；"
+                f"2) 确认无误或设计合理的部分；"
+                f"3) 精炼可落地的修复或优化建议。"
+            )
+        else:
+            role_directive = (
+                f"【并行交叉评审 · 只读盲评】本次共有 {n_rev} 位伙伴（{names}）同步独立盲评，严禁修改任何文件。"
+                f"请严格独立审查群内最新讨论与当前工作区改动，重点找出逻辑缺陷、边界条件遗漏、性能或公式/实现隐患；"
+                f"若确认无误请明确说明依据，有隐患请直接给出位置与修复建议。"
+            )
+
         wt = await self._dispatch_targets_parallel(
             room_id,
-            members,
-            role_directive="【并行交叉评审·只读】请严格独立审查群内最新讨论与当前工作区改动（严禁修改文件）。重点找出逻辑缺陷、边界条件遗漏、性能或公式/实现隐患；若确认无误请明确说明依据，有隐患请直接给出位置与修复建议。",
+            reviewers,
+            role_directive=role_directive,
             steer_text="",
             override_readonly=True,
             phase_label="交叉评审",
@@ -2142,6 +2214,7 @@ class Coordinator:
         )
         if wt is not None:
             self._room_tasks[room_id] = wt
+        return user_msg
 
     async def trigger_manual_cross_review(self, room_id: str) -> None:
         await self.start_cross_review(room_id)
