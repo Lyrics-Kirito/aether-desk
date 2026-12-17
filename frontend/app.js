@@ -2731,17 +2731,26 @@ function openInviteMemberModal() {
 
 function openCreateRoomModal(mode) {
   const isGroup = mode === "group";
-  const selected = new Set(isGroup ? ["codex", "antigravity"] : ["codex"]);
+  // Default empty selection for BOTH group and single chat; only online logged-in agents can be selected
+  const selected = new Set();
+  let roomTitle = "";
   let wsDir = state.activeRoom?.workspace_dir || "";
 
-  const renderBody = () => {
+  const renderBody = (focusTitle = false) => {
+    const prevScroll = $("modal-body")?.scrollTop || 0;
+    // Never allow any offline / logged-out engine to stay selected
+    for (const id of [...selected]) {
+      if (!state.engines[id]?.ready) selected.delete(id);
+    }
+    const onlineCount = AGENT_REGISTRY.filter((ag) => !!state.engines[ag.id]?.ready).length;
+
     const cardsHtml = AGENT_REGISTRY.map((ag) => {
       const stObj = state.engines[ag.id];
       const isReady = !!stObj?.ready;
-      const isSel = selected.has(ag.id);
+      const isSel = isReady && selected.has(ag.id);
       const badge = isReady ? "在线" : "未登录";
       return `
-        <div class="agent-pick-card ${isGroup ? "multi" : "single"} ${isSel ? "selected" : ""} ${!isReady ? "disabled" : ""}" data-agent-pick="${ag.id}">
+        <div class="agent-pick-card ${isGroup ? "multi" : "single"} ${isSel ? "selected" : ""} ${!isReady ? "disabled" : ""}" data-agent-pick="${ag.id}" title="${isReady ? (isSel ? "点击取消选择" : "点击选择该伙伴") : "该伙伴尚未登录，请先点击右侧「去登录」"}">
           <span class="agent-pick-check">${isSel ? "✓" : ""}</span>
           <span class="engine-emblem ${ag.cls}">${ag.icon}</span>
           <div style="flex:1;min-width:0">
@@ -2755,15 +2764,26 @@ function openCreateRoomModal(mode) {
     }).join("");
 
     const canSubmit = selected.size > 0;
+    const pickerLabel = isGroup
+      ? `选择加入群聊的智能体（已选 ${selected.size} 位 · 当前在线 ${onlineCount} 位，可选 1 位或多位）`
+      : `选择对话智能体（单选 · 当前在线 ${onlineCount} 位${selected.size ? " · 已选 1 位" : " · 请点选 1 位"}）`;
+    const emptyOnlineHint = onlineCount === 0
+      ? `<div class="muted-text" style="color:var(--err-dot)">当前暂无已登录在线的智能体，请先点击任意伙伴右侧的「去登录」完成接入。</div>`
+      : "";
+    const submitTitle = canSubmit
+      ? (isGroup ? "创建所选智能体的群聊" : "与所选智能体开始单聊")
+      : "请先至少选择 1 位已登录在线的智能体";
+
     openModal(
       isGroup ? "新建群聊" : "新建单聊",
       `
         <div class="field-group">
           <label class="field-label">${isGroup ? "群聊昵称" : "会话名称（可选）"}</label>
-          <input id="cr-title" class="field-input" type="text" placeholder="${isGroup ? "例如：代码评审组、论文工作室（留空自动命名）" : "留空则默认使用伙伴名称"}" />
+          <input id="cr-title" class="field-input" type="text" value="${escapeHtml(roomTitle)}" placeholder="${isGroup ? "例如：代码评审组、论文工作室（留空自动命名）" : "留空则默认使用伙伴名称"}" />
         </div>
         <div class="field-group">
-          <label class="field-label">${isGroup ? `选择加入群聊的智能体（已选 ${selected.size} 位）` : "选择对话智能体（单选）"}</label>
+          <label class="field-label">${pickerLabel}</label>
+          ${emptyOnlineHint}
           <div class="agent-picker-list">${cardsHtml}</div>
         </div>
         <div class="field-group">
@@ -2775,13 +2795,15 @@ function openCreateRoomModal(mode) {
         </div>
         <div class="modal-footer">
           <button id="cr-cancel" class="mini-btn ghost" type="button">取消</button>
-          <button id="cr-submit" class="mini-btn" type="button" ${canSubmit ? "" : "disabled"}>${isGroup ? "创建群聊" : "开始对话"}</button>
+          <button id="cr-submit" class="mini-btn" type="button" ${canSubmit ? "" : "disabled"} title="${escapeHtml(submitTitle)}">${isGroup ? "创建群聊" : "开始对话"}</button>
         </div>
       `
     );
 
+    const modalBody = $("modal-body");
+    if (modalBody && prevScroll > 0) modalBody.scrollTop = prevScroll;
     const titleEl = $("cr-title");
-    titleEl.focus();
+    if (focusTitle && titleEl) titleEl.focus();
 
     document.querySelectorAll("[data-goto-login]").forEach((btn) => {
       btn.addEventListener("click", (e) => {
@@ -2793,19 +2815,23 @@ function openCreateRoomModal(mode) {
     document.querySelectorAll("[data-agent-pick]").forEach((card) => {
       card.addEventListener("click", () => {
         const id = card.dataset.agentPick;
-        if (!state.engines[id]?.ready) return;
-        const curTitle = $("cr-title").value;
+        if (!state.engines[id]?.ready) {
+          showToast(`${agentMeta(id).name} 尚未登录，请先点击右侧「去登录」完成接入`);
+          return;
+        }
+        roomTitle = $("cr-title").value;
         wsDir = $("cr-ws").value;
         if (isGroup) {
-          // Group chat allows unchecking ALL members (submit button grays out when 0 selected!)
           if (selected.has(id)) selected.delete(id);
           else selected.add(id);
         } else {
-          selected.clear();
-          selected.add(id);
+          if (selected.has(id)) selected.delete(id);
+          else {
+            selected.clear();
+            selected.add(id);
+          }
         }
-        renderBody();
-        $("cr-title").value = curTitle;
+        renderBody(false);
       });
     });
 
@@ -2817,7 +2843,7 @@ function openCreateRoomModal(mode) {
     };
     $("cr-cancel").onclick = closeModal;
     $("cr-submit").onclick = async () => {
-      const members = [...selected];
+      const members = [...selected].filter((id) => !!state.engines[id]?.ready);
       if (!members.length) return;
       let title = $("cr-title").value.trim();
       if (!title) {
@@ -2839,7 +2865,7 @@ function openCreateRoomModal(mode) {
     };
   };
 
-  renderBody();
+  renderBody(true);
 }
 
 function openRenameRoomModal() {

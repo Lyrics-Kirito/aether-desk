@@ -871,9 +871,8 @@ body.light .chat-stage.drag-over::after { background: rgba(255, 255, 255, 0.92);
 .voice-select option { background: var(--bg-elevated); color: var(--text-primary); }
 
 .mini-btn:disabled {
-  opacity: 0.36;
+  opacity: 0.42;
   cursor: not-allowed;
-  pointer-events: none;
 }
 
 .msg-row.claude .msg-bubble,
@@ -1408,6 +1407,14 @@ body.light .chat-stage.drag-over::after { background: rgba(255, 255, 255, 0.92);
 .mini-btn.ghost { background: transparent; border-color: var(--border-subtle); color: var(--text-primary); }
 .mini-btn.ghost:hover { background: var(--bg-hover); }
 .mini-btn.danger { background: var(--err-dot); color: #ffffff; }
+.mini-btn:disabled,
+.mini-btn:disabled:hover {
+  opacity: 0.45;
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  border-color: var(--border-subtle);
+  cursor: not-allowed;
+}
 
 .modal-backdrop {
   position: fixed;
@@ -1472,7 +1479,8 @@ body.light .chat-stage.drag-over::after { background: rgba(255, 255, 255, 0.92);
   border-color: var(--agy-tint);
   background: var(--agy-soft);
 }
-.agent-pick-card.disabled { opacity: 0.45; cursor: not-allowed; }
+.agent-pick-card.disabled { opacity: 0.48; cursor: not-allowed; }
+.agent-pick-card.disabled .subtle-pill { cursor: pointer; }
 
 .agent-pick-check {
   width: 18px;
