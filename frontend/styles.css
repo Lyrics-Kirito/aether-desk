@@ -456,13 +456,15 @@ button, select, input, textarea { font-family: inherit; color: inherit; }
   color: var(--ok-dot);
 }
 
-#btn-refresh-engines.refreshing {
+#btn-refresh-engines.refreshing,
+#btn-refresh-diff.refreshing {
   color: var(--agy-tint);
   background: var(--agy-soft);
   cursor: wait;
 }
 
-#btn-refresh-engines.refreshing svg {
+#btn-refresh-engines.refreshing svg,
+#btn-refresh-diff.refreshing svg {
   animation: aether-spin 0.85s linear infinite;
 }
 
@@ -2039,6 +2041,31 @@ body:not(.light) .acc-badge.primary {
   color: var(--agy-tint);
   padding: 2px 0;
 }
+.mini-btn,
+.queue-btn,
+.subtle-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+.mini-btn.is-loading,
+.queue-btn.is-loading,
+.subtle-pill.is-loading,
+.steer-pop-all.is-loading,
+.sel-act-btn.is-loading,
+.busy-eng-stop.is-loading,
+.text-btn.is-loading {
+  cursor: wait !important;
+  opacity: 0.78;
+  pointer-events: none;
+}
+.busy-eng-stop .btn-spinner,
+.queue-btn .btn-spinner {
+  width: 10px;
+  height: 10px;
+  border-width: 1.75px;
+}
 .acc-card-actions .mini-btn,
 .acc-wsl-actions .mini-btn,
 .acc-confirm-btns .mini-btn,
@@ -2337,6 +2364,41 @@ body:not(.light) .acc-badge.primary {
   font-size: 11px;
   cursor: pointer;
   transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+
+.cr-mention-warn {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(245, 158, 11, 0.36);
+  background: rgba(245, 158, 11, 0.09);
+  color: var(--text-primary);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.cr-mention-warn-txt {
+  color: var(--text-secondary);
+}
+
+.cr-mention-act {
+  padding: 2px 8px;
+  border-radius: 99px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+
+.cr-mention-act:hover {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(245, 158, 11, 0.72);
 }
 
 .cr-quick-chip:hover {

@@ -817,6 +817,18 @@ function refreshCodexEffortOptions() {
   $("sel-codex-effort").innerHTML = efforts.map((e) => `<option value="${e}">${labels[e] || e}</option>`).join("");
 }
 
+function updateAtChipTitles() {
+  const atSlot = $("at-chips-slot");
+  if (!atSlot) return;
+  atSlot.querySelectorAll("[data-insert-at]").forEach((btn) => {
+    const m = btn.dataset.memberId || "";
+    const name = m ? agentMeta(m).name : btn.dataset.insertAt;
+    btn.title = state.crossReviewMode
+      ? `在评审说明中提及 ${name}（参评名单由上方交叉评审栏勾选决定）`
+      : `仅唤醒 ${name}`;
+  });
+}
+
 function syncBottomControls() {
   const r = state.activeRoom;
   if (!r) return;
@@ -831,8 +843,9 @@ function syncBottomControls() {
     if (r.members.length > 1) {
       const mentionTag = { codex: "@Codex", antigravity: "@Antigravity", claude: "@Claude", muse: "@Muse", deepseek: "@DeepSeek", doubao: "@豆包" };
       atSlot.innerHTML = r.members
-        .map((m) => `<button class="at-chip" data-insert-at="${mentionTag[m] || `@${m}`}" title="仅唤醒 ${escapeHtml(agentMeta(m).name)}">${mentionTag[m] || `@${m}`}</button>`)
+        .map((m) => `<button class="at-chip" data-member-id="${escapeHtml(m)}" data-insert-at="${mentionTag[m] || `@${m}`}" title="仅唤醒 ${escapeHtml(agentMeta(m).name)}">${mentionTag[m] || `@${m}`}</button>`)
         .join("");
+      updateAtChipTitles();
       atSlot.querySelectorAll("[data-insert-at]").forEach((btn) => {
         btn.onclick = () => {
           const inp = $("composer-input");
@@ -1230,6 +1243,11 @@ function parseDraftMentions(text, members) {
   return members.filter((m) => DRAFT_MENTION_PATTERNS[m] && DRAFT_MENTION_PATTERNS[m].test(s));
 }
 
+function parseSpecificDraftMentions(text, members) {
+  const s = String(text || "");
+  return members.filter((m) => DRAFT_MENTION_PATTERNS[m] && DRAFT_MENTION_PATTERNS[m].test(s));
+}
+
 const DEFAULT_COMPOSER_PLACEHOLDER = "发消息给星屿… 输入 @ 可指定伙伴或引用工作区文件，支持拖拽与 Ctrl+V 贴图";
 const CROSS_REVIEW_PLACEHOLDER = "请输入要交叉评审的目标、范围或关注重点（也可拖拽文件或引用历史消息），按 Enter 发起同步只读盲评…";
 const CROSS_REVIEW_STARTERS = [
@@ -1262,18 +1280,20 @@ function setCrossReviewMode(enabled, { focus = true } = {}) {
     inp.placeholder = canEnable ? CROSS_REVIEW_PLACEHOLDER : DEFAULT_COMPOSER_PLACEHOLDER;
     if (canEnable && focus) inp.focus();
   }
-  renderCrossReviewBar();
+  updateAtChipTitles();
+  renderCrossReviewBar(true);
   updateComposerActionBtn();
   renderRoutingPreview();
 }
 
-function renderCrossReviewBar() {
+function renderCrossReviewBar(force = true) {
   const bar = $("cross-review-bar");
   if (!bar) return;
   const r = state.activeRoom;
   if (!state.crossReviewMode || !r || r.members.length <= 1) {
     bar.classList.add("hidden");
     bar.innerHTML = "";
+    delete bar.dataset.renderKey;
     return;
   }
   const mems = r.members;
@@ -1283,6 +1303,16 @@ function renderCrossReviewBar() {
   if (state.crossReviewTargets.size === 0) {
     for (const id of mems) state.crossReviewTargets.add(id);
   }
+  const draft = $("composer-input")?.value || "";
+  const mentionedSpecific = parseSpecificDraftMentions(draft, mems);
+  const mentionAll = DRAFT_MENTION_ALL_RE.test(draft);
+  const selSorted = [...state.crossReviewTargets].sort().join(",");
+  const renderKey = [r.id, mems.join(","), selSorted, mentionedSpecific.join(","), mentionAll ? "1" : "0"].join("|");
+  if (!force && bar.dataset.renderKey === renderKey) {
+    return;
+  }
+  bar.dataset.renderKey = renderKey;
+
   const selCnt = state.crossReviewTargets.size;
   const peersHtml = mems.map((id) => {
     const am = agentMeta(id);
@@ -1295,6 +1325,38 @@ function renderCrossReviewBar() {
   const startersHtml = CROSS_REVIEW_STARTERS.map((s, idx) =>
     `<button type="button" class="cr-quick-chip" data-cr-starter="${idx}" title="点击填入输入框，可修改后再发送">${escapeHtml(s.label)}</button>`
   ).join("");
+
+  let mentionWarnHtml = "";
+  if (mentionedSpecific.length > 0) {
+    const mentionedNames = mentionedSpecific.map((id) => agentMeta(id).name).join("、");
+    const others = mems.filter((id) => !mentionedSpecific.includes(id));
+    const isOnlyMentioned = selCnt === mentionedSpecific.length && mentionedSpecific.every((id) => state.crossReviewTargets.has(id));
+    const isExcludingMentioned = others.length > 0 && selCnt === others.length && others.every((id) => state.crossReviewTargets.has(id));
+    let warnTxt = `检测到正文含 @${mentionedNames}：交叉评审以「上方勾选名单」为准，不会因 @ 取消其他参评者。`;
+    if (isOnlyMentioned) {
+      warnTxt = `正文含 @${mentionedNames}，当前已设为仅由 ${mentionedNames} 评审（如需全员盲评可点上方「全选」）。`;
+    } else if (isExcludingMentioned) {
+      warnTxt = `正文含 @${mentionedNames}，当前已排除 TA，由其余 ${others.length} 位伙伴独立盲评 TA 的产出。`;
+    }
+    const onlyBtn = !isOnlyMentioned
+      ? `<button type="button" class="cr-mention-act" data-cr-only-mentioned="1">仅让 ${escapeHtml(mentionedNames)} 评审</button>`
+      : "";
+    const exclBtn = others.length > 0 && !isExcludingMentioned
+      ? `<button type="button" class="cr-mention-act" data-cr-exclude-mentioned="1">排除 ${escapeHtml(mentionedNames)}（让其余伙伴盲评）</button>`
+      : "";
+    mentionWarnHtml = `
+      <div class="cr-mention-warn">
+        <span class="cr-mention-warn-txt">💡 ${escapeHtml(warnTxt)}</span>
+        ${onlyBtn}
+        ${exclBtn}
+      </div>`;
+  } else if (mentionAll && selCnt < mems.length) {
+    mentionWarnHtml = `
+      <div class="cr-mention-warn">
+        <span class="cr-mention-warn-txt">💡 检测到正文含 @全体，但当前仅勾选 ${selCnt}/${mems.length} 位参评伙伴（交叉评审以上方勾选名单为准）。</span>
+        <button type="button" class="cr-mention-act" data-cr-select-all-mentioned="1">一键全选参评</button>
+      </div>`;
+  }
 
   bar.classList.remove("hidden");
   bar.innerHTML = `
@@ -1310,6 +1372,7 @@ function renderCrossReviewBar() {
       ${peersHtml}
       ${allBtn}
     </div>
+    ${mentionWarnHtml}
     <div class="cr-bar-row">
       <span class="cr-row-label">快速填入：</span>
       ${startersHtml}
@@ -1319,7 +1382,23 @@ function renderCrossReviewBar() {
   $("btn-exit-cross-review")?.addEventListener("click", () => setCrossReviewMode(false, { focus: false }));
   $("btn-cr-select-all")?.addEventListener("click", () => {
     for (const id of mems) state.crossReviewTargets.add(id);
-    renderCrossReviewBar();
+    renderCrossReviewBar(true);
+    $("composer-input")?.focus();
+  });
+  bar.querySelector("[data-cr-only-mentioned]")?.addEventListener("click", () => {
+    state.crossReviewTargets = new Set(mentionedSpecific);
+    renderCrossReviewBar(true);
+    $("composer-input")?.focus();
+  });
+  bar.querySelector("[data-cr-exclude-mentioned]")?.addEventListener("click", () => {
+    const others = mems.filter((id) => !mentionedSpecific.includes(id));
+    if (others.length) state.crossReviewTargets = new Set(others);
+    renderCrossReviewBar(true);
+    $("composer-input")?.focus();
+  });
+  bar.querySelector("[data-cr-select-all-mentioned]")?.addEventListener("click", () => {
+    for (const id of mems) state.crossReviewTargets.add(id);
+    renderCrossReviewBar(true);
     $("composer-input")?.focus();
   });
   bar.querySelectorAll("[data-cr-peer]").forEach((btn) => {
@@ -1334,7 +1413,7 @@ function renderCrossReviewBar() {
       } else {
         state.crossReviewTargets.add(id);
       }
-      renderCrossReviewBar();
+      renderCrossReviewBar(true);
       $("composer-input")?.focus();
     });
   });
@@ -1452,17 +1531,20 @@ async function setQueueItemEditingLock(qid, editing) {
   } catch {}
 }
 
-async function triggerQueueSteer(qid, engines) {
+async function triggerQueueSteer(qid, engines, triggerBtn = null) {
   if (!state.activeRoomId || !qid) return;
-  state.openSteerPopoverId = null;
+  const restore = setBtnLoading(triggerBtn, "引导中…");
   try {
     await api(`/api/rooms/${state.activeRoomId}/queue/${qid}/steer`, {
       method: "POST",
       body: JSON.stringify({ engines }),
     });
+    state.openSteerPopoverId = null;
   } catch (err) {
     showToast(err.message || "实时引导失败");
     renderPendingQueueStrip();
+  } finally {
+    restore();
   }
 }
 
@@ -1595,10 +1677,12 @@ function renderPendingQueueStrip(forceRebuild = false) {
   strip.querySelectorAll("[data-qcancel]").forEach((btn) => {
     btn.addEventListener("click", () => cancelEdit(btn.dataset.qcancel));
   });
-  const saveEdit = async (qid) => {
+  const saveEdit = async (qid, saveBtn = null) => {
     const inp = strip.querySelector(`[data-qedit-input="${CSS.escape(qid)}"]`);
     const txt = (inp?.value || "").trim();
     if (!txt) { showToast("排队消息内容不能为空"); return; }
+    const btn = saveBtn || strip.querySelector(`[data-qsave="${CSS.escape(qid)}"]`);
+    const restore = setBtnLoading(btn, "保存中…");
     state.editingQueueId = null;
     try {
       await api(`/api/rooms/${state.activeRoomId}/queue/${qid}`, {
@@ -1608,10 +1692,12 @@ function renderPendingQueueStrip(forceRebuild = false) {
     } catch (err) {
       showToast("修改失败：" + err.message);
       renderPendingQueueStrip(true);
+    } finally {
+      restore();
     }
   };
   strip.querySelectorAll("[data-qsave]").forEach((btn) => {
-    btn.addEventListener("click", () => saveEdit(btn.dataset.qsave));
+    btn.addEventListener("click", () => saveEdit(btn.dataset.qsave, btn));
   });
   strip.querySelectorAll("[data-qedit-input]").forEach((inp) => {
     inp.addEventListener("keydown", (e) => {
@@ -1621,16 +1707,19 @@ function renderPendingQueueStrip(forceRebuild = false) {
   });
   strip.querySelectorAll("[data-qdel]").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      const restore = setBtnLoading(btn, "");
       try {
         await api(`/api/rooms/${state.activeRoomId}/queue/${btn.dataset.qdel}`, { method: "DELETE" });
       } catch (err) {
         showToast("撤回失败：" + err.message);
+      } finally {
+        restore();
       }
     });
   });
   strip.querySelectorAll("[data-qsteer-one]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      triggerQueueSteer(btn.dataset.qsteerOne, [btn.dataset.qsteerEng]);
+      triggerQueueSteer(btn.dataset.qsteerOne, [btn.dataset.qsteerEng], btn);
     });
   });
   strip.querySelectorAll("[data-qsteer-toggle]").forEach((btn) => {
@@ -1655,7 +1744,7 @@ function renderPendingQueueStrip(forceRebuild = false) {
   });
   strip.querySelectorAll("[data-qsteer-all]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      triggerQueueSteer(btn.dataset.qsteerAll, ["all"]);
+      triggerQueueSteer(btn.dataset.qsteerAll, ["all"], btn);
     });
   });
   strip.querySelectorAll("[data-qsteer-sel]").forEach((btn) => {
@@ -1666,7 +1755,7 @@ function renderPendingQueueStrip(forceRebuild = false) {
         showToast("请至少勾选一位要引导的伙伴");
         return;
       }
-      triggerQueueSteer(qid, chosen);
+      triggerQueueSteer(qid, chosen, btn);
     });
   });
 }
@@ -1700,13 +1789,20 @@ function renderBusyBar() {
     `;
   }).join("");
   pills.querySelectorAll("[data-stop-eng]").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
+    btn.addEventListener("click", async (e) => {
       e.stopPropagation();
       if (!state.activeRoomId) return;
-      api(`/api/rooms/${state.activeRoomId}/stop`, {
-        method: "POST",
-        body: JSON.stringify({ engine: btn.dataset.stopEng }),
-      }).catch(() => {});
+      const restore = setBtnLoading(btn, "");
+      try {
+        await api(`/api/rooms/${state.activeRoomId}/stop`, {
+          method: "POST",
+          body: JSON.stringify({ engine: btn.dataset.stopEng }),
+        });
+      } catch (err) {
+        showToast("中止失败：" + (err.message || err));
+      } finally {
+        restore();
+      }
     });
   });
 }
@@ -1841,10 +1937,20 @@ function buildMessageEl(m) {
     `;
     card.querySelectorAll("[data-approve]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        await api(`/api/rooms/${state.activeRoomId}/approve-plan`, {
-          method: "POST",
-          body: JSON.stringify({ card_msg_id: m.id, swap_roles: btn.dataset.approve === "swap" }),
-        });
+        const siblings = [...card.querySelectorAll("[data-approve]")];
+        siblings.forEach((b) => { if (b !== btn) b.disabled = true; });
+        const restore = setBtnLoading(btn, "启动中…");
+        try {
+          await api(`/api/rooms/${state.activeRoomId}/approve-plan`, {
+            method: "POST",
+            body: JSON.stringify({ card_msg_id: m.id, swap_roles: btn.dataset.approve === "swap" }),
+          });
+        } catch (err) {
+          showToast("批准失败：" + (err.message || err));
+          siblings.forEach((b) => { if (b !== btn) b.disabled = false; });
+        } finally {
+          restore();
+        }
       });
     });
     return card;
@@ -2496,9 +2602,20 @@ function renderApprovals() {
         ${(a.options || []).map((o) => `<button class="mini-btn ${o.id.includes("decline") || o.id.includes("cancel") ? "ghost" : ""}" data-aid="${a.id}" data-dec="${escapeHtml(o.id)}">${escapeHtml(o.label)}</button>`).join("")}
       </div>
     </div>`).join("");
-  dock.querySelectorAll("[data-aid]").forEach((btn) => btn.addEventListener("click", () =>
-    api(`/api/approvals/${btn.dataset.aid}`, { method: "POST", body: JSON.stringify({ decision: btn.dataset.dec }) })
-  ));
+  dock.querySelectorAll("[data-aid]").forEach((btn) => btn.addEventListener("click", async () => {
+    const aid = btn.dataset.aid;
+    const siblings = [...dock.querySelectorAll(`[data-aid="${CSS.escape(aid)}"]`)];
+    siblings.forEach((b) => { if (b !== btn) b.disabled = true; });
+    const restore = setBtnLoading(btn, "处理中…");
+    try {
+      await api(`/api/approvals/${aid}`, { method: "POST", body: JSON.stringify({ decision: btn.dataset.dec }) });
+    } catch (err) {
+      showToast("审批提交失败：" + (err.message || err));
+      siblings.forEach((b) => { if (b !== btn) b.disabled = false; });
+    } finally {
+      restore();
+    }
+  }));
 }
 
 function renderPendingAttachments() {
@@ -2757,35 +2874,51 @@ function renderUpdateDynamicSlot() {
 
   const btnCheck = $("upd-btn-check");
   if (btnCheck) btnCheck.onclick = async () => {
+    const restore = setBtnLoading(btnCheck, "检查中…");
     try {
       const r = await api("/api/update/check", { method: "POST" });
       applyUpdateState(r);
-    } catch (e) { showToast("检查失败：" + e.message); }
+    } catch (e) {
+      showToast("检查失败：" + e.message);
+    } finally {
+      restore();
+    }
   };
   const btnDl = $("upd-btn-download");
   if (btnDl) btnDl.onclick = async () => {
+    const restore = setBtnLoading(btnDl, "准备下载…");
     try {
       const r = await api("/api/update/download", { method: "POST" });
       applyUpdateState(r);
-    } catch (e) { showToast("开始下载失败：" + e.message); }
+    } catch (e) {
+      showToast("开始下载失败：" + e.message);
+    } finally {
+      restore();
+    }
   };
   const btnCancel = $("upd-btn-cancel");
   if (btnCancel) btnCancel.onclick = async () => {
+    const restore = setBtnLoading(btnCancel, "取消中…");
     try {
       const r = await api("/api/update/cancel", { method: "POST" });
       applyUpdateState(r);
-    } catch {}
+    } catch {
+      restore();
+    } finally {
+      restore();
+    }
   };
   const btnInstall = $("upd-btn-install");
   if (btnInstall) btnInstall.onclick = async () => {
+    const restore = setBtnLoading(btnInstall, "正在重启安装…");
     try {
-      btnInstall.disabled = true;
-      btnInstall.textContent = "正在重启安装…";
       const r = await api("/api/update/install", { method: "POST" });
       if (!r.restarting) {
+        restore();
         showToast("当前为源码调试模式，已拉起安装向导窗口");
       }
     } catch (e) {
+      restore();
       showToast("启动更新失败：" + e.message);
       renderUpdateDynamicSlot();
     }
@@ -2928,6 +3061,7 @@ function openInviteMemberModal() {
         const targetId = btn.dataset.removeMember;
         const nextMembers = currentMembers.filter((m) => m !== targetId);
         if (!nextMembers.length) return;
+        const restore = setBtnLoading(btn, "移出中…");
         try {
           const res = await api(`/api/rooms/${state.activeRoomId}`, {
             method: "PATCH",
@@ -2943,6 +3077,8 @@ function openInviteMemberModal() {
           openInviteMemberModal();
         } catch (err) {
           showToast("移出失败：" + err.message);
+        } finally {
+          restore();
         }
       });
     });
@@ -2967,6 +3103,7 @@ function openInviteMemberModal() {
         if (!selectedNew.size) return;
         const nextMembers = [...currentMembers, ...selectedNew];
         const joinedNames = [...selectedNew].map((m) => agentMeta(m).name).join("、");
+        const restore = setBtnLoading(subBtn, "邀请中…");
         try {
           const res = await api(`/api/rooms/${state.activeRoomId}`, {
             method: "PATCH",
@@ -2982,6 +3119,8 @@ function openInviteMemberModal() {
           showToast(`已邀请 ${joinedNames} 加入当前对话`, 3600);
         } catch (err) {
           showToast("邀请失败：" + err.message);
+        } finally {
+          restore();
         }
       };
     }
@@ -3113,19 +3252,27 @@ function openCreateRoomModal(mode) {
       if (!title) {
         title = members.map((m) => agentMeta(m).name).join(" · ");
       }
-      const res = await api("/api/rooms", {
-        method: "POST",
-        body: JSON.stringify({
-          title,
-          kind: members.length > 1 ? "group" : members[0],
-          members,
-          workspace_dir: $("cr-ws").value.trim(),
-          collab_mode: "natural",
-        }),
-      });
-      closeModal();
-      await loadRooms();
-      await selectRoom(res.room.id);
+      const btn = $("cr-submit");
+      const restore = setBtnLoading(btn, "创建中…");
+      try {
+        const res = await api("/api/rooms", {
+          method: "POST",
+          body: JSON.stringify({
+            title,
+            kind: members.length > 1 ? "group" : members[0],
+            members,
+            workspace_dir: $("cr-ws").value.trim(),
+            collab_mode: "natural",
+          }),
+        });
+        closeModal();
+        await loadRooms();
+        await selectRoom(res.room.id);
+      } catch (err) {
+        showToast("创建会话失败：" + (err.message || err));
+      } finally {
+        restore();
+      }
     };
   };
 
@@ -3151,9 +3298,16 @@ function openRenameRoomModal() {
   const doSave = async () => {
     const val = inp.value.trim();
     if (!val) return;
-    await api(`/api/rooms/${r.id}`, { method: "PATCH", body: JSON.stringify({ title: val, emit_divider: false }) });
-    closeModal();
-    showToast("会话名称已更新");
+    const restore = setBtnLoading($("rn-save"), "保存中…");
+    try {
+      await api(`/api/rooms/${r.id}`, { method: "PATCH", body: JSON.stringify({ title: val, emit_divider: false }) });
+      closeModal();
+      showToast("会话名称已更新");
+    } catch (err) {
+      showToast("保存失败：" + (err.message || err));
+    } finally {
+      restore();
+    }
   };
   $("rn-cancel").onclick = closeModal;
   $("rn-save").onclick = doSave;
@@ -3170,14 +3324,21 @@ function openDeleteRoomModal(room) {
   `);
   $("dl-cancel").onclick = closeModal;
   $("dl-ok").onclick = async () => {
-    await api(`/api/rooms/${room.id}`, { method: "DELETE" });
-    closeModal();
-    if (state.activeRoomId === room.id) {
-      state.activeRoomId = null;
-      state.activeRoom = null;
+    const restore = setBtnLoading($("dl-ok"), "删除中…");
+    try {
+      await api(`/api/rooms/${room.id}`, { method: "DELETE" });
+      closeModal();
+      if (state.activeRoomId === room.id) {
+        state.activeRoomId = null;
+        state.activeRoom = null;
+      }
+      await loadRooms();
+      showToast("会话已删除");
+    } catch (err) {
+      showToast("删除失败：" + (err.message || err));
+    } finally {
+      restore();
     }
-    await loadRooms();
-    showToast("会话已删除");
   };
 }
 
@@ -3249,12 +3410,28 @@ function scrollIntoModalView(el) {
 
 function setBtnLoading(btn, label) {
   if (!btn) return () => {};
+  if (btn.dataset.loadingActive === "1") return () => {};
   const prevHtml = btn.innerHTML;
+  const prevMinWidth = btn.style.minWidth;
+  const rect = btn.getBoundingClientRect?.();
+  if (rect && rect.width > 0) {
+    btn.style.minWidth = `${Math.ceil(rect.width)}px`;
+  }
+  btn.dataset.loadingActive = "1";
   btn.disabled = true;
-  btn.innerHTML = `<span class="btn-spinner"></span><span>${escapeHtml(label)}</span>`;
+  btn.classList.add("is-loading");
+  btn.innerHTML = `<span class="btn-spinner"></span>${label ? `<span>${escapeHtml(label)}</span>` : ""}`;
+  let restored = false;
   return () => {
-    btn.innerHTML = prevHtml;
-    btn.disabled = false;
+    if (restored) return;
+    restored = true;
+    delete btn.dataset.loadingActive;
+    btn.classList.remove("is-loading");
+    btn.style.minWidth = prevMinWidth;
+    if (btn.isConnected) {
+      btn.innerHTML = prevHtml;
+      btn.disabled = false;
+    }
   };
 }
 
@@ -3485,7 +3662,8 @@ function formatEta(sec) {
   return r > 0 ? `约剩 ${m} 分 ${r} 秒` : `约剩 ${m} 分钟`;
 }
 
-async function triggerCliInstall(engine, { autoLogin = true, profileId = "default" } = {}) {
+async function triggerCliInstall(engine, { autoLogin = true, profileId = "default", triggerBtn = null, loadingLabel = "正在启动…" } = {}) {
+  const restore = setBtnLoading(triggerBtn, loadingLabel);
   try {
     const res = await api(`/api/cli/install/${engine}`, {
       method: "POST",
@@ -3499,6 +3677,8 @@ async function triggerCliInstall(engine, { autoLogin = true, profileId = "defaul
     renderEngineCards();
   } catch (e) {
     showToast(`启动 CLI 安装失败：${e.message || e}`, 4500);
+  } finally {
+    restore();
   }
 }
 
@@ -3581,13 +3761,18 @@ function renderCliInstallerBanner(engine) {
         </div>
       </div>
     `;
-    $("cli-btn-cancel").onclick = async () => {
+    const btnCliCancel = $("cli-btn-cancel");
+    btnCliCancel.onclick = async () => {
+      const restore = setBtnLoading(btnCliCancel, "取消中…");
       try {
         const r = await api(`/api/cli/install/${engine}/cancel`, { method: "POST" });
         if (r.state) state.cliInstallers[engine] = r.state;
         renderCliInstallerBanner(engine);
         renderEngineCards();
-      } catch {}
+      } catch {
+      } finally {
+        restore();
+      }
     };
     return;
   }
@@ -3617,7 +3802,8 @@ function renderCliInstallerBanner(engine) {
       ${storeHint}
       ${errLine}
     `;
-    $("cli-btn-install").onclick = () => triggerCliInstall(engine, { autoLogin: true, profileId: "default" });
+    const btnCliInstall = $("cli-btn-install");
+    btnCliInstall.onclick = () => triggerCliInstall(engine, { autoLogin: true, profileId: "default", triggerBtn: btnCliInstall, loadingLabel: "正在启动…" });
     return;
   }
 
@@ -3643,7 +3829,8 @@ function renderCliInstallerBanner(engine) {
     </div>
     ${errLine}
   `;
-  $("cli-btn-reinstall").onclick = () => triggerCliInstall(engine, { autoLogin: false, profileId: "default" });
+  const btnCliReinstall = $("cli-btn-reinstall");
+  btnCliReinstall.onclick = () => triggerCliInstall(engine, { autoLogin: false, profileId: "default", triggerBtn: btnCliReinstall, loadingLabel: "准备更新…" });
 }
 
 function renderAccountPoolSlot(engine) {
@@ -3710,7 +3897,8 @@ function renderAccountPoolSlot(engine) {
       </div>
       <div class="muted-text">任一维度触达下限或遇 429/402 限流即自动切换至余量最高的已登录账号并自动续跑当前任务；余量相同时优先使用 <strong>★ 主账号</strong>（随时支持手动切换）。</div>
     `;
-    const savePolicy = async (autoSw, sVal, wVal, bVal) => {
+    const savePolicy = async (autoSw, sVal, wVal, bVal, triggerBtn = null) => {
+      const restore = setBtnLoading(triggerBtn, "保存中…");
       try {
         const res = await api(`/api/accounts/${engine}/policy`, {
           method: "POST",
@@ -3733,6 +3921,8 @@ function renderAccountPoolSlot(engine) {
         );
       } catch (e) {
         showToast(`保存策略失败：${e.message || e}`, 4200);
+      } finally {
+        restore();
       }
     };
     const readInputs = () => [
@@ -3741,14 +3931,14 @@ function renderAccountPoolSlot(engine) {
       Number($("acc-weekly-input")?.value ?? weeklyTh),
       Number($("acc-bal-input")?.value ?? 1.0),
     ];
-    $("acc-auto-switch").onchange = () => savePolicy(...readInputs());
+    $("acc-auto-switch").onchange = () => savePolicy(...readInputs(), $("acc-thresh-save"));
     policyEl.querySelectorAll("[data-short-th]").forEach((btn) => {
-      btn.onclick = () => savePolicy($("acc-auto-switch").checked, Number(btn.dataset.shortTh), Number($("acc-weekly-input")?.value ?? weeklyTh), Number($("acc-bal-input")?.value ?? 1));
+      btn.onclick = () => savePolicy($("acc-auto-switch").checked, Number(btn.dataset.shortTh), Number($("acc-weekly-input")?.value ?? weeklyTh), Number($("acc-bal-input")?.value ?? 1), $("acc-thresh-save"));
     });
     policyEl.querySelectorAll("[data-weekly-th]").forEach((btn) => {
-      btn.onclick = () => savePolicy($("acc-auto-switch").checked, Number($("acc-short-input")?.value ?? shortTh), Number(btn.dataset.weeklyTh), Number($("acc-bal-input")?.value ?? 1));
+      btn.onclick = () => savePolicy($("acc-auto-switch").checked, Number($("acc-short-input")?.value ?? shortTh), Number(btn.dataset.weeklyTh), Number($("acc-bal-input")?.value ?? 1), $("acc-thresh-save"));
     });
-    $("acc-thresh-save").onclick = () => savePolicy(...readInputs());
+    $("acc-thresh-save").onclick = () => savePolicy(...readInputs(), $("acc-thresh-save"));
   }
 
   const isAgy = engine === "antigravity";
@@ -3984,13 +4174,18 @@ function renderAccountPoolSlot(engine) {
       }
       const loadingLabels = {
         switch: "切换中…",
+        "set-primary": "设为主账号…",
         "follow-desktop": "切回桌面端…",
+        login: "启动登录中…",
         "wsl-login": "启动授权中…",
+        "wsl-reopen": "打开授权页…",
+        "wsl-cancel": "取消中…",
         "wsl-submit": "校验登录中…",
         "test-key": "测试中…",
         "test-gw": "测速中…",
         "save-gw": "保存中…",
         "save-key": "保存中…",
+        "save-rename": "保存中…",
         logout: "退出中…",
         delete: "删除中…",
       };
@@ -4338,28 +4533,48 @@ async function openEngineModal(engine) {
   };
   if (isCodex && $("m-codex-sub2api")) {
     $("m-codex-sub2api").onclick = async () => {
-      await api("/api/engines/codex/auth", { method: "POST", body: JSON.stringify({ action: "switch_provider", provider_id: "sub2api" }) });
-      await loadEngines(true);
-      renderAccountPoolSlot("codex");
-      showToast("已切换当前 Codex 账号至 Sub2API");
+      const btn = $("m-codex-sub2api");
+      const restore = setBtnLoading(btn, "切换 Sub2API 中…");
+      try {
+        await api("/api/engines/codex/auth", { method: "POST", body: JSON.stringify({ action: "switch_provider", provider_id: "sub2api" }) });
+        await loadEngines(true);
+        renderAccountPoolSlot("codex");
+        showToast("已切换当前 Codex 账号至 Sub2API");
+      } catch (e) {
+        showToast(`切换 Sub2API 失败：${e.message || e}`, 4200);
+      } finally {
+        restore();
+      }
     };
   }
   if ($("m-open-portal")) {
     $("m-open-portal").onclick = async () => {
+      const btn = $("m-open-portal");
+      const restore = setBtnLoading(btn, "打开中…");
       try {
         const r = await api(`/api/engines/${engine}/auth`, { method: "POST", body: JSON.stringify({ action: "native_login" }) });
         showToast(r.message || "已在浏览器打开官方控制台");
       } catch (e) {
         showToast(e.message || "打开失败");
+      } finally {
+        restore();
       }
     };
   }
   if (isBuiltin && $("m-eng-restart")) {
     $("m-eng-restart").onclick = async () => {
-      await api(`/api/engines/${engine}/auth`, { method: "POST", body: JSON.stringify({ action: "restart" }) });
-      await loadEngines(true);
-      renderAccountPoolSlot(engine);
-      showToast("引擎已重启");
+      const btn = $("m-eng-restart");
+      const restore = setBtnLoading(btn, "重启中…");
+      try {
+        await api(`/api/engines/${engine}/auth`, { method: "POST", body: JSON.stringify({ action: "restart" }) });
+        await loadEngines(true);
+        renderAccountPoolSlot(engine);
+        showToast("引擎已重启");
+      } catch (e) {
+        showToast(`重启引擎失败：${e.message || e}`, 4200);
+      } finally {
+        restore();
+      }
     };
   }
 }
@@ -4511,20 +4726,27 @@ function openLiveSettingsModal() {
   `);
   $("lv-cancel").onclick = closeModal;
   $("lv-save").onclick = async () => {
-    const payload = {
-      openai_ws_url: $("lv-oai-url").value.trim(),
-      openai_voice: state.selectedVoices.native_codex,
-      gemini_voice: state.selectedVoices.native_antigravity,
-    };
-    const gk = $("lv-gem-key").value.trim();
-    const ok = $("lv-oai-key").value.trim();
-    if (gk) payload.gemini_key = gk;
-    if (ok) payload.openai_key = ok;
-    const res = await api("/api/voice/config", { method: "POST", body: JSON.stringify(payload) });
-    state.voiceConfig.realtime = res.realtime;
-    populateLiveVoiceSelectors();
-    closeModal();
-    showToast("原生实时语音配置已保存，下次开启通话自动生效");
+    const restore = setBtnLoading($("lv-save"), "保存中…");
+    try {
+      const payload = {
+        openai_ws_url: $("lv-oai-url").value.trim(),
+        openai_voice: state.selectedVoices.native_codex,
+        gemini_voice: state.selectedVoices.native_antigravity,
+      };
+      const gk = $("lv-gem-key").value.trim();
+      const ok = $("lv-oai-key").value.trim();
+      if (gk) payload.gemini_key = gk;
+      if (ok) payload.openai_key = ok;
+      const res = await api("/api/voice/config", { method: "POST", body: JSON.stringify(payload) });
+      state.voiceConfig.realtime = res.realtime;
+      populateLiveVoiceSelectors();
+      closeModal();
+      showToast("原生实时语音配置已保存，下次开启通话自动生效");
+    } catch (e) {
+      showToast(`保存实时配置失败：${e.message || e}`, 4000);
+    } finally {
+      restore();
+    }
   };
 }
 
@@ -4855,6 +5077,7 @@ function autoGrowInput() {
   inp.style.height = Math.min(200, Math.max(44, inp.scrollHeight)) + "px";
   updateComposerActionBtn();
   renderRoutingPreview();
+  if (state.crossReviewMode) renderCrossReviewBar(false);
 }
 
 async function sendCurrentMessage() {
@@ -4969,10 +5192,18 @@ async function handleMentionAutocomplete() {
   const items = [
     ...roomMems.map((id) => ({
       label: mentionTag[id] || `@${id}`,
-      sub: `仅唤醒 ${agentMeta(id).name}`,
+      sub: state.crossReviewMode
+        ? `在评审说明中提及 ${agentMeta(id).name}（参评名单以上方勾选为准）`
+        : `仅唤醒 ${agentMeta(id).name}`,
       insert: `${mentionTag[id] || `@${id}`} `,
     })),
-    ...(roomMems.length > 1 ? [{ label: "@全体", sub: "同时询问群内所有伙伴", insert: "@全体 " }] : []),
+    ...(roomMems.length > 1
+      ? [{
+          label: "@全体",
+          sub: state.crossReviewMode ? "提及全体伙伴（参评名单以上方勾选为准）" : "同时询问群内所有伙伴",
+          insert: "@全体 ",
+        }]
+      : []),
   ].filter((x) => !q || x.label.toLowerCase().includes(q.toLowerCase()));
 
   if (state.activeRoomId) {
@@ -5006,12 +5237,28 @@ function hideMentionPopup() { $("mention-popup").classList.add("hidden"); }
 
 async function refreshGitDiff() {
   if (!state.activeRoomId) return;
+  const btn = $("btn-refresh-diff");
+  const startedAt = Date.now();
+  if (btn) {
+    btn.classList.add("refreshing");
+    btn.disabled = true;
+  }
   try {
     const res = await api(`/api/rooms/${state.activeRoomId}/git`);
     $("diff-status-summary").textContent = res.is_git ? "Git 仓库变更" : "当前目录非 Git 仓库";
     $("git-status-box").textContent = res.status || "（工作区干净）";
     $("git-diff-box").textContent = res.diff || "（暂无 diff）";
-  } catch {}
+  } catch {
+  } finally {
+    const elapsed = Date.now() - startedAt;
+    if (elapsed < 360) {
+      await new Promise((resolve) => setTimeout(resolve, 360 - elapsed));
+    }
+    if (btn) {
+      btn.classList.remove("refreshing");
+      btn.disabled = false;
+    }
+  }
 }
 
 // ---------- Wiring Events ----------
@@ -5218,8 +5465,15 @@ function wireEvents() {
       `);
       $("ws-ok").onclick = async () => {
         const dir = $("ws-manual").value.trim();
-        if (dir && state.activeRoomId) await api(`/api/rooms/${state.activeRoomId}`, { method: "PATCH", body: JSON.stringify({ workspace_dir: dir }) });
-        closeModal();
+        const restore = setBtnLoading($("ws-ok"), "切换中…");
+        try {
+          if (dir && state.activeRoomId) await api(`/api/rooms/${state.activeRoomId}`, { method: "PATCH", body: JSON.stringify({ workspace_dir: dir }) });
+          closeModal();
+        } catch (err) {
+          showToast("切换目录失败：" + (err.message || err));
+        } finally {
+          restore();
+        }
       };
     }
   };
@@ -5383,12 +5637,22 @@ function wireEvents() {
   $("btn-voice").onclick = toggleComposerVoice;
 
   // Unified Morphing Send / Stop Button (Antigravity-style: ■ when busy & empty, ↑ when typing!)
-  const doStopAll = () => state.activeRoomId && api(`/api/rooms/${state.activeRoomId}/stop`, { method: "POST", body: JSON.stringify({}) });
+  const doStopAll = async (triggerBtn = null) => {
+    if (!state.activeRoomId) return;
+    const restore = setBtnLoading(triggerBtn, "中止中…");
+    try {
+      await api(`/api/rooms/${state.activeRoomId}/stop`, { method: "POST", body: JSON.stringify({}) });
+    } catch (err) {
+      showToast("中止失败：" + (err.message || err));
+    } finally {
+      restore();
+    }
+  };
   $("btn-send").onclick = () => {
     if (isStopActionMode()) doStopAll();
     else sendCurrentMessage();
   };
-  $("btn-stop-top").onclick = doStopAll;
+  $("btn-stop-top").onclick = () => doStopAll($("btn-stop-top"));
 
   const inp = $("composer-input");
   inp.addEventListener("keydown", (e) => {

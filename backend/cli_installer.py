@@ -18,17 +18,25 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import zipfile
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlparse
 
 import httpx
 
 from .codex_adapter import _get_windows_proxy_env
+from .version import FAST_MIRROR_PREFIXES
+
+CLI_SWARM_CONNS = 16
+CLI_CHUNK_BYTES = 512 * 1024  # 512 KB HTTP Range slices
+CLI_MIN_PARALLEL_BYTES = 2 * 1024 * 1024  # Split binaries >= 2 MB into parallel Range slices
 
 BroadcastFn = Callable[[dict[str, Any]], Awaitable[None]]
 BeforeReplaceFn = Callable[[str], Awaitable[None]]
@@ -248,6 +256,226 @@ class CliInstallerManager:
         )
         return {"ok": True, "state": st}
 
+    async def _probe_download_route(
+        self, label: str, url: str, proxy_url: str | None, headers: dict[str, str]
+    ) -> dict[str, Any] | None:
+        """Fast 128 KB Range probe to detect Range support, total size, and real link throughput."""
+        timeout = httpx.Timeout(connect=10.0, read=12.0, write=10.0, pool=10.0)
+        try:
+            async with httpx.AsyncClient(
+                proxy=proxy_url,
+                follow_redirects=True,
+                timeout=timeout,
+                limits=httpx.Limits(max_connections=4, max_keepalive_connections=2),
+            ) as probe_client:
+                t0 = time.monotonic()
+                async with probe_client.stream(
+                    "GET",
+                    url,
+                    headers={**headers, "Range": "bytes=0-131071"},
+                ) as resp:
+                    if resp.status_code not in (200, 206):
+                        return None
+                    got = 0
+                    async for ch in resp.aiter_bytes(65536):
+                        got += len(ch)
+                        if got >= 131072:
+                            break
+                    dt = max(time.monotonic() - t0, 0.02)
+                    total = 0
+                    cr = resp.headers.get("content-range") or ""
+                    m = re.search(r"/(\d+)$", cr)
+                    if m:
+                        total = int(m.group(1))
+                    elif resp.status_code == 200 and (resp.headers.get("content-length") or "").isdigit():
+                        total = int(resp.headers["content-length"])
+                    supports_range = resp.status_code == 206 or (
+                        "bytes" in (resp.headers.get("accept-ranges") or "").lower()
+                    )
+                    return {
+                        "label": label,
+                        "url": str(resp.url),
+                        "orig_url": url,
+                        "proxy_url": proxy_url,
+                        "bps": got / dt,
+                        "total": total,
+                        "supports_range": supports_range,
+                    }
+        except Exception:
+            return None
+
+    async def _parallel_range_download(
+        self,
+        routes: list[dict[str, Any]],
+        tmp_path: Path,
+        total: int,
+        engine: str,
+        *,
+        headers: dict[str, str],
+        version: str = "",
+    ) -> None:
+        """16-worker work-stealing HTTP Range downloader across one or more healthy routes."""
+        slices: list[tuple[int, int]] = []
+        pos = 0
+        while pos < total:
+            end = min(total - 1, pos + CLI_CHUNK_BYTES - 1)
+            slices.append((pos, end))
+            pos = end + 1
+
+        queue: asyncio.Queue[tuple[int, int]] = asyncio.Queue()
+        for sl in slices:
+            queue.put_nowait(sl)
+
+        with tmp_path.open("wb") as fp:
+            fp.truncate(total)
+
+        fh = tmp_path.open("r+b")
+        write_lock = threading.Lock()
+        downloaded = 0
+        t_start = time.monotonic()
+        win_t = t_start
+        win_b = 0
+        smooth_bps = 0.0
+        n_workers = min(CLI_SWARM_CONNS, len(slices))
+        route_note = (
+            f"多线 {n_workers} 线程加速（{len(routes)} 线路）"
+            if len(routes) > 1
+            else f"{routes[0]['label']} · {n_workers} 线程加速"
+        )
+        await self._emit(
+            engine,
+            force=True,
+            stage="downloading",
+            version=version,
+            downloaded_bytes=0,
+            total_bytes=total,
+            percent=0.0,
+            speed_bps=0,
+            eta_sec=None,
+            message=f"正在下载 {CLI_INSTALL_META[engine]['name']}"
+            + (f" v{version}" if version else "")
+            + f"（{route_note}）…",
+        )
+
+        # Build one pooled client per distinct route proxy configuration
+        route_clients: list[tuple[dict[str, Any], httpx.AsyncClient]] = []
+        timeout = httpx.Timeout(connect=20.0, read=45.0, write=20.0, pool=20.0)
+        for rt in routes:
+            c = httpx.AsyncClient(
+                proxy=rt["proxy_url"],
+                follow_redirects=True,
+                timeout=timeout,
+                limits=httpx.Limits(max_connections=CLI_SWARM_CONNS + 4, max_keepalive_connections=CLI_SWARM_CONNS),
+            )
+            route_clients.append((rt, c))
+
+        first_error: list[BaseException] = []
+
+        async def _worker(wid: int) -> None:
+            nonlocal downloaded, win_t, win_b, smooth_bps
+            primary_idx = wid % len(route_clients)
+            while True:
+                if first_error:
+                    return
+                try:
+                    start, end = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                expected_len = end - start + 1
+                ok = False
+                last_exc: Exception | None = None
+                for attempt in range(3):
+                    rt, cli = route_clients[(primary_idx + attempt) % len(route_clients)]
+                    req_url = rt["url"] if attempt == 0 else rt["orig_url"]
+                    got_in_attempt = 0
+                    try:
+                        async with cli.stream(
+                            "GET",
+                            req_url,
+                            headers={**headers, "Range": f"bytes={start}-{end}"},
+                        ) as resp:
+                            if resp.status_code != 206:
+                                raise RuntimeError(f"Range HTTP {resp.status_code}")
+                            buf = bytearray()
+                            async for chunk in resp.aiter_bytes(131072):
+                                if not chunk:
+                                    continue
+                                buf.extend(chunk)
+                                n = len(chunk)
+                                got_in_attempt += n
+                                downloaded += n
+                                win_b += n
+                                now = time.monotonic()
+                                dt = now - win_t
+                                if dt >= 0.25:
+                                    inst_bps = win_b / dt
+                                    smooth_bps = inst_bps if smooth_bps <= 0 else (smooth_bps * 0.65 + inst_bps * 0.35)
+                                    win_t = now
+                                    win_b = 0
+                                elif smooth_bps <= 0 and (now - t_start) > 0.08:
+                                    smooth_bps = downloaded / max(0.08, now - t_start)
+                                pct = round(min(99.9, (downloaded / total) * 100.0), 1)
+                                eta = (
+                                    max(0, int(round((total - downloaded) / smooth_bps)))
+                                    if smooth_bps > 1024
+                                    else None
+                                )
+                                await self._emit(
+                                    engine,
+                                    force=False,
+                                    stage="downloading",
+                                    version=version,
+                                    downloaded_bytes=min(downloaded, total),
+                                    total_bytes=total,
+                                    percent=pct,
+                                    speed_bps=int(smooth_bps),
+                                    eta_sec=eta,
+                                )
+                            if len(buf) != expected_len:
+                                raise RuntimeError(f"分片长度不完整 ({len(buf)}/{expected_len})")
+                            with write_lock:
+                                fh.seek(start)
+                                fh.write(buf)
+                            ok = True
+                            break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        if got_in_attempt:
+                            downloaded = max(0, downloaded - got_in_attempt)
+                        last_exc = exc
+                        await asyncio.sleep(0.25 * (attempt + 1))
+                if not ok:
+                    first_error.append(last_exc or RuntimeError("分片下载失败"))
+                    return
+
+        try:
+            tasks = [asyncio.create_task(_worker(i)) for i in range(n_workers)]
+            try:
+                await asyncio.gather(*tasks)
+            except BaseException:
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+            if first_error:
+                raise first_error[0]
+        finally:
+            try:
+                fh.close()
+            except Exception:
+                pass
+            await asyncio.gather(*(c.aclose() for _, c in route_clients), return_exceptions=True)
+
+    @staticmethod
+    def _hash_file_sync(path: Path, algo: str) -> str:
+        h = hashlib.new(algo)
+        with path.open("rb") as fp:
+            for chunk in iter(lambda: fp.read(512 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest().lower()
+
     async def _stream_download(
         self,
         client: httpx.AsyncClient,
@@ -260,90 +488,156 @@ class CliInstallerManager:
         expected_hash: str = "",
         version: str = "",
     ) -> bool:
-        """Stream a file to `dest_path` while updating exact bytes, %, rolling speed, and ETA."""
+        """Download a CLI binary via 16-connection HTTP Range acceleration (plus GitHub mirror racing for Codex)
+        with transparent fallback to single-stream download, real-time progress, and SHA verification."""
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = dest_path.with_suffix(dest_path.suffix + ".part")
-        hasher = hashlib.new(hash_algo) if hash_algo else None
         headers = {"User-Agent": "Aether-Desk-Installer/1.6"}
-        downloaded = 0
+        proxy_url = _get_proxy_url()
         total = max(0, int(expected_total or 0))
-        t_start = time.monotonic()
-        win_t = t_start
-        win_b = 0
-        smooth_bps = 0.0
+        is_local = (urlparse(url).hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
 
         try:
-            async with client.stream("GET", url, headers=headers) as resp:
-                if resp.status_code >= 400:
-                    body = (await resp.aread()).decode("utf-8", errors="replace")[:200]
-                    raise RuntimeError(f"下载失败 (HTTP {resp.status_code}): {body}")
-                cl = resp.headers.get("content-length")
-                if cl and cl.isdigit():
-                    total = int(cl)
-                await self._emit(
-                    engine,
-                    force=True,
-                    stage="downloading",
-                    version=version,
-                    downloaded_bytes=0,
-                    total_bytes=total,
-                    percent=0.0,
-                    speed_bps=0,
-                    eta_sec=None,
-                    message=f"正在下载 {CLI_INSTALL_META[engine]['name']}" + (f" v{version}" if version else "") + "…",
+            # 1. For binaries >= 2MB (or unknown size), probe Range support & race fastest route(s)
+            chosen_routes: list[dict[str, Any]] = []
+            if total == 0 or total >= CLI_MIN_PARALLEL_BYTES:
+                candidates: list[tuple[str, str, str | None]] = []
+                if is_local:
+                    candidates.append(("本地源", url, None))
+                elif url.lower().startswith("https://github.com/"):
+                    # Codex GitHub Release: race domestic GitHub CDN mirrors + proxy/direct GitHub!
+                    for pfx in FAST_MIRROR_PREFIXES:
+                        host = urlparse(pfx).hostname or pfx
+                        m_url = pfx.rstrip("/") + "/" + url
+                        candidates.append((host, m_url, None))
+                    candidates.append(("GitHub 官方源", url, proxy_url))
+                else:
+                    candidates.append(("官方代理源" if proxy_url else "官方直连", url, proxy_url))
+                    if proxy_url:
+                        candidates.append(("官方直连", url, None))
+
+                probed = await asyncio.gather(
+                    *(self._probe_download_route(lbl, u, prx, headers) for lbl, u, prx in candidates)
                 )
-                with tmp_path.open("wb") as fp:
-                    async for chunk in resp.aiter_bytes(chunk_size=131072):
-                        if not chunk:
-                            continue
-                        fp.write(chunk)
-                        if hasher is not None:
-                            hasher.update(chunk)
-                        n = len(chunk)
-                        downloaded += n
-                        win_b += n
-                        now = time.monotonic()
-                        dt = now - win_t
-                        if dt >= 0.25:
-                            inst_bps = win_b / dt
-                            smooth_bps = inst_bps if smooth_bps <= 0 else (smooth_bps * 0.65 + inst_bps * 0.35)
-                            win_t = now
-                            win_b = 0
-                        elif smooth_bps <= 0 and (now - t_start) > 0.08:
-                            smooth_bps = downloaded / max(0.08, now - t_start)
-                        pct = round(min(99.9, (downloaded / total) * 100.0), 1) if total > 0 else 0.0
-                        eta = (
-                            max(0, int(round((total - downloaded) / smooth_bps)))
-                            if (total > 0 and smooth_bps > 1024)
-                            else None
-                        )
-                        await self._emit(
-                            engine,
-                            force=False,
-                            stage="downloading",
-                            version=version,
-                            downloaded_bytes=downloaded,
-                            total_bytes=total,
-                            percent=pct,
-                            speed_bps=int(smooth_bps),
-                            eta_sec=eta,
-                        )
+                good = [r for r in probed if r is not None]
+                good.sort(key=lambda r: r["bps"], reverse=True)
+                if good:
+                    if good[0]["total"] > 0:
+                        total = good[0]["total"]
+                    range_routes = [r for r in good if r["supports_range"]]
+                    if range_routes and total >= CLI_MIN_PARALLEL_BYTES:
+                        # Keep top 3 healthy fast routes (within 25% of top route speed) for aggregate swarm
+                        top_bps = range_routes[0]["bps"]
+                        chosen_routes = [
+                            r for r in range_routes[:3] if r["bps"] >= top_bps * 0.25
+                        ] or [range_routes[0]]
+
+            used_parallel = False
+            if chosen_routes and total >= CLI_MIN_PARALLEL_BYTES:
+                try:
+                    await self._parallel_range_download(
+                        chosen_routes,
+                        tmp_path,
+                        total,
+                        engine,
+                        headers=headers,
+                        version=version,
+                    )
+                    used_parallel = True
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    # Seamless fallback to single stream if any upstream CDN rejects Range mid-flight
+                    used_parallel = False
+                    if tmp_path.exists():
+                        try:
+                            tmp_path.unlink()
+                        except Exception:
+                            pass
+
+            downloaded = total if used_parallel else 0
+            hasher = hashlib.new(hash_algo) if (hash_algo and not used_parallel) else None
+
+            if not used_parallel:
+                t_start = time.monotonic()
+                win_t = t_start
+                win_b = 0
+                smooth_bps = 0.0
+                async with client.stream("GET", url, headers=headers) as resp:
+                    if resp.status_code >= 400:
+                        body = (await resp.aread()).decode("utf-8", errors="replace")[:200]
+                        raise RuntimeError(f"下载失败 (HTTP {resp.status_code}): {body}")
+                    cl = resp.headers.get("content-length")
+                    if cl and cl.isdigit():
+                        total = int(cl)
+                    await self._emit(
+                        engine,
+                        force=True,
+                        stage="downloading",
+                        version=version,
+                        downloaded_bytes=0,
+                        total_bytes=total,
+                        percent=0.0,
+                        speed_bps=0,
+                        eta_sec=None,
+                        message=f"正在下载 {CLI_INSTALL_META[engine]['name']}" + (f" v{version}" if version else "") + "…",
+                    )
+                    with tmp_path.open("wb") as fp:
+                        async for chunk in resp.aiter_bytes(chunk_size=131072):
+                            if not chunk:
+                                continue
+                            fp.write(chunk)
+                            if hasher is not None:
+                                hasher.update(chunk)
+                            n = len(chunk)
+                            downloaded += n
+                            win_b += n
+                            now = time.monotonic()
+                            dt = now - win_t
+                            if dt >= 0.25:
+                                inst_bps = win_b / dt
+                                smooth_bps = inst_bps if smooth_bps <= 0 else (smooth_bps * 0.65 + inst_bps * 0.35)
+                                win_t = now
+                                win_b = 0
+                            elif smooth_bps <= 0 and (now - t_start) > 0.08:
+                                smooth_bps = downloaded / max(0.08, now - t_start)
+                            pct = round(min(99.9, (downloaded / total) * 100.0), 1) if total > 0 else 0.0
+                            eta = (
+                                max(0, int(round((total - downloaded) / smooth_bps)))
+                                if (total > 0 and smooth_bps > 1024)
+                                else None
+                            )
+                            await self._emit(
+                                engine,
+                                force=False,
+                                stage="downloading",
+                                version=version,
+                                downloaded_bytes=downloaded,
+                                total_bytes=total,
+                                percent=pct,
+                                speed_bps=int(smooth_bps),
+                                eta_sec=eta,
+                            )
 
             final_total = total or downloaded
             sha_ok = False
-            if hasher is not None and expected_hash:
+            if hash_algo and expected_hash:
                 await self._emit(
                     engine,
                     force=True,
                     stage="verifying",
-                    downloaded_bytes=downloaded,
+                    downloaded_bytes=final_total,
                     total_bytes=final_total,
                     percent=100.0,
                     speed_bps=0,
                     eta_sec=0,
                     message=f"正在校验 {hash_algo.upper()} 文件完整性…",
                 )
-                actual = hasher.hexdigest().lower()
+                actual = (
+                    hasher.hexdigest().lower()
+                    if hasher is not None
+                    else await asyncio.to_thread(self._hash_file_sync, tmp_path, hash_algo)
+                )
                 if actual != expected_hash.strip().lower():
                     raise RuntimeError(f"{hash_algo.upper()} 校验不匹配（下载文件可能已损坏），请重试。")
                 sha_ok = True
@@ -410,14 +704,17 @@ class CliInstallerManager:
                 error="",
             )
         except Exception as exc:
+            err_txt = str(exc) or type(exc).__name__
+            if not proxy_url and any(k in err_txt.lower() for k in ("timeout", "connect", "ssl", "reset", "eof")):
+                err_txt = f"{err_txt}（提示：未检测到系统代理，官方海外源建议开启代理后重试）"
             await self._emit(
                 engine,
                 force=True,
                 stage="error",
                 speed_bps=0,
                 eta_sec=None,
-                error=str(exc)[:320],
-                message=f"安装失败：{str(exc)[:220]}",
+                error=err_txt[:340],
+                message=f"安装失败：{err_txt[:240]}",
             )
 
     # ---------- Per-Engine Official Installers ----------
