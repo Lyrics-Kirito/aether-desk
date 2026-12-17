@@ -12,7 +12,7 @@
 
 **让 Codex、Antigravity、Claude Code、Muse、DeepSeek Harness 与豆包坐在同一个群聊里——共享上下文、自主分工、交叉核验、多账号原生隔离无感接力、实时多人语音协作。**
 
-[立即下载 v1.6.3 安装包](https://github.com/Lyrics-Kirito/aether-desk/releases/latest) · [实机界面预览](#实机界面一览) · [六大引擎多账号隔离](#2-多账号池wsl-2-原生隔离与多维额度智能切换) · [核心能力矩阵](#多维度核心能力全景) · [系统架构](#系统架构) · [新电脑兼容速查](#安装与上手) · [版本演进](CHANGELOG.md)
+[立即下载 v1.6.4 安装包](https://github.com/Lyrics-Kirito/aether-desk/releases/latest) · [实机界面预览](#实机界面一览) · [六大引擎多账号隔离](#2-多账号池wsl-2-原生隔离与多维额度智能切换) · [核心能力矩阵](#多维度核心能力全景) · [系统架构](#系统架构) · [新电脑兼容速查](#安装与上手) · [版本演进](CHANGELOG.md)
 
 </div>
 

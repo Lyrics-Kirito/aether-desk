@@ -18,6 +18,9 @@ APP_USER_MODEL_ID = "Aether.StarIsle.Desktop.1"
 SINGLE_INSTANCE_MUTEX = "Local\\AetherStarIsleSingleInstance_8E92D6F4"
 MIN_WIN_W = 920
 MIN_WIN_H = 600
+DEFAULT_LOGICAL_W = 1440
+DEFAULT_LOGICAL_H = 900
+WINDOW_STATE_DPI_VER = 2
 
 _ICON_HANDLES: list[int] = []
 _MUTEX_HANDLE: int = 0
@@ -329,6 +332,19 @@ def _get_primary_work_area() -> tuple[int, int, int, int]:
 
 
 def _get_primary_dpi_scale() -> float:
+    """Return live effective DPI scale factor of the primary monitor (1.0, 1.25, 1.5, 1.75, 2.0...)."""
+    try:
+        user32 = ctypes.windll.user32
+        shcore = ctypes.windll.shcore
+        hmon = user32.MonitorFromPoint(_POINT(0, 0), 1)  # MONITOR_DEFAULTTOPRIMARY
+        if hmon:
+            dx = ctypes.c_uint(0)
+            dy = ctypes.c_uint(0)
+            if shcore.GetDpiForMonitor(ctypes.c_void_p(hmon), 0, ctypes.byref(dx), ctypes.byref(dy)) == 0:
+                if dx.value >= 96:
+                    return float(dx.value) / 96.0
+    except Exception:
+        pass
     try:
         dpi = ctypes.windll.user32.GetDpiForSystem()
         if dpi and dpi >= 96:
@@ -338,16 +354,40 @@ def _get_primary_dpi_scale() -> float:
     return 1.0
 
 
-def _compute_default_bounds() -> tuple[int, int, int, int]:
-    """Compute a crisp, comfortably upper-centered initial frame inside the primary work area."""
-    wl, wt, wr, wb = _get_primary_work_area()
-    ww = max(MIN_WIN_W, wr - wl)
-    wh = max(MIN_WIN_H, wb - wt)
-    w = min(max(MIN_WIN_W, int(ww * 0.78)), 1440, max(MIN_WIN_W, ww - 24))
-    h = min(max(MIN_WIN_H, int(wh * 0.84)), 900, max(MIN_WIN_H, wh - 24))
-    x = wl + (ww - w) // 2
+def _get_window_dpi_scale(hwnd: int = 0) -> float:
+    if hwnd:
+        try:
+            dpi = int(ctypes.windll.user32.GetDpiForWindow(hwnd) or 0)
+            if dpi >= 96:
+                return float(dpi) / 96.0
+        except Exception:
+            pass
+    return _get_primary_dpi_scale()
+
+
+def _compute_default_bounds(
+    work_area: tuple[int, int, int, int] | None = None,
+    dpi_scale: float | None = None,
+) -> tuple[int, int, int, int]:
+    """Compute a crisp, DPI-scaled initial window matching ~1440x900 logical px across all 100%-200% displays."""
+    wl, wt, wr, wb = work_area if work_area is not None else _get_primary_work_area()
+    scale = max(1.0, float(dpi_scale if dpi_scale is not None else _get_primary_dpi_scale()))
+    ww = max(640, wr - wl)
+    wh = max(480, wb - wt)
+
+    margin = int(round(28 * scale))
+    max_w = max(640, ww - margin)
+    max_h = max(480, wh - margin)
+    target_w = int(round(DEFAULT_LOGICAL_W * scale))
+    target_h = int(round(DEFAULT_LOGICAL_H * scale))
+    cap_w = int(round(1520 * scale))
+    cap_h = int(round(940 * scale))
+
+    w = min(max(target_w, int(ww * 0.78)), cap_w, max_w)
+    h = min(max(target_h, int(wh * 0.85)), cap_h, max_h)
+    x = wl + max(0, (ww - w) // 2)
     # Slightly above geometric center so the window sits comfortably high above the taskbar like Antigravity
-    y = wt + max(16, (wh - h) // 2 - 14)
+    y = wt + max(int(round(14 * scale)), (wh - h) // 2 - int(round(14 * scale)))
     if y + h > wb - 8:
         y = max(wt, wb - h - 8)
     return int(x), int(y), int(w), int(h)
@@ -399,19 +439,32 @@ def _load_window_state() -> dict[str, Any] | None:
         w = int(data["w"])
         h = int(data["h"])
         maximized = bool(data.get("maximized", False))
-        return {"x": x, "y": y, "w": w, "h": h, "maximized": maximized}
+        dpi_v = int(data.get("dpi_v") or 1)
+        return {"x": x, "y": y, "w": w, "h": h, "maximized": maximized, "dpi_v": dpi_v}
     except Exception:
         return None
 
 
+def _is_legacy_hidpi_squished(saved: dict[str, Any], dpi_scale: float) -> bool:
+    """Detect legacy v1.6.3-and-earlier window_state.json that was hard-capped at 1440x900 physical px on HiDPI."""
+    if int(saved.get("dpi_v") or 1) >= WINDOW_STATE_DPI_VER:
+        return False
+    if dpi_scale <= 1.05:
+        return False
+    logical_w = saved["w"] / dpi_scale
+    logical_h = saved["h"] / dpi_scale
+    return saved["w"] <= 1450 and saved["h"] <= 920 and (logical_w < 1180 or logical_h < 740)
+
+
 def _resolve_initial_bounds() -> tuple[int, int, int, int, bool]:
+    scale = _get_primary_dpi_scale()
     saved = _load_window_state()
-    if saved:
+    if saved and not _is_legacy_hidpi_squished(saved, scale):
         valid = _validate_bounds_on_monitors(saved["x"], saved["y"], saved["w"], saved["h"])
         if valid is not None:
             x, y, w, h = valid
             return x, y, w, h, bool(saved["maximized"])
-    x, y, w, h = _compute_default_bounds()
+    x, y, w, h = _compute_default_bounds(dpi_scale=scale)
     return x, y, w, h, False
 
 
@@ -461,6 +514,7 @@ def _save_window_state(hwnd: int | None = None, force_maximized: bool | None = N
             "w": bounds[2],
             "h": bounds[3],
             "maximized": is_max,
+            "dpi_v": WINDOW_STATE_DPI_VER,
         }
         WINDOW_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
         tmp = WINDOW_STATE_PATH.with_suffix(".json.tmp")
@@ -773,6 +827,9 @@ class DesktopBridge:
             user32.GetWindowRect(hwnd, ctypes.byref(rect))
             start_cx, start_cy = pt.x, pt.y
             sl, st, sr, sb = rect.left, rect.top, rect.right, rect.bottom
+            scale = _get_window_dpi_scale(hwnd)
+            min_w = int(round(MIN_WIN_W * scale))
+            min_h = int(round(MIN_WIN_H * scale))
             SWP_FLAGS = 0x0004 | 0x0010  # NOZORDER | NOACTIVATE
 
             while user32.GetAsyncKeyState(0x01) & 0x8000:
@@ -780,13 +837,13 @@ class DesktopBridge:
                 dx, dy = pt.x - start_cx, pt.y - start_cy
                 l, t, r, b = sl, st, sr, sb
                 if "w" in edge:
-                    l = min(sr - MIN_WIN_W, sl + dx)
+                    l = min(sr - min_w, sl + dx)
                 if "e" in edge:
-                    r = max(sl + MIN_WIN_W, sr + dx)
+                    r = max(sl + min_w, sr + dx)
                 if "n" in edge:
-                    t = min(sb - MIN_WIN_H, st + dy)
+                    t = min(sb - min_h, st + dy)
                 if "s" in edge:
-                    b = max(st + MIN_WIN_H, sb + dy)
+                    b = max(st + min_h, sb + dy)
                 user32.SetWindowPos(hwnd, 0, l, t, r - l, b - t, SWP_FLAGS)
                 resized = True
                 time.sleep(0.005)
@@ -900,8 +957,10 @@ def main() -> None:
     scale = _get_primary_dpi_scale()
     logical_x = int(round(init_x / scale))
     logical_y = int(round(init_y / scale))
-    logical_w = max(MIN_WIN_W, int(round(init_w / scale)))
-    logical_h = max(MIN_WIN_H, int(round(init_h / scale)))
+    logical_w = max(640, int(round(init_w / scale)))
+    logical_h = max(480, int(round(init_h / scale)))
+    min_logical_w = min(MIN_WIN_W, logical_w)
+    min_logical_h = min(MIN_WIN_H, logical_h)
 
     port = _find_free_port(18765)
     backend_state: dict[str, Any] = {
@@ -998,7 +1057,7 @@ def main() -> None:
         y=logical_y,
         width=logical_w,
         height=logical_h,
-        min_size=(MIN_WIN_W, MIN_WIN_H),
+        min_size=(min_logical_w, min_logical_h),
         resizable=True,
         frameless=True,
         easy_drag=False,
