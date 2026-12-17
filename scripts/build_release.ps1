@@ -182,6 +182,21 @@ $LatestObj = [ordered]@{
 }
 $LatestObj | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $Root "release\latest.json") -Encoding UTF8
 
+# Auto-prune older local release packages so only the latest version remains on disk
+$KeepReleaseFiles = @($SetupName, $PatchName, $HotPatchName, "latest.json", "SHA256SUMS.txt")
+$PrunedCount = 0
+$PrunedBytes = [int64]0
+Get-ChildItem -LiteralPath (Join-Path $Root "release") -File -Force | Where-Object {
+    ($KeepReleaseFiles -notcontains $_.Name) -and ($_.Name -match '^Aether-(Setup|Patch|HotPatch)-.*\.(exe|zip)$')
+} | ForEach-Object {
+    $PrunedBytes += $_.Length
+    $PrunedCount += 1
+    Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+}
+if ($PrunedCount -gt 0) {
+    Write-Host ("  Pruned old pkgs : {0} files freed ({1:N2} MB)" -f $PrunedCount, ($PrunedBytes / 1MB)) -ForegroundColor DarkGray
+}
+
 Write-Host ""
 Write-Host "BUILD SUCCESSFUL:" -ForegroundColor Green
 Write-Host "  Tier 1 HotPatch : $HotPatchPath ($([math]::Round($HotSize/1KB, 1)) KB)"
