@@ -5650,8 +5650,9 @@ function renderMobileAppBanner() {
   const isAndroid = /Android/i.test(ua);
   const apkReady = Boolean(state.remoteStatus?.android_apk_available);
 
-  const verTag = escapeHtml(state.platform?.version || "latest");
-  const apkUrl = `/api/remote/download/android?v=${encodeURIComponent(verTag)}&t=${Date.now()}`;
+  const apkVer = String(state.remoteStatus?.android_apk_version || state.platform?.version || "latest");
+  const verTag = escapeHtml(apkVer);
+  const apkUrl = `/api/remote/download/android?v=${encodeURIComponent(apkVer)}&t=${Date.now()}`;
   const apkFile = `Aether-Android-v${verTag}.apk`;
 
   if (isAndroid && apkReady) {
@@ -5709,15 +5710,16 @@ function openAddToHomeScreenGuide() {
   if (isNativeMobileApp() || isStandalone) {
     bodyHtml = `<div class="pwa-step-card"><span class="pwa-step-badge">已安装独立版</span><br/>您当前已经在「星屿 · Aether」全屏独立应用中运行！</div>`;
   } else if (isAndroid || (!isIOS && apkReady)) {
-    const verTxt = escapeHtml(state.platform?.version || "latest");
+    const apkVer = String(state.remoteStatus?.android_apk_version || state.platform?.version || "latest");
+    const verTxt = escapeHtml(apkVer);
     bodyHtml = `
       <div class="pwa-step-card" style="display:flex;flex-direction:column;gap:10px">
         <div>
-          <span class="pwa-step-badge">推荐 · 真原生安卓独立 App（约 ${apkKb} KB）</span><br/>
+          <span class="pwa-step-badge">推荐 · 真原生安卓独立 App（v${verTxt} · 约 ${apkKb} KB）</span><br/>
           像 ChatGPT / Gemini 手机 App 一样独立全屏运行，彻底告别浏览器地址栏与底部广告栏，内置原生扫码直连，且界面自动随电脑端热更！
         </div>
         ${apkReady
-          ? `<a href="/api/remote/download/android?v=${encodeURIComponent(state.platform?.version || "latest")}&t=${Date.now()}" download="Aether-Android-v${verTxt}.apk" class="pwa-action-btn primary"><span>⬇️ 第 1 步：下载并安装「星屿」安卓 App (v${verTxt})</span><span class="pwa-action-arrow">›</span></a>`
+          ? `<a href="/api/remote/download/android?v=${encodeURIComponent(apkVer)}&t=${Date.now()}" download="Aether-Android-v${verTxt}.apk" class="pwa-action-btn primary"><span>⬇️ 第 1 步：下载并安装「星屿」安卓 App (v${verTxt})</span><span class="pwa-action-arrow">›</span></a>`
           : `<div class="muted-text">当前电脑尚未内置 APK，请将电脑端星屿更新至最新版</div>`}
         <a href="${escapeHtml(deepLink)}" id="btn-guide-open-native" class="pwa-action-btn accent"><span>🚀 第 2 步：已装好，一键唤起星屿 App 自动绑定</span><span class="pwa-action-arrow">›</span></a>
         <button type="button" id="btn-guide-copy-pair" class="pwa-action-btn outline"><span>📋 复制配对链接（打开 App 时会自动识别剪贴板）</span><span class="pwa-action-arrow">›</span></button>

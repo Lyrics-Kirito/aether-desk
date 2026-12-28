@@ -23,6 +23,8 @@ import socket
 import threading
 import time
 import uuid
+import zipfile
+from pathlib import Path
 from typing import Any, Callable
 from xml.sax.saxutils import escape as _xml_escape
 
@@ -30,6 +32,7 @@ from .paths import get_frontend_dir
 from .platform_compat import get_lan_ipv4_addresses
 from .public_tunnel import PublicTunnelManager
 from .store import Store
+from .version import APP_VERSION
 
 REMOTE_SETTINGS_KEY = "remote_access_config"
 REMOTE_COOKIE_NAME = "aether_remote_session"
@@ -357,6 +360,30 @@ def _is_mesh_cgnat_ip(ip: str) -> bool:
         return addr in ipaddress.IPv4Network("100.64.0.0/10")
     except Exception:
         return False
+
+
+def get_embedded_android_apk_version(apk_path: Path | None = None) -> str:
+    """Read the exact `versionName` compiled inside `Aether-Android.apk` so UI labels,
+    downloaded filenames, and Android's package installer dialog ALWAYS match 100%."""
+    p = apk_path or (get_frontend_dir() / "Aether-Android.apk")
+    if not p.is_file():
+        return APP_VERSION
+    try:
+        with zipfile.ZipFile(p, "r") as zf:
+            if "assets/version.txt" in zf.namelist():
+                raw = zf.read("assets/version.txt").decode("utf-8", errors="ignore").strip().lstrip("vV")
+                if re.fullmatch(r"\d+\.\d+\.\d+(?:[-+.\w]*)?", raw):
+                    return raw
+            if "AndroidManifest.xml" in zf.namelist():
+                # Fallback: scan UTF-16LE string pool in compiled binary AXML for `X.Y.Z` near package name
+                data = zf.read("AndroidManifest.xml")
+                text16 = data.decode("utf-16le", errors="ignore")
+                m = re.search(r"(?<![\d.])(\d+\.\d+\.\d+)(?![\d.])", text16)
+                if m:
+                    return m.group(1)
+    except Exception:
+        pass
+    return APP_VERSION
 
 
 def _strip_host_port(host_header: str | None) -> str:
@@ -741,6 +768,7 @@ class RemoteAccessManager:
             apk_path = get_frontend_dir() / "Aether-Android.apk"
             apk_ok = apk_path.is_file() and apk_path.stat().st_size > 4096
             apk_size = apk_path.stat().st_size if apk_ok else 0
+            apk_ver = get_embedded_android_apk_version(apk_path) if apk_ok else APP_VERSION
             devices = [
                 {
                     "label": str(v.get("label") or v.get("ip") or "远程设备"),
@@ -772,6 +800,7 @@ class RemoteAccessManager:
                 "custom_qr_svg": custom_qr_svg,
                 "android_apk_available": apk_ok,
                 "android_apk_size": apk_size,
+                "android_apk_version": apk_ver,
             }
 
 

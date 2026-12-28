@@ -577,8 +577,9 @@ class AutoUpdater:
     async def _fetch_github_release(
         self, repo: str, mirror_mode: str = "auto"
     ) -> dict[str, Any]:
+        bust = int(time.time())
         raw_latest_json = (
-            f"https://github.com/{repo}/releases/latest/download/latest.json"
+            f"https://github.com/{repo}/releases/latest/download/latest.json?t={bust}"
         )
         api_url = f"https://api.github.com/repos/{repo}/releases/latest"
 
@@ -586,9 +587,19 @@ class AutoUpdater:
             pfx = self._resolve_mirror_prefix(mirror_mode)
             if pfx:
                 try:
-                    return await self._fetch_json_feed(
+                    res = await self._fetch_json_feed(
                         _build_mirror_url(raw_latest_json, pfx), use_proxy=False
                     )
+                    # If the selected mirror returned a stale CDN version <= local, double-check live GitHub API!
+                    if is_newer_version(res["version"], APP_VERSION):
+                        return res
+                    try:
+                        api_res = await self._fetch_github_api_direct(repo, api_url)
+                        if parse_semver(api_res["version"]) >= parse_semver(res["version"]):
+                            return api_res
+                    except Exception:
+                        pass
+                    return res
                 except Exception:
                     pass
 
@@ -604,17 +615,41 @@ class AutoUpdater:
             tasks.append(
                 asyncio.create_task(self._fetch_github_api_direct(repo, api_url))
             )
+            results: list[dict[str, Any]] = []
             last_err: Exception | None = None
+            best_res: dict[str, Any] | None = None
             try:
-                for fut in asyncio.as_completed(tasks):
-                    try:
-                        res = await fut
-                        for t in tasks:
-                            if not t.done():
-                                t.cancel()
-                        return res
-                    except Exception as exc:
-                        last_err = exc
+                # Race mirrors + live GitHub API, NEVER letting a fast stale CDN cache (<= APP_VERSION)
+                # cancel live GitHub API before it can report a brand-new release!
+                pending = set(tasks)
+                found_newer_at: float | None = None
+                while pending:
+                    wait_to = None
+                    if found_newer_at is not None:
+                        rem = 0.8 - (time.monotonic() - found_newer_at)
+                        if rem <= 0:
+                            break
+                        wait_to = rem
+                    elif best_res is not None:
+                        # A mirror returned <= APP_VERSION; wait up to 4.5s for live GitHub API to confirm!
+                        wait_to = 4.5
+                    done, pending = await asyncio.wait(
+                        pending, timeout=wait_to, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if not done:
+                        break
+                    for fut in done:
+                        try:
+                            res = fut.result()
+                            results.append(res)
+                            if best_res is None or parse_semver(res["version"]) > parse_semver(best_res["version"]):
+                                best_res = res
+                            if is_newer_version(res["version"], APP_VERSION) and found_newer_at is None:
+                                found_newer_at = time.monotonic()
+                        except Exception as exc:
+                            last_err = exc
+                if best_res is not None:
+                    return best_res
             finally:
                 for t in tasks:
                     if not t.done():
@@ -715,7 +750,12 @@ class AutoUpdater:
             use_proxy=(use_proxy and not is_local), timeout=10.0
         ) as client:
             resp = await client.get(
-                feed_url, headers={"User-Agent": f"Aether-Desktop/{APP_VERSION}"}
+                feed_url,
+                headers={
+                    "User-Agent": f"Aether-Desktop/{APP_VERSION}",
+                    "Cache-Control": "no-cache, no-store",
+                    "Pragma": "no-cache",
+                },
             )
             resp.raise_for_status()
             data = resp.json()

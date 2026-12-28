@@ -40,6 +40,7 @@ from .remote_access import (
     REMOTE_COOKIE_NAME,
     RemoteAccessManager,
     build_ios_mobileconfig,
+    get_embedded_android_apk_version,
     is_loopback_host,
 )
 from .store import Store
@@ -1879,7 +1880,8 @@ def api_remote_download_android() -> FileResponse:
     apk_path = FRONTEND_DIR / "Aether-Android.apk"
     if not apk_path.is_file():
         raise HTTPException(404, "当前版本未内嵌安卓客户端安装包，请更新至最新版或从 GitHub Releases 下载")
-    ver_name = f"Aether-Android-v{APP_VERSION}.apk"
+    apk_ver = get_embedded_android_apk_version(apk_path)
+    ver_name = f"Aether-Android-v{apk_ver}.apk"
     return FileResponse(
         path=str(apk_path),
         media_type="application/vnd.android.package-archive",
