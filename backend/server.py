@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from starlette.middleware.gzip import GZipMiddleware
 
 from .account_pool import EXTRA_POOL_ENGINES, SUPPORTED_ENGINES, AccountPoolManager
 from .agy_adapter import AntigravityAdapter, find_agy_exe
@@ -51,8 +51,91 @@ from .workspace_hub import HostRegistryManager, NotificationInboxManager, Skills
 
 FRONTEND_DIR = get_frontend_dir()
 
+class PureGZipMiddleware:
+    """Zero-dependency stdlib gzip ASGI middleware (100% safe across frozen HotPatches)."""
+
+    def __init__(self, app: Any, minimum_size: int = 500, compresslevel: int = 6) -> None:
+        self.app = app
+        self.minimum_size = minimum_size
+        self.compresslevel = compresslevel
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        accept_enc = ""
+        for k, v in scope.get("headers") or ():
+            if k.lower() == b"accept-encoding":
+                accept_enc = v.decode("latin-1", errors="ignore").lower()
+                break
+        if "gzip" not in accept_enc:
+            await self.app(scope, receive, send)
+            return
+
+        start_msg: dict[str, Any] | None = None
+        chunks: list[bytes] = []
+        passthrough = False
+
+        async def send_wrapper(message: dict[str, Any]) -> None:
+            nonlocal start_msg, passthrough
+            mtype = message.get("type")
+            if mtype == "http.response.start":
+                status = int(message.get("status", 200))
+                hdrs = list(message.get("headers") or [])
+                ctype = ""
+                has_ce = False
+                for hk, hv in hdrs:
+                    lk = hk.lower()
+                    if lk == b"content-type":
+                        ctype = hv.decode("latin-1", errors="ignore").lower()
+                    elif lk == b"content-encoding":
+                        has_ce = True
+                skip_ct = (
+                    ctype.startswith(("image/png", "image/jpeg", "image/webp", "audio/", "video/", "text/event-stream"))
+                    or "package-archive" in ctype
+                    or "application/zip" in ctype
+                )
+                if has_ce or status < 200 or status in (204, 304) or skip_ct:
+                    passthrough = True
+                    await send(message)
+                    return
+                start_msg = {"type": "http.response.start", "status": status, "headers": hdrs}
+                return
+
+            if mtype == "http.response.body":
+                if passthrough or start_msg is None:
+                    await send(message)
+                    return
+                body = message.get("body", b"") or b""
+                if body:
+                    chunks.append(body)
+                if message.get("more_body", False):
+                    return
+                raw = b"".join(chunks)
+                hdrs = start_msg["headers"]
+                if len(raw) >= self.minimum_size:
+                    compressed = gzip.compress(raw, compresslevel=self.compresslevel)
+                    if len(compressed) < len(raw):
+                        new_hdrs = [(k, v) for k, v in hdrs if k.lower() != b"content-length"]
+                        new_hdrs.append((b"content-encoding", b"gzip"))
+                        new_hdrs.append((b"content-length", str(len(compressed)).encode("ascii")))
+                        if not any(k.lower() == b"vary" for k, _ in new_hdrs):
+                            new_hdrs.append((b"vary", b"Accept-Encoding"))
+                        start_msg["headers"] = new_hdrs
+                        await send(start_msg)
+                        await send({"type": "http.response.body", "body": compressed, "more_body": False})
+                        return
+                await send(start_msg)
+                await send({"type": "http.response.body", "body": raw, "more_body": False})
+                return
+
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
 app = FastAPI(title="Dual-Agent Desktop Workspace")
-app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=6)
+app.add_middleware(PureGZipMiddleware, minimum_size=500, compresslevel=6)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
