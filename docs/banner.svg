@@ -54,7 +54,7 @@
     <ellipse cx="995" cy="172" rx="110" ry="38" transform="rotate(22 995 172)" stroke-width="1.2"/>
     <circle cx="995" cy="172" r="68" stroke-dasharray="3 6" stroke-width="1.1"/>
   </g>
-  <!-- 5 Agent Nodes on Constellation -->
+  <!-- 6 Agent Nodes on Constellation -->
   <g>
     <circle cx="995" cy="172" r="7" fill="#f2ede4"/>
     <circle cx="888" cy="144" r="5.5" fill="#7bc7a4"/>
@@ -62,6 +62,7 @@
     <circle cx="1078" cy="224" r="5" fill="#d98b4e"/>
     <circle cx="922" cy="236" r="5" fill="#4a90e2"/>
     <circle cx="998" cy="104" r="5" fill="#e06c88"/>
+    <circle cx="1046" cy="166" r="5" fill="#a78bfa"/>
   </g>
 
   <!-- Left Twin-Star App Emblem -->
@@ -77,21 +78,21 @@
 
   <!-- Main Typography -->
   <text x="268" y="148" font-family="Segoe UI, PingFang SC, Microsoft YaHei UI, system-ui, sans-serif" font-size="50" font-weight="700" letter-spacing="3" fill="url(#titleGrad)">星屿 · Aether</text>
-  <text x="270" y="188" font-family="Segoe UI, PingFang SC, Microsoft YaHei UI, system-ui, sans-serif" font-size="19.5" font-weight="400" fill="#a8b2c5">多智能体同席协作与实时语音 Windows 桌面工作台</text>
-  <text x="270" y="216" font-family="JetBrains Mono, Cascadia Code, Consolas, monospace" font-size="13.5" fill="#7c879b">Codex × Antigravity × Claude Code × DeepSeek Harness × 豆包  ·  One Room, Shared Context</text>
+  <text x="270" y="188" font-family="Segoe UI, PingFang SC, Microsoft YaHei UI, system-ui, sans-serif" font-size="19.5" font-weight="400" fill="#a8b2c5">多智能体工程协作、多账号续航与跨端随身工作台</text>
+  <text x="270" y="216" font-family="JetBrains Mono, Cascadia Code, Consolas, monospace" font-size="13.5" fill="#7c879b">Codex × Antigravity × Claude Code × Muse × DeepSeek × 豆包  ·  Win / macOS / Linux / Mobile</text>
 
   <!-- Feature Pills -->
   <g transform="translate(268, 242)" font-family="Segoe UI, Microsoft YaHei UI, sans-serif" font-size="12.5" font-weight="500">
-    <rect x="0" y="0" width="136" height="32" rx="16" fill="#7bc7a4" fill-opacity="0.13" stroke="#7bc7a4" stroke-opacity="0.35"/>
-    <text x="68" y="20.5" text-anchor="middle" fill="#8fd6b5">原生引擎无损桥接</text>
+    <rect x="0" y="0" width="144" height="32" rx="16" fill="#7bc7a4" fill-opacity="0.13" stroke="#7bc7a4" stroke-opacity="0.35"/>
+    <text x="72" y="20.5" text-anchor="middle" fill="#8fd6b5">Worktree 与检查点回滚</text>
 
-    <rect x="148" y="0" width="132" height="32" rx="16" fill="#8ea8ff" fill-opacity="0.14" stroke="#8ea8ff" stroke-opacity="0.38"/>
-    <text x="214" y="20.5" text-anchor="middle" fill="#a6bcff">随时邀请共享上下文</text>
+    <rect x="156" y="0" width="136" height="32" rx="16" fill="#8ea8ff" fill-opacity="0.14" stroke="#8ea8ff" stroke-opacity="0.38"/>
+    <text x="224" y="20.5" text-anchor="middle" fill="#a6bcff">多账号原生隔离续航</text>
 
-    <rect x="292" y="0" width="132" height="32" rx="16" fill="#e06c88" fill-opacity="0.13" stroke="#e06c88" stroke-opacity="0.35"/>
-    <text x="358" y="20.5" text-anchor="middle" fill="#f092a8">动态多人实时语音</text>
+    <rect x="304" y="0" width="146" height="32" rx="16" fill="#a78bfa" fill-opacity="0.14" stroke="#a78bfa" stroke-opacity="0.36"/>
+    <text x="377" y="20.5" text-anchor="middle" fill="#c4b5fd">独立安卓 App 扫码直连</text>
 
-    <rect x="436" y="0" width="144" height="32" rx="16" fill="#d98b4e" fill-opacity="0.13" stroke="#d98b4e" stroke-opacity="0.35"/>
-    <text x="508" y="20.5" text-anchor="middle" fill="#ebb07e">100KB 微补丁秒更</text>
+    <rect x="462" y="0" width="136" height="32" rx="16" fill="#d98b4e" fill-opacity="0.13" stroke="#d98b4e" stroke-opacity="0.35"/>
+    <text x="530" y="20.5" text-anchor="middle" fill="#ebb07e">三端微补丁极速热更</text>
   </g>
 </svg>
