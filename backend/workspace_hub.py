@@ -366,30 +366,53 @@ class HostRegistryManager:
 
     @staticmethod
     async def probe_host(url: str) -> dict[str, Any]:
+        from .platform_compat import get_system_proxy_url
+
         base = (url or "").strip()
         if not base:
             return {"online": False, "error": "地址为空"}
         if not re.match(r"^https?://", base, re.I):
             base = "http://" + base
-        # Strip any ?pair= query to probe /api/system/platform or root
         probe_root = base.split("?", 1)[0].rstrip("/")
+        is_private = bool(
+            re.match(r"^https?://(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|localhost)", probe_root, re.I)
+        )
+        client_kwargs: dict[str, Any] = {"timeout": 5.5, "follow_redirects": False, "trust_env": False}
+        if not is_private:
+            proxy = get_system_proxy_url()
+            if proxy:
+                client_kwargs["proxy"] = proxy
         t0 = time.monotonic()
         try:
-            async with httpx.AsyncClient(timeout=4.0, follow_redirects=False) as cli:
-                r = await cli.get(f"{probe_root}/api/system/platform")
+            async with httpx.AsyncClient(**client_kwargs) as cli:
+                r = await cli.get(f"{probe_root}/api/remote/ping")
                 ms = int((time.monotonic() - t0) * 1000)
                 if r.status_code == 200:
                     j = r.json()
+                    if j.get("enabled") is False:
+                        return {"online": False, "latency_ms": ms, "error": "主机已关闭远程接入"}
                     return {
                         "online": True,
                         "latency_ms": ms,
-                        "os": j.get("os", ""),
                         "version": j.get("version", ""),
+                        "needs_pair": not bool(j.get("authorized")),
+                    }
+                if r.status_code == 403:
+                    return {"online": False, "latency_ms": ms, "error": "主机已关闭远程接入"}
+                # Fallback for older hosts without /api/remote/ping
+                r2 = await cli.get(f"{probe_root}/api/system/platform")
+                ms2 = int((time.monotonic() - t0) * 1000)
+                if r2.status_code == 200:
+                    j2 = r2.json()
+                    return {
+                        "online": True,
+                        "latency_ms": ms2,
+                        "os": j2.get("os", ""),
+                        "version": j2.get("version", ""),
                         "needs_pair": False,
                     }
-                if r.status_code == 401:
-                    # Remote host IS online and secured with pairing token!
-                    return {"online": True, "latency_ms": ms, "needs_pair": True}
-                return {"online": False, "latency_ms": ms, "error": f"HTTP {r.status_code}"}
+                if r2.status_code == 401:
+                    return {"online": True, "latency_ms": ms2, "needs_pair": True}
+                return {"online": False, "latency_ms": ms2, "error": f"HTTP {r2.status_code}"}
         except Exception as exc:
             return {"online": False, "error": str(exc)[:120]}

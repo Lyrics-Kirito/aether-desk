@@ -442,9 +442,10 @@ function notifyRemoteDisconnected(reasonText) {
   if (msgEl) msgEl.textContent = msg;
 }
 
-async function probeRemoteAlive(timeoutMs = 2600) {
+async function probeRemoteAlive(timeoutMs) {
+  const effectiveTimeout = timeoutMs || (location.protocol === "https:" ? 4800 : 2400);
   const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
-  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), effectiveTimeout) : null;
   try {
     const resp = await fetch("/api/remote/ping?t=" + Date.now(), {
       cache: "no-store",
@@ -492,7 +493,7 @@ function connectWS() {
         return;
       }
       state.wsFailStreak = (state.wsFailStreak || 0) + 1;
-      const probe = await probeRemoteAlive(2400);
+      const probe = await probeRemoteAlive();
       if (!probe.alive && (state.wsFailStreak >= 2 || state.wsEverOpened)) {
         notifyRemoteDisconnected(probe.reason);
         return;
@@ -716,7 +717,9 @@ function handleWsEvent(evt) {
       if (evt.status) {
         state.remoteStatus = evt.status;
         renderRemoteButton();
-        if (state.remoteModalOpen) openRemoteAccessModal(true);
+        if (state.remoteModalOpen && document.activeElement?.id !== "remote-custom-url") {
+          openRemoteAccessModal(true);
+        }
       }
       break;
   }
@@ -6395,51 +6398,215 @@ async function loadRemoteStatus() {
 function renderRemoteButton() {
   const btn = $("btn-remote");
   if (!btn) return;
-  const on = Boolean(state.remoteStatus?.enabled);
+  const st = state.remoteStatus || {};
+  const on = Boolean(st.enabled);
+  const pubOn = Boolean(st.public_tunnel?.running);
   btn.classList.toggle("remote-on", on);
-  btn.title = on
-    ? `远程与手机连入已开启（端口 ${state.remoteStatus.port} · 已配对 ${state.remoteStatus.active_devices || 0} 台设备）`
-    : "远程与手机连入（扫码配对 · 同局域网 / VPN 随身掌控）";
+  btn.classList.toggle("remote-public", pubOn);
+  if (pubOn) {
+    btn.title = `公网随身穿透运行中（5G/任意网络可用 · 已配对 ${st.active_devices || 0} 台设备）`;
+  } else if (on) {
+    btn.title = `局域网远程连入已开启（端口 ${st.port} · 已配对 ${st.active_devices || 0} 台设备）`;
+  } else {
+    btn.title = "远程与手机连入（支持局域网 / 一键公网穿透 5G 随身掌控）";
+  }
 }
 
 async function openRemoteAccessModal(silentRefresh = false) {
   if (!silentRefresh) await loadRemoteStatus();
-  const st = state.remoteStatus || { enabled: false, port: 18766, lan_ips: [], active_devices: 0 };
+  const st = state.remoteStatus || { enabled: false, port: 18766, lan_ips: [], mesh_ips: [], active_devices: 0 };
+  const tunnel = st.public_tunnel || { state: "idle", running: false, download: {} };
   state.remoteModalOpen = true;
+
+  if (!state.remoteTab) {
+    state.remoteTab = (tunnel.running || tunnel.state === "downloading" || tunnel.state === "starting") ? "public" : "lan";
+  }
+  const tab = state.remoteTab;
+
+  const fmtMb = (bytes) => `${(Number(bytes || 0) / (1024 * 1024)).toFixed(1)} MB`;
+  const fmtSpeed = (bps) => {
+    const n = Number(bps || 0);
+    if (n <= 0) return "";
+    return n >= 1024 * 1024 ? `${(n / (1024 * 1024)).toFixed(1)} MB/s` : `${(n / 1024).toFixed(0)} KB/s`;
+  };
+
+  let tabContent = "";
+  if (st.enabled) {
+    if (tab === "lan") {
+      tabContent = `
+        <div class="remote-qr-box">
+          <div class="remote-qr-svg">${st.qr_svg || ""}</div>
+          <div class="muted-text" style="text-align:center;line-height:1.55">
+            <strong>同 Wi-Fi 局域网零延迟直连</strong>：手机扫码即可打开或一键安装「星屿」独立 App；<br/>
+            其他电脑只需将下方配对链接粘贴到<strong>浏览器地址栏（Edge / Chrome / Safari）</strong>即可免安装直接操控本机！
+          </div>
+          <div class="remote-url-box">
+            <input id="remote-pair-url" class="auth-input" type="text" readonly value="${escapeHtml(st.pair_url || "")}" />
+            <button type="button" id="btn-remote-copy" class="mini-btn ghost">复制链接</button>
+          </div>
+          <div class="muted-text">当前已配对设备：<strong>${st.active_devices || 0}</strong> 台 · 监听端口 <code>${st.port}</code>${(st.lan_ips || []).length > 1 ? ` · 可用局域网 IP：${escapeHtml(st.lan_ips.join(", "))}` : ""}</div>
+          ${(st.devices || []).length ? `<div class="device-chip-list">${st.devices.map((d) => `<span class="device-chip">${escapeHtml(d.label || d.ip)}</span>`).join("")}</div>` : ""}
+        </div>`;
+    } else if (tab === "public") {
+      if (tunnel.running && tunnel.pair_url) {
+        tabContent = `
+          <div class="remote-qr-box">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:center">
+              <span class="dot-pill ok">🌍 公网 HTTPS 隧道运行中 · 5G / 外网可用</span>
+              <button type="button" id="btn-tunnel-stop" class="mini-btn ghost" style="color:var(--err-dot)">关闭公网穿透</button>
+            </div>
+            <div class="remote-qr-svg">${tunnel.qr_svg || ""}</div>
+            <div class="muted-text" style="text-align:center;line-height:1.55">
+              出门用手机 <strong>5G 流量 / 任意 Wi-Fi</strong> 打开「星屿」App 扫码或粘贴下方链接，或在外地电脑的<strong>浏览器地址栏</strong>直接打开即可操控本机！<br/>
+              全程 HTTPS 加密 + 32 位配对令牌拦截（外人无令牌无法进入），关闭开关瞬间断网。
+            </div>
+            <div class="remote-url-box">
+              <input id="remote-pub-pair-url" class="auth-input" type="text" readonly value="${escapeHtml(tunnel.pair_url || "")}" />
+              <button type="button" id="btn-remote-copy-pub" class="mini-btn">复制公网链接</button>
+            </div>
+            <div class="muted-text">当前已配对设备：<strong>${st.active_devices || 0}</strong> 台 · 数据 100% 保留在本机</div>
+            ${(st.devices || []).length ? `<div class="device-chip-list">${st.devices.map((d) => `<span class="device-chip">${escapeHtml(d.label || d.ip)}</span>`).join("")}</div>` : ""}
+          </div>`;
+      } else if (tunnel.state === "downloading" || tunnel.state === "starting") {
+        const dl = tunnel.download || {};
+        const pct = Number(dl.percent || 0);
+        const speedTxt = fmtSpeed(dl.speed_bps);
+        const detail = tunnel.state === "downloading"
+          ? `${escapeHtml(dl.stage || "正在下载官方穿透组件 cloudflared…")} · ${fmtMb(dl.downloaded)}${dl.total > 0 ? ` / ${fmtMb(dl.total)} (${pct}%)` : ""}${speedTxt ? ` · ${speedTxt}` : ""}`
+          : escapeHtml(dl.stage || "正在建立 Cloudflare 加密 HTTPS 公网隧道（约 3~8 秒）…");
+        tabContent = `
+          <div class="auth-panel" style="display:flex;flex-direction:column;gap:10px;padding:16px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+              <strong><span class="spin-dot"></span> ${tunnel.state === "downloading" ? "首次下载安全穿透组件中…" : "正在打通公网 HTTPS 隧道…"}</strong>
+              <button type="button" id="btn-tunnel-cancel" class="mini-btn ghost">取消</button>
+            </div>
+            <div class="muted-text" style="font-size:12px">${detail}</div>
+            ${tunnel.state === "downloading" && dl.total > 0 ? `<div class="cli-progress-track"><div class="cli-progress-fill" style="width:${pct}%"></div></div>` : ""}
+          </div>`;
+      } else {
+        tabContent = `
+          <div class="auth-panel" style="display:flex;flex-direction:column;gap:10px;line-height:1.6">
+            <div>
+              <strong>🌍 一键公网随身穿透（Cloudflare 免费 HTTPS 隧道）</strong><br/>
+              <span class="muted-text">
+                无需注册账号、无需买服务器、无需改路由器！开启后将自动生成临时加密 HTTPS 公网二维码与链接，出门用<strong>手机 5G 流量</strong>或<strong>外地任意电脑浏览器</strong>均可凭 32 位配对令牌安全操控本机。<br/>
+                关闭开关或退出软件即刻断开公网入口，数据与账号 100% 留在本机。
+              </span>
+            </div>
+            ${tunnel.error ? `<div style="color:var(--err-dot);font-size:12px;padding:8px 10px;border-radius:8px;background:rgba(214,76,76,0.10)">⚠️ ${escapeHtml(tunnel.error)}</div>` : ""}
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <span class="muted-text" style="font-size:11.5px">${tunnel.bin_installed ? "✅ 已就绪（cloudflared 本地已安装，点击约 3~5 秒开启）" : "首次开启将自动高速下载官方 cloudflared（约 35MB，仅需一次）"}</span>
+              <button type="button" id="btn-tunnel-start" class="mini-btn">🌍 一键开启公网随身穿透</button>
+            </div>
+          </div>`;
+      }
+    } else {
+      const meshChips = (st.mesh_ips || []).map((ip) =>
+        `<button type="button" class="mini-btn ghost" data-fill-mesh="http://${escapeHtml(ip)}:${st.port}">填入组网 IP (${escapeHtml(ip)})</button>`
+      ).join("");
+      tabContent = `
+        <div class="auth-panel" style="display:flex;flex-direction:column;gap:10px">
+          <div class="muted-text" style="line-height:1.55">
+            如果你使用 <strong>Tailscale / ZeroTier 异地组网</strong>，或有<strong>自有域名 / FRP / 反向代理</strong>，填入对外访问地址即可生成专属配对二维码（自动附带加密令牌）：
+          </div>
+          ${meshChips ? `<div style="display:flex;gap:6px;flex-wrap:wrap">${meshChips}</div>` : ""}
+          <div style="display:flex;gap:6px">
+            <input id="remote-custom-url" class="auth-input" placeholder="如 http://100.x.y.z:${st.port} 或 https://aether.yourdomain.com" value="${escapeHtml(st.custom_public_url || "")}" />
+            <button type="button" id="btn-custom-url-save" class="mini-btn" style="flex-shrink:0">保存生码</button>
+            ${st.custom_public_url ? `<button type="button" id="btn-custom-url-clear" class="mini-btn ghost" style="flex-shrink:0">清除</button>` : ""}
+          </div>
+          ${st.custom_pair_url ? `
+            <div class="remote-qr-box" style="margin-top:4px">
+              <div class="remote-qr-svg">${st.custom_qr_svg || ""}</div>
+              <div class="remote-url-box">
+                <input id="remote-custom-pair-url" class="auth-input" type="text" readonly value="${escapeHtml(st.custom_pair_url)}" />
+                <button type="button" id="btn-remote-copy-custom" class="mini-btn ghost">复制链接</button>
+              </div>
+            </div>` : ""}
+        </div>`;
+    }
+  }
+
   const qrBlock = st.enabled
     ? `
-      <div class="remote-qr-box">
-        <div class="remote-qr-svg">${st.qr_svg || ""}</div>
-        <div class="muted-text" style="text-align:center;line-height:1.5">
-          用手机 / 平板扫码打开后，顶部即可<strong>一键下载安装「星屿」安卓原生独立 App（免浏览器全屏）或 iPhone 桌面全屏应用</strong>，之后直接点手机桌面图标秒进工作台！<br/>
-          数据与代码 100% 保留在本机，非本机连接必须经过加密令牌校验。
-        </div>
-        <div class="remote-url-box">
-          <input id="remote-pair-url" class="auth-input" type="text" readonly value="${escapeHtml(st.pair_url || "")}" />
-          <button type="button" id="btn-remote-copy" class="mini-btn ghost">复制链接</button>
-        </div>
-        <div class="muted-text">当前已配对设备：<strong>${st.active_devices || 0}</strong> 台 · 监听端口 <code>${st.port}</code>${(st.lan_ips || []).length > 1 ? ` · 可用局域网 IP：${escapeHtml(st.lan_ips.join(", "))}` : ""}</div>
-        ${(st.devices || []).length ? `<div class="device-chip-list">${st.devices.map((d) => `<span class="device-chip">${escapeHtml(d.label || d.ip)}</span>`).join("")}</div>` : ""}
-      </div>`
+      <div class="remote-tab-bar">
+        <button type="button" class="remote-tab-btn ${tab === "lan" ? "active" : ""}" data-remote-tab="lan">🏠 局域网直连</button>
+        <button type="button" class="remote-tab-btn ${tab === "public" ? "active" : ""}" data-remote-tab="public">🌍 公网穿透 (5G)${tunnel.running ? " ●" : ""}</button>
+        <button type="button" class="remote-tab-btn ${tab === "custom" ? "active" : ""}" data-remote-tab="custom">🔗 组网 / 自定义</button>
+      </div>
+      ${tabContent}`
     : `
-      <div class="auth-panel" style="line-height:1.6">
-        <strong>本地优先 · 零云端泄露风险</strong><br/>
-        开启后，本机将按需启动局域网安全接入端口并生成离线加密二维码，支持手机 / 平板 / 其他电脑通过局域网、Tailscale 或 VPN 实时查看思考进度、审批权限、插队引导与切号。<br/>
-        <span class="muted-text">（关闭时本机不开放任何局域网端口；若需 24 小时云服务器运行，可执行 <code>Aether --serve</code> 无头模式。）</span>
+      <div class="auth-panel" style="line-height:1.65">
+        <strong>本地优先 · 零云端泄露风险 · 局域网与 5G 公网任选</strong><br/>
+        开启后，本机将按需启动安全接入端口并生成加密配对二维码与链接：<br/>
+        • <strong>手机 / 平板</strong>：用「星屿」App 扫码或粘贴链接，支持同 Wi-Fi 极速连接与一键开启 <strong>5G 公网随身穿透</strong>；<br/>
+        • <strong>其他电脑</strong>：无需安装软件，直接在 Chrome / Edge / Safari 浏览器粘贴配对链接即可操控本机！<br/>
+        <span class="muted-text">（关闭时本机不开放任何网络端口；若需 24 小时云服务器运行，可执行 <code>Aether --serve</code> 无头模式。）</span>
       </div>`;
 
   openModal("远程与手机随身连入", `
     ${qrBlock}
-    <div class="modal-footer" style="justify-content:space-between">
+    <div class="modal-footer" style="justify-content:space-between;flex-wrap:wrap;gap:6px">
       <div style="display:flex;gap:6px;flex-wrap:wrap">
         <button type="button" id="btn-remote-hosts" class="mini-btn ghost">🌐 多主机切换</button>
         ${st.enabled ? `<button type="button" id="btn-remote-rotate" class="mini-btn ghost">重置配对码</button>` : ""}
       </div>
-      <div style="display:flex;gap:6px">
-        ${!st.headless ? `<button type="button" id="btn-remote-toggle" class="mini-btn ${st.enabled ? "danger" : ""}">${st.enabled ? "关闭远程接入" : "开启远程与手机连入"}</button>` : `<span class="dot-pill ok">无头服务运行中</span>`}
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        ${!st.enabled && !st.headless ? `<button type="button" id="btn-remote-toggle" class="mini-btn ghost">仅开局域网</button><button type="button" id="btn-remote-enable-public" class="mini-btn">🌍 开启并打通公网 (5G)</button>` : ""}
+        ${st.enabled && !st.headless ? `<button type="button" id="btn-remote-toggle" class="mini-btn danger">关闭远程接入</button>` : ""}
+        ${st.headless ? `<span class="dot-pill ok">无头服务运行中</span>` : ""}
       </div>
     </div>
   `);
+
+  document.querySelectorAll("[data-remote-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.remoteTab = btn.dataset.remoteTab;
+      openRemoteAccessModal(true);
+    });
+  });
+
+  const startPublicTunnel = async (triggerBtn) => {
+    state.remoteTab = "public";
+    const restore = triggerBtn ? setBtnLoading(triggerBtn, "正在启动公网隧道…") : () => {};
+    try {
+      state.remoteStatus = await api("/api/remote/tunnel/toggle", {
+        method: "POST",
+        body: JSON.stringify({ enabled: true }),
+      });
+      renderRemoteButton();
+      openRemoteAccessModal(true);
+      showToast("🌍 公网 HTTPS 隧道已打通！现在手机 5G 和外地电脑浏览器都能直接访问");
+    } catch (err) {
+      await loadRemoteStatus();
+      openRemoteAccessModal(true);
+      showToast(`公网隧道开启失败：${err.message || err}`, 5000);
+    } finally {
+      restore();
+    }
+  };
+
+  $("btn-remote-enable-public")?.addEventListener("click", (e) => startPublicTunnel(e.currentTarget));
+  $("btn-tunnel-start")?.addEventListener("click", (e) => startPublicTunnel(e.currentTarget));
+
+  const stopPublicTunnel = async (triggerBtn) => {
+    const restore = triggerBtn ? setBtnLoading(triggerBtn, "正在关闭…") : () => {};
+    try {
+      state.remoteStatus = await api("/api/remote/tunnel/toggle", {
+        method: "POST",
+        body: JSON.stringify({ enabled: false }),
+      });
+      renderRemoteButton();
+      openRemoteAccessModal(true);
+      showToast("已关闭公网穿透隧道");
+    } catch (err) {
+      showToast(`关闭失败：${err.message || err}`, 4000);
+    } finally {
+      restore();
+    }
+  };
+  $("btn-tunnel-stop")?.addEventListener("click", (e) => stopPublicTunnel(e.currentTarget));
+  $("btn-tunnel-cancel")?.addEventListener("click", (e) => stopPublicTunnel(e.currentTarget));
 
   const btnToggle = $("btn-remote-toggle");
   if (btnToggle) {
@@ -6451,9 +6618,10 @@ async function openRemoteAccessModal(silentRefresh = false) {
           method: "POST",
           body: JSON.stringify({ enabled: next }),
         });
+        if (!next) state.remoteTab = "lan";
         renderRemoteButton();
         openRemoteAccessModal(true);
-        showToast(next ? "✅ 已开启局域网远程连入，扫码即可从手机随身掌控" : "已关闭远程接入并断开所有远程会话");
+        showToast(next ? "✅ 已开启局域网远程连入，扫码或浏览器打开链接即可操控" : "已关闭远程接入（含公网穿透）并断开所有远程会话");
       } catch (err) {
         showToast(`切换失败：${err.message || err}`, 4200);
       } finally {
@@ -6476,13 +6644,47 @@ async function openRemoteAccessModal(silentRefresh = false) {
       }
     };
   }
-  const btnCopy = $("btn-remote-copy");
-  if (btnCopy) {
-    btnCopy.onclick = async () => {
-      await copyTextToClipboard(st.pair_url || "");
-      showToast("已复制带加密令牌的配对链接");
-    };
-  }
+  $("btn-remote-copy")?.addEventListener("click", async () => {
+    await copyTextToClipboard(st.pair_url || "");
+    showToast("已复制局域网配对链接（其他电脑浏览器粘贴即可操控）");
+  });
+  $("btn-remote-copy-pub")?.addEventListener("click", async () => {
+    await copyTextToClipboard(tunnel.pair_url || "");
+    showToast("已复制公网 HTTPS 配对链接（手机 5G / 外地电脑浏览器均可直接打开）");
+  });
+  $("btn-remote-copy-custom")?.addEventListener("click", async () => {
+    await copyTextToClipboard(st.custom_pair_url || "");
+    showToast("已复制自定义外网配对链接");
+  });
+  document.querySelectorAll("[data-fill-mesh]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const inp = $("remote-custom-url");
+      if (inp) inp.value = btn.dataset.fillMesh || "";
+    });
+  });
+  $("btn-custom-url-save")?.addEventListener("click", async (e) => {
+    const inp = $("remote-custom-url");
+    const restore = setBtnLoading(e.currentTarget, "保存中…");
+    try {
+      state.remoteStatus = await api("/api/remote/custom-url", {
+        method: "POST",
+        body: JSON.stringify({ url: inp?.value || "" }),
+      });
+      openRemoteAccessModal(true);
+      showToast("✅ 已更新自定义外网地址并生成配对二维码");
+    } catch (err) {
+      showToast(err.message || "保存失败", 4000);
+    } finally {
+      restore();
+    }
+  });
+  $("btn-custom-url-clear")?.addEventListener("click", async () => {
+    state.remoteStatus = await api("/api/remote/custom-url", {
+      method: "POST",
+      body: JSON.stringify({ url: "" }),
+    });
+    openRemoteAccessModal(true);
+  });
   $("btn-remote-hosts")?.addEventListener("click", () => openMultiHostModal(true));
 }
 
@@ -6910,20 +7112,26 @@ async function openMultiHostModal(fromRemote = false) {
             <div class="muted-text" style="font-size:11.2px;word-break:break-all">${escapeHtml(h.url.split("?")[0])}${h.note ? ` · ${escapeHtml(h.note)}` : ""}</div>
             <div class="muted-text" id="host-probe-${escapeHtml(h.id)}" style="font-size:11px;margin-top:2px"></div>
           </div>
-          <div style="display:flex;gap:5px;flex-shrink:0">
+          <div style="display:flex;gap:5px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end">
             <button type="button" class="mini-btn ghost" data-probe-host="${escapeHtml(h.id)}" data-probe-url="${escapeHtml(h.url)}">测速</button>
-            <button type="button" class="mini-btn" data-open-host="${escapeHtml(h.url)}">切入</button>
+            <button type="button" class="mini-btn ghost" data-copy-host="${escapeHtml(h.url)}">复制</button>
+            <button type="button" class="mini-btn" data-open-host="${escapeHtml(h.url)}">🚀 切换操控</button>
             <button type="button" class="mini-btn ghost" data-del-host="${escapeHtml(h.id)}">删</button>
           </div>
         </div>`).join("")
-    : `<div class="muted-text" style="padding:14px;text-align:center">暂未保存远端主机。把家里主力机、实验室电脑或云服务器的 <code>Aether --serve</code> 配对链接存进来，即可一键切换！</div>`;
+    : `<div class="muted-text" style="padding:12px;text-align:center">暂未保存远端主机。在下方填入目标电脑的配对链接并点「保存主机」后，这里就会出现该主机的 <strong>「🚀 切换操控」</strong> 按钮！</div>`;
 
   openModal("多主机无缝切换通讯录", `
+    <div class="auth-panel" style="margin-bottom:10px;font-size:12px;line-height:1.55">
+      <strong>💡 如何用另一台电脑操控目标主机？</strong><br/>
+      • <strong>免装软件最简法</strong>：直接在另一台电脑的浏览器（Edge / Chrome / Safari）地址栏粘贴目标主机的配对链接按回车，即可直接操控；<br/>
+      • <strong>多台电脑常驻切换</strong>：在下方保存每台主机的名称和配对链接（支持局域网与 <code>https://*.trycloudflare.com</code> 公网链接），之后点上方卡片的 <strong>「🚀 切换操控」</strong> 一键打开！
+    </div>
     <div class="host-list">${listHtml}</div>
     <div class="auth-panel" style="margin-top:10px;display:flex;flex-direction:column;gap:7px">
       <strong>+ 添加新主机</strong>
-      <input id="host-name" class="auth-input" placeholder="主机名称（如：实验室 GPU 机 / AWS 云主机）" />
-      <input id="host-url" class="auth-input" placeholder="配对链接或地址（如 http://192.168.1.20:18766/?pair=...）" />
+      <input id="host-name" class="auth-input" placeholder="主机名称（如：家里台式机 / 办公室主力机 / 云主机）" />
+      <input id="host-url" class="auth-input" placeholder="粘贴配对链接（如 https://xxx.trycloudflare.com/?pair=... 或 http://192.168.x.x:18766/?pair=...）" />
       <div style="display:flex;justify-content:flex-end">
         <button type="button" id="btn-host-add" class="mini-btn">保存主机</button>
       </div>
@@ -6931,6 +7139,12 @@ async function openMultiHostModal(fromRemote = false) {
     ${fromRemote ? `<div class="modal-footer" style="justify-content:flex-start"><button type="button" id="btn-host-back-remote" class="mini-btn ghost">← 返回远程与手机连入</button></div>` : ""}
   `);
   $("btn-host-back-remote")?.addEventListener("click", () => openRemoteAccessModal(true));
+  document.querySelectorAll("[data-copy-host]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await copyTextToClipboard(btn.dataset.copyHost || "");
+      showToast("已复制主机配对链接");
+    });
+  });
   document.querySelectorAll("[data-probe-host]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const hid = btn.dataset.probeHost;
@@ -7560,7 +7774,7 @@ async function init() {
   if (isRemoteWebClient()) {
     document.addEventListener("visibilitychange", async () => {
       if (document.visibilityState === "visible" && !state.remoteKicked) {
-        const probe = await probeRemoteAlive(2400);
+        const probe = await probeRemoteAlive();
         if (!probe.alive) {
           notifyRemoteDisconnected(probe.reason);
         }

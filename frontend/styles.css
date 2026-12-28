@@ -3250,6 +3250,10 @@ body:not(.light) .acc-badge.primary {
   background: var(--codex-soft);
   position: relative;
 }
+#btn-remote.remote-public {
+  color: var(--agy-tint);
+  background: var(--agy-soft);
+}
 #btn-remote.remote-on::after {
   content: "";
   position: absolute;
@@ -3259,6 +3263,10 @@ body:not(.light) .acc-badge.primary {
   height: 6px;
   border-radius: 50%;
   background: var(--ok-dot);
+}
+#btn-remote.remote-public::after {
+  background: var(--agy-tint);
+  box-shadow: 0 0 0 2px var(--agy-soft);
 }
 
 .wt-toggle-btn {
@@ -3598,6 +3606,38 @@ body:not(.light) .acc-badge.primary {
 }
 
 /* Remote QR Pairing Modal */
+.remote-tab-bar {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 10px;
+  background: var(--bg-surface);
+  padding: 4px;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline);
+}
+.remote-tab-btn {
+  flex: 1;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 7px 6px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+  white-space: nowrap;
+}
+.remote-tab-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+.remote-tab-btn.active {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.12);
+}
 .remote-qr-box {
   display: flex;
   flex-direction: column;

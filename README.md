@@ -7,12 +7,12 @@
 [![Release](https://img.shields.io/github/v/release/Lyrics-Kirito/aether-desk?style=flat-square&color=8ea8ff&label=Latest%20Release)](https://github.com/Lyrics-Kirito/aether-desk/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android%20App%20%7C%20iOS%20WebClip-7bc7a4?style=flat-square)](#安装与上手)
 [![Engineering](https://img.shields.io/badge/Engineering-Worktree%20%2B%20Checkpoints%20%2B%20PR%2FCI%20%2B%20Skills-5b8def?style=flat-square)](#1-工程化多智能体并行开发与交付闭环v20--v21-重磅升级)
-[![Remote](https://img.shields.io/badge/Local--First%20Remote-Android%20App%20%2B%20iOS%20FullScreen%20%2B%20Multi--Host-9b7bf7?style=flat-square)](#2-本地优先远程控制独立手机-app-与多主机随身掌控)
+[![Remote](https://img.shields.io/badge/Local--First%20Remote-1--Click%205G%20Public%20Tunnel%20%2B%20Android%20App%20%2B%20Multi--Host-9b7bf7?style=flat-square)](#2-本地优先远程控制一键公网随身穿透与独立手机-app)
 [![Update](https://img.shields.io/badge/Auto%20Update-3--OS%20Native%20Hot--Patch%20%2B%2024--Thread%20Swarm-d98b4e?style=flat-square)](#三层极速在线更新体系)
 
 **让 Codex、Antigravity、Claude Code、Muse、DeepSeek Harness 与豆包坐在同一个群聊里——Git Worktree 零冲突并行改代码、无污染检查点一键可逆回滚、`aether.yaml` 自动验收与 PR/CI 闭环、跨引擎 `/slash` 技能复用、六大引擎多账号无感续航、独立安卓 App 与 iOS 全屏应用扫码随身掌控，原生覆盖 Windows / macOS / Linux。**
 
-[立即下载 v2.1.2 全平台安装包](https://github.com/Lyrics-Kirito/aether-desk/releases/latest) · [工程化并行开发闭环](#1-工程化多智能体并行开发与交付闭环v20--v21-重磅升级) · [手机 App 与远程连入](#2-本地优先远程控制独立手机-app-与多主机随身掌控) · [六大引擎多账号隔离](#4-多账号池wsl-2-原生隔离与多维额度智能切换) · [全平台安装与无头部署](#安装与上手) · [版本演进](CHANGELOG.md)
+[立即下载 v2.2.0 全平台安装包](https://github.com/Lyrics-Kirito/aether-desk/releases/latest) · [工程化并行开发闭环](#1-工程化多智能体并行开发与交付闭环v20--v21-重磅升级) · [一键公网穿透与手机 App](#2-本地优先远程控制一键公网随身穿透与独立手机-app) · [六大引擎多账号隔离](#4-多账号池wsl-2-原生隔离与多维额度智能切换) · [全平台安装与无头部署](#安装与上手) · [版本演进](CHANGELOG.md)
 
 </div>
 
@@ -92,10 +92,14 @@
   - **项目长期记忆（`记忆 · MEMORY.md`）**：按工作区持久化记录技术栈规范、构建测试命令与避坑指南；非空时自动注入新对话，留空时 **0 额外 token 开销**；
   - **内置浏览器 Design Mode 视觉元素拾取**：预览本地前端（如 `localhost:3000` / `5173`）时开启 Design Mode，悬停高亮元素并点击捕获精准 CSS 选择器、计算样式与精简 HTML 附着到输入框。
 
-### 2. 本地优先远程控制、独立手机 App 与多主机随身掌控
+### 2. 本地优先远程控制、一键公网随身穿透与独立手机 App
 
-- **100% 本地优先，零第三方云中转**：聊天历史、本地代码、账号凭据与密钥完全留在您自己的主机上，不经过任何外部云同步服务器；
-- **独立安卓伴侣 App（`Aether-Android-v2.1.2.apk`，仅 ~107 KB）**：
+- **100% 本地优先，零第三方云存储**：聊天历史、本地代码、账号凭据与密钥完全留在您自己的主机上，不上传至任何外部云同步服务器；
+- **🌍 一键公网随身穿透（5G / 外地任意网络均可操控，`v2.2.0` 重磅新增）**：
+  - 顶栏点 **📱 远程连入** → **「🌍 公网穿透 (5G)」** 一键开启：内置官方开源 `cloudflared`（Cloudflare Quick Tunnel）全自动高速下载与托管引擎，**免注册账号、免买服务器、免改路由器**，几秒内生成加密 HTTPS 公网二维码与链接（`https://xxxx.trycloudflare.com/?pair=...`）；
+  - 出门使用 **手机 5G 流量 / 外地 Wi-Fi** 打开「星屿」App 扫码或粘贴链接，或在外地任意电脑的 **Chrome / Edge / Safari 浏览器地址栏** 直接粘贴此链接即可免安装操控家里主机；
+  - **四重严格鉴权防绕过**：经由公网隧道进入的请求强制校验 32 位随机配对令牌（外人无令牌直接 401 拒绝），关闭公网穿透、重置配对码或退出软件瞬间切断隧道；同步支持 **「🔗 组网 / 自定义」**（自动识别本机 Tailscale / ZeroTier `100.x` IP 一键填入生码，或填写自有域名）。
+- **独立安卓伴侣 App（`Aether-Android-v2.2.0.apk`，仅 ~107 KB）**：
   - 桌面端开启「📱 远程连入」后手机扫码即可一键下载安装原生安卓 App，彻底告别浏览器地址栏与误触关闭，支持原生文件上传、麦克风权限、持久 Cookie 免重复扫码与**系统级原生任务/审批推送通知**（点击通知直达对应群聊）；
   - **永久固定发布签名 + 版本化下载名（`v2.1.1+`）**：采用长期固定 Android 发布密钥，后续所有新版均可直接无缝覆盖升级（告别「签名冲突」）；下载文件名自动带版本号（`Aether-Android-v2.1.2.apk`），彻底解决夸克等手机浏览器因旧同名包未删而拒下新包的问题；
   - **跟随系统浅色/深色双色调 + 零黑屏毫秒断连（`v2.1.2`）**：内置浅色/深色双套原生启动主题，冷启动首帧、登录连接页、加载过渡页、状态栏/导航栏与进入后的工作台色调完全统一并实时跟随手机系统切换；电脑端关闭远程连入或重置配对码时主动广播 `remote_disconnected` 信号，手机端毫秒级自动断开并回退登录页；冷启动及后台切回前台通过 `GET /api/remote/ping` 快速探活（最长 2.5s），彻底消除主机未开远程时的长时间黑屏。
@@ -240,14 +244,14 @@ flowchart TB
 
 ### 1. 全平台一键下载（Windows / macOS / Linux / Android / iOS）
 
-前往 [Releases 页面](https://github.com/Lyrics-Kirito/aether-desk/releases/latest) 按您的设备下载最新版 **`v2.1.2`** 独立发行包（桌面端均已完整内嵌 Python 3.12 运行时与全部依赖，**无需安装 Python 或 Node.js**）：
+前往 [Releases 页面](https://github.com/Lyrics-Kirito/aether-desk/releases/latest) 按您的设备下载最新版 **`v2.2.0`** 独立发行包（桌面端均已完整内嵌 Python 3.12 运行时与全部依赖，**无需安装 Python 或 Node.js**）：
 
 | 平台 | 下载产物 | 说明与启动方式 |
 |---|---|---|
-| **Windows 10 / 11 (x64)** | **`Aether-Setup-2.1.2.exe`** | 双击按中文向导安装，内嵌完整运行环境、自包含 `data\` / `workspace\`、三端防卡死在线热更与全中文卸载向导 |
-| **macOS (Apple Silicon arm64)** | **`Aether-2.1.2-macos-arm64.dmg`**（或本机执行 `python scripts/build_unix.py`） | 打开 `.dmg` 拖入 `Applications` 即可使用原生 WKWebView 桌面端（数据存放在 `~/Library/Application Support/Aether`） |
-| **Linux (x86_64)** | **`Aether-2.1.2-linux-x86_64.tar.gz`**（或本机执行 `python scripts/build_unix.py`） | 解压后运行 `./Aether` 启动桌面版，或运行 `./aether-serve.sh` 启动 24h 无头服务端 |
-| **Android 手机 / 平板** | **`Aether-Android-v2.1.2.apk`**（~107 KB，也可电脑开远程后扫码页一键下载） | 永久固定签名无缝覆盖升级、跟随系统浅色/深色双色调、电脑关远程毫秒自动断开、支持任务完成与审批原生通知 |
+| **Windows 10 / 11 (x64)** | **`Aether-Setup-2.2.0.exe`** | 双击按中文向导安装，内嵌完整运行环境、自包含 `data\` / `workspace\`、三端防卡死在线热更与全中文卸载向导 |
+| **macOS (Apple Silicon arm64)** | **`Aether-2.2.0-macos-arm64.dmg`**（或本机执行 `python scripts/build_unix.py`） | 打开 `.dmg` 拖入 `Applications` 即可使用原生 WKWebView 桌面端（数据存放在 `~/Library/Application Support/Aether`） |
+| **Linux (x86_64)** | **`Aether-2.2.0-linux-x86_64.tar.gz`**（或本机执行 `python scripts/build_unix.py`） | 解压后运行 `./Aether` 启动桌面版，或运行 `./aether-serve.sh` 启动 24h 无头服务端 |
+| **Android 手机 / 平板** | **`Aether-Android-v2.2.0.apk`**（~107 KB，也可电脑开远程后扫码页一键下载） | 永久固定签名无缝覆盖升级、跟随系统浅色/深色双色调、适配 5G 公网隧道与局域网秒判断连、支持原生推送通知 |
 | **iPhone / iPad** | **扫码页一键安装 `.mobileconfig` 全屏描述文件** | 在电脑端顶栏点 📱 开启远程连入并扫码，一键下载安装后在主屏幕生成零地址栏独立全屏「星屿」应用图标 |
 
 > **关于 Windows 11 首次运行安全提示说明**：
@@ -309,7 +313,8 @@ aether-desk/
 │   ├── worktree_mgr.py        # Git Worktree 隔离分支管理、MEMORY.md 长期记忆与实时流式终端
 │   ├── engineering_ops.py     # 零污染 Git 检查点与可逆回滚、aether.yaml 工程门禁、Git Commit / PR / CI 闭环
 │   ├── workspace_hub.py       # 全局任务通知收件箱、跨引擎 /slash 技能库与多主机通讯录
-│   ├── remote_access.py       # 纯 Python 离线 QR 编码器（ISO/IEC 18004）、设备去重、LAN 远程安全配对与 iOS WebClip 生成
+│   ├── remote_access.py       # 纯 Python 离线 QR 编码器（ISO/IEC 18004）、设备去重、四重防绕过鉴权与 iOS WebClip 生成
+│   ├── public_tunnel.py       # Cloudflare Quick Tunnel (cloudflared) 跨平台自动下载、HTTP/2 穿透与生命周期托管
 │   ├── browser_proxy.py       # 内置浏览器 Design Mode 代理与可视化元素拾取注入脚本
 │   ├── coordinator.py         # 多智能体并发协作、实时阶段进展、Worktree 路由、MEMORY 注入、40 条上下文续接与自动续跑
 │   ├── account_pool.py        # 全六大引擎统一多账号隔离池（5h/周/余额三维判定、★主账号调度）

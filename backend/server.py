@@ -139,7 +139,15 @@ _REMOTE_PAIR_HTML = """<!doctype html>
 @app.middleware("http")
 async def remote_auth_and_cache_middleware(request: Request, call_next):
     p = request.url.path
-    client_host = request.client.host if request.client else "127.0.0.1"
+    raw_host = request.client.host if request.client else "127.0.0.1"
+    srv_scope = request.scope.get("server")
+    srv_port = int(srv_scope[1]) if (srv_scope and len(srv_scope) > 1 and srv_scope[1]) else None
+    is_local, real_ip, is_https = remote_access.classify_request(
+        client_host=raw_host,
+        headers=request.headers,
+        server_port=srv_port,
+        url_scheme=request.url.scheme,
+    )
 
     # Handle one-click QR pairing URL `/?pair=<token>`
     pair_tok = request.query_params.get("pair")
@@ -147,7 +155,7 @@ async def remote_auth_and_cache_middleware(request: Request, call_next):
         if remote_access.is_enabled and remote_access.verify_token(pair_tok):
             existing_sid = request.cookies.get(REMOTE_COOKIE_NAME)
             sid = remote_access.create_session(
-                client_ip=client_host,
+                client_ip=real_ip,
                 user_agent=request.headers.get("user-agent", ""),
                 existing_sid=existing_sid,
             )
@@ -159,6 +167,7 @@ async def remote_auth_and_cache_middleware(request: Request, call_next):
                 REMOTE_COOKIE_NAME,
                 sid,
                 httponly=True,
+                secure=is_https,
                 samesite="lax",
                 max_age=7 * 24 * 3600,
             )
@@ -176,13 +185,14 @@ async def remote_auth_and_cache_middleware(request: Request, call_next):
         "/static/icon-512.png",
     ):
         authed = remote_access.is_request_authorized(
-            client_host=client_host,
+            client_host=real_ip,
             cookie_sid=request.cookies.get(REMOTE_COOKIE_NAME),
             auth_header=request.headers.get("authorization"),
             query_token=request.query_params.get("token"),
+            is_trusted_local=is_local,
         )
         if not authed:
-            if not is_loopback_host(client_host) and not remote_access.is_enabled:
+            if not is_local and not remote_access.is_enabled:
                 if p.startswith("/api/"):
                     return JSONResponse(
                         {"detail": "宿主机已关闭远程访问", "reason": "remote_disabled"},
@@ -441,16 +451,25 @@ async def on_shutdown() -> None:
 
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket) -> None:
-    client_host = ws.client.host if ws.client else "127.0.0.1"
-    is_remote = not is_loopback_host(client_host)
+    raw_host = ws.client.host if ws.client else "127.0.0.1"
+    srv_scope = ws.scope.get("server")
+    srv_port = int(srv_scope[1]) if (srv_scope and len(srv_scope) > 1 and srv_scope[1]) else None
+    is_local, real_ip, _ = remote_access.classify_request(
+        client_host=raw_host,
+        headers=ws.headers,
+        server_port=srv_port,
+        url_scheme=ws.url.scheme,
+    )
+    is_remote = not is_local
     if is_remote and not remote_access.is_enabled:
         await ws.close(code=4403, reason="remote_disabled")
         return
     if not remote_access.is_request_authorized(
-        client_host=client_host,
+        client_host=real_ip,
         cookie_sid=ws.cookies.get(REMOTE_COOKIE_NAME),
         auth_header=ws.headers.get("authorization"),
         query_token=ws.query_params.get("token"),
+        is_trusted_local=is_local,
     ):
         await ws.close(code=4401, reason="unauthorized")
         return
@@ -1499,8 +1518,15 @@ class RemoteToggleRequest(BaseModel):
 @app.get("/api/remote/ping")
 async def api_remote_ping(request: Request) -> JSONResponse:
     """Fast unauthenticated liveness & session-validity probe for mobile clients."""
-    client_host = request.client.host if request.client else "127.0.0.1"
-    is_local = is_loopback_host(client_host)
+    raw_host = request.client.host if request.client else "127.0.0.1"
+    srv_scope = request.scope.get("server")
+    srv_port = int(srv_scope[1]) if (srv_scope and len(srv_scope) > 1 and srv_scope[1]) else None
+    is_local, real_ip, _ = remote_access.classify_request(
+        client_host=raw_host,
+        headers=request.headers,
+        server_port=srv_port,
+        url_scheme=request.url.scheme,
+    )
     enabled = bool(remote_access.is_enabled or is_local)
     if not enabled:
         return JSONResponse(
@@ -1509,10 +1535,11 @@ async def api_remote_ping(request: Request) -> JSONResponse:
             headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
         )
     authed = remote_access.is_request_authorized(
-        client_host=client_host,
+        client_host=real_ip,
         cookie_sid=request.cookies.get(REMOTE_COOKIE_NAME),
         auth_header=request.headers.get("authorization"),
         query_token=request.query_params.get("token"),
+        is_trusted_local=is_local,
     )
     return JSONResponse(
         {"ok": True, "enabled": True, "authorized": bool(authed), "version": APP_VERSION},
@@ -1527,9 +1554,54 @@ async def api_remote_toggle(req: RemoteToggleRequest) -> dict[str, Any]:
         if req.enabled:
             st = await asyncio.to_thread(remote_access.enable_lan_access, req.port)
         else:
-            # Notify & close all connected mobile/remote WebSockets BEFORE tearing down LAN listener
+            # Notify & close all connected mobile/remote WebSockets BEFORE tearing down LAN listener & tunnel
             await hub.disconnect_remote(reason="disabled", code=4403)
             st = await asyncio.to_thread(remote_access.disable_lan_access)
+        await hub.broadcast({"type": "remote_status_updated", "status": st})
+        return st
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+
+
+class RemoteTunnelToggleRequest(BaseModel):
+    enabled: bool
+
+
+@app.post("/api/remote/tunnel/toggle")
+async def api_remote_tunnel_toggle(req: RemoteTunnelToggleRequest) -> dict[str, Any]:
+    loop = asyncio.get_running_loop()
+
+    def _on_tunnel_change() -> None:
+        try:
+            st_now = remote_access.get_status()
+            asyncio.run_coroutine_threadsafe(
+                hub.broadcast({"type": "remote_status_updated", "status": st_now}),
+                loop,
+            )
+        except Exception:
+            pass
+
+    remote_access.set_tunnel_change_callback(_on_tunnel_change)
+    try:
+        if req.enabled:
+            st = await asyncio.to_thread(remote_access.enable_public_tunnel)
+        else:
+            st = await asyncio.to_thread(remote_access.disable_public_tunnel)
+        await hub.broadcast({"type": "remote_status_updated", "status": st})
+        return st
+    except Exception as exc:
+        await hub.broadcast({"type": "remote_status_updated", "status": remote_access.get_status()})
+        raise HTTPException(400, str(exc))
+
+
+class RemoteCustomUrlRequest(BaseModel):
+    url: str = ""
+
+
+@app.post("/api/remote/custom-url")
+async def api_remote_custom_url(req: RemoteCustomUrlRequest) -> dict[str, Any]:
+    try:
+        st = remote_access.set_custom_public_url(req.url)
         await hub.broadcast({"type": "remote_status_updated", "status": st})
         return st
     except Exception as exc:
@@ -1555,9 +1627,17 @@ async def api_remote_pair(request: Request, req: RemotePairRequest) -> JSONRespo
         raise HTTPException(403, "宿主机尚未开启远程访问")
     if not remote_access.verify_token(req.token):
         raise HTTPException(401, "配对令牌无效")
-    client_host = request.client.host if request.client else ""
+    raw_host = request.client.host if request.client else ""
+    srv_scope = request.scope.get("server")
+    srv_port = int(srv_scope[1]) if (srv_scope and len(srv_scope) > 1 and srv_scope[1]) else None
+    _, real_ip, is_https = remote_access.classify_request(
+        client_host=raw_host,
+        headers=request.headers,
+        server_port=srv_port,
+        url_scheme=request.url.scheme,
+    )
     sid = remote_access.create_session(
-        client_ip=client_host,
+        client_ip=real_ip,
         user_agent=request.headers.get("user-agent", ""),
         existing_sid=request.cookies.get(REMOTE_COOKIE_NAME),
     )
@@ -1567,6 +1647,7 @@ async def api_remote_pair(request: Request, req: RemotePairRequest) -> JSONRespo
         REMOTE_COOKIE_NAME,
         sid,
         httponly=True,
+        secure=is_https,
         samesite="lax",
         max_age=7 * 24 * 3600,
     )
@@ -1595,10 +1676,12 @@ def api_remote_download_ios(request: Request) -> Response:
     st = remote_access.get_status()
     host_hdr = (request.headers.get("host") or "").strip()
     if host_hdr and not host_hdr.startswith(("127.0.0.1", "localhost", "[::1]")):
-        scheme = request.url.scheme or "http"
+        xf_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        scheme = xf_proto if xf_proto in ("http", "https") else (request.url.scheme or "http")
         pair_url = f"{scheme}://{host_hdr}/?pair={remote_access.token}"
     else:
-        pair_url = st["pair_url"]
+        pub = (st.get("public_tunnel") or {}).get("pair_url") or ""
+        pair_url = pub or st["pair_url"]
     icon_path = FRONTEND_DIR / "icon-192.png"
     icon_bytes = icon_path.read_bytes() if icon_path.is_file() else None
     xml_bytes = build_ios_mobileconfig(pair_url, label="星屿", icon_png=icon_bytes)
@@ -1986,12 +2069,21 @@ async def api_voice_tts(req: TtsRequest) -> Response:
 
 @app.websocket("/ws/live")
 async def ws_native_live(ws: WebSocket) -> None:
-    client_host = ws.client.host if ws.client else "127.0.0.1"
+    raw_host = ws.client.host if ws.client else "127.0.0.1"
+    srv_scope = ws.scope.get("server")
+    srv_port = int(srv_scope[1]) if (srv_scope and len(srv_scope) > 1 and srv_scope[1]) else None
+    is_local, real_ip, _ = remote_access.classify_request(
+        client_host=raw_host,
+        headers=ws.headers,
+        server_port=srv_port,
+        url_scheme=ws.url.scheme,
+    )
     if not remote_access.is_request_authorized(
-        client_host=client_host,
+        client_host=real_ip,
         cookie_sid=ws.cookies.get(REMOTE_COOKIE_NAME),
         auth_header=ws.headers.get("authorization"),
         query_token=ws.query_params.get("token"),
+        is_trusted_local=is_local,
     ):
         await ws.close(code=4401)
         return

@@ -16,20 +16,31 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
+import re
 import secrets
 import socket
 import threading
 import time
 import uuid
-from typing import Any
+from typing import Any, Callable
 from xml.sax.saxutils import escape as _xml_escape
 
 from .paths import get_frontend_dir
 from .platform_compat import get_lan_ipv4_addresses
+from .public_tunnel import PublicTunnelManager
 from .store import Store
 
 REMOTE_SETTINGS_KEY = "remote_access_config"
 REMOTE_COOKIE_NAME = "aether_remote_session"
+_PROXY_TUNNEL_HEADERS = (
+    "cf-connecting-ip",
+    "cf-ray",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-real-ip",
+    "forwarded",
+)
 
 # ---------- Pure-Python QR Code Encoder (ISO/IEC 18004, Byte mode, ECC Level L, V1-V10) ----------
 
@@ -327,7 +338,30 @@ def _find_free_lan_port(preferred: int = 18766) -> int:
 
 def is_loopback_host(host: str | None) -> bool:
     h = (host or "").strip().lower()
-    return h in ("127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1", "testclient")
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    return h in ("127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1", "testclient", "testserver")
+
+
+def _is_mesh_cgnat_ip(ip: str) -> bool:
+    """Detect Tailscale / ZeroTier / WireGuard CGNAT (100.64.0.0/10) virtual mesh IPs."""
+    try:
+        addr = ipaddress.IPv4Address((ip or "").strip())
+        return addr in ipaddress.IPv4Network("100.64.0.0/10")
+    except Exception:
+        return False
+
+
+def _strip_host_port(host_header: str | None) -> str:
+    h = (host_header or "").strip().lower()
+    if not h:
+        return ""
+    if h.startswith("["):
+        end = h.find("]")
+        return h[1:end] if end > 0 else h
+    if ":" in h:
+        return h.split(":", 1)[0]
+    return h
 
 
 def _normalize_device_signature(client_ip: str, user_agent: str) -> tuple[str, str]:
@@ -367,7 +401,7 @@ def _normalize_device_signature(client_ip: str, user_agent: str) -> tuple[str, s
 
 
 class RemoteAccessManager:
-    """Manages secure pairing tokens, sessions, and on-demand LAN uvicorn listener."""
+    """Manages secure pairing tokens, sessions, on-demand LAN listener, and public HTTPS tunnel."""
 
     def __init__(self, store: Store) -> None:
         self.store = store
@@ -379,6 +413,7 @@ class RemoteAccessManager:
         self._lan_thread: threading.Thread | None = None
         self._app_ref: Any = None
         self._paired_sessions: dict[str, dict[str, Any]] = {}
+        self._tunnel = PublicTunnelManager()
 
         saved = self.store.get_setting(REMOTE_SETTINGS_KEY, {}) or {}
         tok = str(saved.get("token") or "").strip()
@@ -386,10 +421,84 @@ class RemoteAccessManager:
             tok = secrets.token_urlsafe(24)
             self.store.set_setting(
                 REMOTE_SETTINGS_KEY,
-                {"token": tok, "preferred_port": int(saved.get("preferred_port") or 18766)},
+                {
+                    "token": tok,
+                    "preferred_port": int(saved.get("preferred_port") or 18766),
+                    "custom_public_url": str(saved.get("custom_public_url") or "").strip(),
+                },
             )
         self._token: str = tok
         self._preferred_port: int = int(saved.get("preferred_port") or 18766)
+        self._custom_public_url: str = str(saved.get("custom_public_url") or "").strip()
+
+    def set_tunnel_change_callback(self, cb: Callable[[], None] | None) -> None:
+        self._tunnel.set_on_change(cb)
+
+    def _save_config_locked(self) -> None:
+        self.store.set_setting(
+            REMOTE_SETTINGS_KEY,
+            {
+                "token": self._token,
+                "preferred_port": self._preferred_port,
+                "custom_public_url": self._custom_public_url,
+            },
+        )
+
+    def classify_request(
+        self,
+        *,
+        client_host: str | None,
+        headers: Any = None,
+        server_port: int | None = None,
+        url_scheme: str = "http",
+    ) -> tuple[bool, str, bool]:
+        """Return `(is_trusted_local, real_client_ip, is_https)`.
+
+        CRITICAL SECURITY GUARANTEE:
+        Requests arriving via Cloudflare Tunnel (`cloudflared`) or any reverse proxy
+        enter uvicorn from `127.0.0.1`! Therefore a request is treated as trusted local
+        desktop loopback ONLY when ALL of the following hold:
+          1. TCP peer is loopback (`127.0.0.1` / `::1`)
+          2. ZERO reverse-proxy / Cloudflare headers (`CF-Connecting-IP`, `CF-Ray`, `X-Forwarded-For`, etc.)
+          3. `Host` header is strictly loopback (never `*.trycloudflare.com` or external domain)
+          4. Did NOT arrive on the dedicated LAN/tunnel listener port (`self._lan_port`) in desktop mode
+        """
+        hdr_map: dict[str, str] = {}
+        if headers is not None:
+            try:
+                for k, v in headers.items():
+                    hdr_map[str(k).lower()] = str(v)
+            except Exception:
+                pass
+
+        has_proxy_hdr = any(bool(hdr_map.get(h, "").strip()) for h in _PROXY_TUNNEL_HEADERS)
+        host_only = _strip_host_port(hdr_map.get("host"))
+        host_is_local = (not host_only) or is_loopback_host(host_only)
+        on_lan_listener = (
+            not self._headless_mode
+            and self._enabled
+            and server_port is not None
+            and int(server_port) == int(self._lan_port)
+        )
+
+        # Extract true external client IP when behind Cloudflare Tunnel / reverse proxy
+        real_ip = (
+            hdr_map.get("cf-connecting-ip", "").strip()
+            or hdr_map.get("x-forwarded-for", "").split(",")[0].strip()
+            or hdr_map.get("x-real-ip", "").strip()
+            or (client_host or "").strip()
+            or "127.0.0.1"
+        )
+        xf_proto = hdr_map.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        is_https = xf_proto == "https" or (url_scheme or "").lower() == "https"
+
+        is_trusted_local = (
+            is_loopback_host(client_host)
+            and not has_proxy_hdr
+            and host_is_local
+            and not on_lan_listener
+        )
+        return is_trusted_local, real_ip, is_https
 
     def attach_app(self, app: Any) -> None:
         self._app_ref = app
@@ -483,8 +592,11 @@ class RemoteAccessManager:
         cookie_sid: str | None = None,
         auth_header: str | None = None,
         query_token: str | None = None,
+        is_trusted_local: bool | None = None,
     ) -> bool:
-        if is_loopback_host(client_host):
+        if is_trusted_local is True:
+            return True
+        if is_trusted_local is None and is_loopback_host(client_host):
             return True
         if not self._enabled:
             return False
@@ -501,11 +613,30 @@ class RemoteAccessManager:
         with self._lock:
             self._token = secrets.token_urlsafe(24)
             self._paired_sessions.clear()
-            self.store.set_setting(
-                REMOTE_SETTINGS_KEY,
-                {"token": self._token, "preferred_port": self._preferred_port},
-            )
+            self._save_config_locked()
             return self._token
+
+    def set_custom_public_url(self, raw_url: str) -> dict[str, Any]:
+        cleaned = (raw_url or "").strip().rstrip("/")
+        if cleaned:
+            if not re.match(r"^https?://", cleaned, re.I):
+                cleaned = "http://" + cleaned
+            if not re.match(r"^https?://[^\s/]+", cleaned, re.I):
+                raise ValueError("地址格式无效，请输入完整域名或 IP（如 https://aether.example.com 或 http://100.x.y.z:18766）")
+        with self._lock:
+            self._custom_public_url = cleaned
+            self._save_config_locked()
+        return self.get_status()
+
+    def enable_public_tunnel(self) -> dict[str, Any]:
+        if not self._enabled:
+            self.enable_lan_access()
+        self._tunnel.start(self._lan_port)
+        return self.get_status()
+
+    def disable_public_tunnel(self) -> dict[str, Any]:
+        self._tunnel.stop()
+        return self.get_status()
 
     def enable_lan_access(self, port: int | None = None) -> dict[str, Any]:
         with self._lock:
@@ -522,10 +653,7 @@ class RemoteAccessManager:
             bind_port = _find_free_lan_port(port or self._preferred_port)
             self._lan_port = bind_port
             self._preferred_port = bind_port
-            self.store.set_setting(
-                REMOTE_SETTINGS_KEY,
-                {"token": self._token, "preferred_port": bind_port},
-            )
+            self._save_config_locked()
             cfg = uvicorn.Config(
                 self._app_ref,
                 host="0.0.0.0",
@@ -558,6 +686,7 @@ class RemoteAccessManager:
             return self.get_status()
 
     def disable_lan_access(self) -> dict[str, Any]:
+        self._tunnel.stop()
         with self._lock:
             if self._headless_mode:
                 return self.get_status()
@@ -573,16 +702,31 @@ class RemoteAccessManager:
             return self.get_status()
 
     def shutdown(self) -> None:
+        self._tunnel.stop()
         self.disable_lan_access()
 
     def get_status(self) -> dict[str, Any]:
         with self._lock:
             self._prune_expired_sessions_locked()
-            ips = get_lan_ipv4_addresses()
-            primary_ip = ips[0] if ips else "127.0.0.1"
+            all_ips = get_lan_ipv4_addresses()
+            mesh_ips = [ip for ip in all_ips if _is_mesh_cgnat_ip(ip)]
+            lan_ips = [ip for ip in all_ips if not _is_mesh_cgnat_ip(ip)] or all_ips
+            primary_ip = lan_ips[0] if lan_ips else "127.0.0.1"
             base_url = f"http://{primary_ip}:{self._lan_port}"
             pair_url = f"{base_url}/?pair={self._token}"
             qr_svg = render_qr_svg(pair_url) if self._enabled else ""
+
+            tunnel_info = self._tunnel.get_state()
+            pub_base = str(tunnel_info.get("public_url") or "").rstrip("/")
+            pub_pair_url = f"{pub_base}/?pair={self._token}" if (self._enabled and pub_base) else ""
+            pub_qr_svg = render_qr_svg(pub_pair_url) if pub_pair_url else ""
+            tunnel_info["pair_url"] = pub_pair_url
+            tunnel_info["qr_svg"] = pub_qr_svg
+
+            custom_base = self._custom_public_url.rstrip("/")
+            custom_pair_url = f"{custom_base}/?pair={self._token}" if (self._enabled and custom_base) else ""
+            custom_qr_svg = render_qr_svg(custom_pair_url) if custom_pair_url else ""
+
             apk_path = get_frontend_dir() / "Aether-Android.apk"
             apk_ok = apk_path.is_file() and apk_path.stat().st_size > 4096
             apk_size = apk_path.stat().st_size if apk_ok else 0
@@ -602,7 +746,8 @@ class RemoteAccessManager:
                 "enabled": self._enabled,
                 "headless": self._headless_mode,
                 "port": self._lan_port,
-                "lan_ips": ips,
+                "lan_ips": lan_ips,
+                "mesh_ips": mesh_ips,
                 "primary_ip": primary_ip,
                 "base_url": base_url,
                 "pair_url": pair_url,
@@ -610,6 +755,10 @@ class RemoteAccessManager:
                 "active_devices": len(self._paired_sessions),
                 "devices": devices,
                 "qr_svg": qr_svg,
+                "public_tunnel": tunnel_info,
+                "custom_public_url": custom_base,
+                "custom_pair_url": custom_pair_url,
+                "custom_qr_svg": custom_qr_svg,
                 "android_apk_available": apk_ok,
                 "android_apk_size": apk_size,
             }
