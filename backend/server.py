@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.middleware.gzip import GZipMiddleware
 
 from .account_pool import EXTRA_POOL_ENGINES, SUPPORTED_ENGINES, AccountPoolManager
 from .agy_adapter import AntigravityAdapter, find_agy_exe
@@ -51,6 +52,7 @@ from .workspace_hub import HostRegistryManager, NotificationInboxManager, Skills
 FRONTEND_DIR = get_frontend_dir()
 
 app = FastAPI(title="Dual-Agent Desktop Workspace")
+app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=6)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -123,6 +125,10 @@ _REMOTE_PAIR_HTML = """<!doctype html>
           btn.disabled = false; btn.textContent = "验证并进入工作台";
           return;
         }
+        const j = await r.json().catch(() => ({}));
+        if (j && j.sid) {
+          try { localStorage.setItem("aether_remote_sid", j.sid); } catch (e) {}
+        }
         location.href = "/";
       } catch (e) {
         err.textContent = "网络请求失败：" + e;
@@ -134,6 +140,19 @@ _REMOTE_PAIR_HTML = """<!doctype html>
   </script>
 </body>
 </html>"""
+
+
+def _render_index_html(boot_sid: str = "") -> str:
+    html = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
+    html = html.replace("/static/styles.css", f"/static/styles.css?v={APP_VERSION}")
+    html = html.replace("/static/app.js", f"/static/app.js?v={APP_VERSION}")
+    html = html.replace("/static/favicon.svg", f"/static/favicon.svg?v={APP_VERSION}")
+    html = html.replace("/static/icon-192.png", f"/static/icon-192.png?v={APP_VERSION}")
+    if boot_sid:
+        safe_sid = json.dumps(boot_sid)
+        inject = f"<script>window.__AETHER_BOOT_SID={safe_sid};try{{localStorage.setItem('aether_remote_sid',{safe_sid});}}catch(e){{}}</script></head>"
+        html = html.replace("</head>", inject, 1)
+    return html
 
 
 @app.middleware("http")
@@ -149,11 +168,15 @@ async def remote_auth_and_cache_middleware(request: Request, call_next):
         url_scheme=request.url.scheme,
     )
 
-    # Handle one-click QR pairing URL `/?pair=<token>`
+    # Handle one-click QR pairing URL `/?pair=<token>` directly with 200 OK (no 302 cookie-drop!)
     pair_tok = request.query_params.get("pair")
     if p == "/" and pair_tok:
         if remote_access.is_enabled and remote_access.verify_token(pair_tok):
-            existing_sid = request.cookies.get(REMOTE_COOKIE_NAME)
+            existing_sid = (
+                request.cookies.get(REMOTE_COOKIE_NAME)
+                or request.headers.get("x-aether-session")
+                or request.query_params.get("sid")
+            )
             sid = remote_access.create_session(
                 client_ip=real_ip,
                 user_agent=request.headers.get("user-agent", ""),
@@ -162,8 +185,15 @@ async def remote_auth_and_cache_middleware(request: Request, call_next):
             asyncio.create_task(
                 hub.broadcast({"type": "remote_status_updated", "status": remote_access.get_status()})
             )
-            redir = RedirectResponse(url="/", status_code=302)
-            redir.set_cookie(
+            page = HTMLResponse(
+                content=_render_index_html(boot_sid=sid),
+                status_code=200,
+                headers={
+                    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                    "Pragma": "no-cache",
+                },
+            )
+            page.set_cookie(
                 REMOTE_COOKIE_NAME,
                 sid,
                 httponly=True,
@@ -171,7 +201,7 @@ async def remote_auth_and_cache_middleware(request: Request, call_next):
                 samesite="lax",
                 max_age=7 * 24 * 3600,
             )
-            return redir
+            return page
         return HTMLResponse(_REMOTE_PAIR_HTML, status_code=401)
 
     # Allow pairing/ping endpoints, generic Android companion APK, and PWA manifest/icons without auth
@@ -184,9 +214,14 @@ async def remote_auth_and_cache_middleware(request: Request, call_next):
         "/static/icon-192.png",
         "/static/icon-512.png",
     ):
+        sess_sid = (
+            request.cookies.get(REMOTE_COOKIE_NAME)
+            or request.headers.get("x-aether-session")
+            or request.query_params.get("sid")
+        )
         authed = remote_access.is_request_authorized(
             client_host=real_ip,
-            cookie_sid=request.cookies.get(REMOTE_COOKIE_NAME),
+            cookie_sid=sess_sid,
             auth_header=request.headers.get("authorization"),
             query_token=request.query_params.get("token"),
             is_trusted_local=is_local,
@@ -207,9 +242,15 @@ async def remote_auth_and_cache_middleware(request: Request, call_next):
             return HTMLResponse(_REMOTE_PAIR_HTML, status_code=401)
 
     resp = await call_next(request)
-    if p == "/" or p.startswith("/static/"):
+    if p == "/":
         resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
         resp.headers["Pragma"] = "no-cache"
+    elif p.startswith("/static/"):
+        if request.query_params.get("v"):
+            # Version-busted static assets are aggressively cached by remote/mobile browsers!
+            resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        else:
+            resp.headers["Cache-Control"] = "no-cache, must-revalidate"
     return resp
 
 store = Store()
@@ -466,7 +507,11 @@ async def ws_endpoint(ws: WebSocket) -> None:
         return
     if not remote_access.is_request_authorized(
         client_host=real_ip,
-        cookie_sid=ws.cookies.get(REMOTE_COOKIE_NAME),
+        cookie_sid=(
+            ws.cookies.get(REMOTE_COOKIE_NAME)
+            or ws.headers.get("x-aether-session")
+            or ws.query_params.get("sid")
+        ),
         auth_header=ws.headers.get("authorization"),
         query_token=ws.query_params.get("token"),
         is_trusted_local=is_local,
@@ -1506,8 +1551,8 @@ def api_system_platform() -> dict[str, Any]:
 
 
 @app.get("/api/remote/status")
-def api_remote_status() -> dict[str, Any]:
-    return remote_access.get_status()
+def api_remote_status(lite: bool = False) -> dict[str, Any]:
+    return remote_access.get_status(include_qr=not lite)
 
 
 class RemoteToggleRequest(BaseModel):
@@ -1536,7 +1581,11 @@ async def api_remote_ping(request: Request) -> JSONResponse:
         )
     authed = remote_access.is_request_authorized(
         client_host=real_ip,
-        cookie_sid=request.cookies.get(REMOTE_COOKIE_NAME),
+        cookie_sid=(
+            request.cookies.get(REMOTE_COOKIE_NAME)
+            or request.headers.get("x-aether-session")
+            or request.query_params.get("sid")
+        ),
         auth_header=request.headers.get("authorization"),
         query_token=request.query_params.get("token"),
         is_trusted_local=is_local,
@@ -1643,7 +1692,7 @@ async def api_remote_pair(request: Request, req: RemotePairRequest) -> JSONRespo
         existing_sid=request.cookies.get(REMOTE_COOKIE_NAME),
     )
     await hub.broadcast({"type": "remote_status_updated", "status": remote_access.get_status()})
-    resp = JSONResponse({"ok": True})
+    resp = JSONResponse({"ok": True, "sid": sid})
     resp.set_cookie(
         REMOTE_COOKIE_NAME,
         sid,
@@ -2085,7 +2134,11 @@ async def ws_native_live(ws: WebSocket) -> None:
     )
     if not remote_access.is_request_authorized(
         client_host=real_ip,
-        cookie_sid=ws.cookies.get(REMOTE_COOKIE_NAME),
+        cookie_sid=(
+            ws.cookies.get(REMOTE_COOKIE_NAME)
+            or ws.headers.get("x-aether-session")
+            or ws.query_params.get("sid")
+        ),
         auth_header=ws.headers.get("authorization"),
         query_token=ws.query_params.get("token"),
         is_trusted_local=is_local,
@@ -2172,11 +2225,8 @@ app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
 
 @app.get("/")
 def serve_index() -> HTMLResponse:
-    html = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
-    html = html.replace("/static/styles.css", f"/static/styles.css?v={APP_VERSION}")
-    html = html.replace("/static/app.js", f"/static/app.js?v={APP_VERSION}")
     return HTMLResponse(
-        content=html,
+        content=_render_index_html(),
         headers={
             "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
             "Pragma": "no-cache",

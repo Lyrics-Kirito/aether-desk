@@ -206,10 +206,24 @@ const state = {
 
 const $ = (id) => document.getElementById(id);
 
+function getStoredRemoteSid() {
+  try {
+    return window.__AETHER_BOOT_SID || localStorage.getItem("aether_remote_sid") || "";
+  } catch {
+    return window.__AETHER_BOOT_SID || "";
+  }
+}
+
 async function api(path, opts = {}) {
+  const baseHeaders = opts.body instanceof FormData ? {} : { "Content-Type": "application/json" };
+  const sid = getStoredRemoteSid();
+  if (sid && isRemoteWebClient()) {
+    baseHeaders["X-Aether-Session"] = sid;
+  }
+  const mergedHeaders = { ...baseHeaders, ...(opts.headers || {}) };
   const res = await fetch(path, {
-    headers: opts.body instanceof FormData ? {} : { "Content-Type": "application/json" },
     ...opts,
+    headers: mergedHeaders,
   });
   if (!res.ok) {
     const txt = await res.text();
@@ -447,8 +461,11 @@ async function probeRemoteAlive(timeoutMs) {
   const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), effectiveTimeout) : null;
   try {
+    const sid = getStoredRemoteSid();
+    const hdrs = sid ? { "X-Aether-Session": sid } : {};
     const resp = await fetch("/api/remote/ping?t=" + Date.now(), {
       cache: "no-store",
+      headers: hdrs,
       signal: ctrl ? ctrl.signal : undefined,
     });
     if (timer) clearTimeout(timer);
@@ -472,7 +489,9 @@ async function probeRemoteAlive(timeoutMs) {
 function connectWS() {
   if (state.remoteKicked) return;
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  const ws = new WebSocket(`${proto}://${location.host}/ws`);
+  const sid = isRemoteWebClient() ? getStoredRemoteSid() : "";
+  const wsQuery = sid ? `?sid=${encodeURIComponent(sid)}` : "";
+  const ws = new WebSocket(`${proto}://${location.host}/ws${wsQuery}`);
   state.ws = ws;
   ws.onopen = () => {
     state.wsEverOpened = true;
@@ -5751,8 +5770,12 @@ function openMobileMoreSheet() {
   openModal("更多功能与设置", `
     <div class="mob-sheet-list">
       ${inNative ? `
-      <button type="button" class="mob-sheet-btn highlight" id="mob-act-host">
-        <div><strong>🔄 切换电脑主机 / 重新配对</strong><div class="mob-sheet-sub">更换局域网主机或更新配对令牌</div></div>
+      <button type="button" class="mob-sheet-btn highlight" id="mob-act-scan">
+        <div><strong>📷 扫码连接 / 切换电脑</strong><div class="mob-sheet-sub">直接对准电脑端「星屿」二维码秒连</div></div>
+        <span>›</span>
+      </button>
+      <button type="button" class="mob-sheet-btn" id="mob-act-host">
+        <div><strong>🔄 手动输入或更换主机地址</strong><div class="mob-sheet-sub">粘贴局域网或公网配对链接</div></div>
         <span>›</span>
       </button>` : `
       <button type="button" class="mob-sheet-btn highlight" id="mob-act-pwa">
@@ -5799,6 +5822,16 @@ function openMobileMoreSheet() {
     </div>
   `);
 
+  $("mob-act-scan")?.addEventListener("click", () => {
+    closeModal();
+    try {
+      if (window.AetherNative?.openQrScanner) {
+        window.AetherNative.openQrScanner();
+      } else {
+        window.AetherNative?.openHostSetup?.();
+      }
+    } catch {}
+  });
   $("mob-act-host")?.addEventListener("click", () => {
     closeModal();
     try { window.AetherNative?.openHostSetup?.(); } catch {}
@@ -6387,9 +6420,9 @@ function buildDesignPicksPrefix() {
 
 // ---------- Secure Remote & Mobile QR Pairing ----------
 
-async function loadRemoteStatus() {
+async function loadRemoteStatus(lite = false) {
   try {
-    state.remoteStatus = await api("/api/remote/status");
+    state.remoteStatus = await api(lite ? "/api/remote/status?lite=1" : "/api/remote/status");
     renderRemoteButton();
     renderMobileAppBanner();
   } catch {}
@@ -6404,11 +6437,11 @@ function renderRemoteButton() {
   btn.classList.toggle("remote-on", on);
   btn.classList.toggle("remote-public", pubOn);
   if (pubOn) {
-    btn.title = `公网随身穿透运行中（5G/任意网络可用 · 已配对 ${st.active_devices || 0} 台设备）`;
+    btn.title = `公网随身穿透运行中（4G/5G/任意网络可用 · 已配对 ${st.active_devices || 0} 台设备）`;
   } else if (on) {
     btn.title = `局域网远程连入已开启（端口 ${st.port} · 已配对 ${st.active_devices || 0} 台设备）`;
   } else {
-    btn.title = "远程与手机连入（支持局域网 / 一键公网穿透 5G 随身掌控）";
+    btn.title = "远程与手机连入（支持局域网 / 一键公网穿透 4G·5G·任意网络随身掌控）";
   }
 }
 
@@ -6458,7 +6491,7 @@ async function openRemoteAccessModal(silentRefresh = false) {
             </div>
             <div class="remote-qr-svg">${tunnel.qr_svg || ""}</div>
             <div class="muted-text" style="text-align:center;line-height:1.55">
-              出门用手机 <strong>5G 流量 / 任意 Wi-Fi</strong> 打开「星屿」App 扫码或粘贴下方链接，或在外地电脑的<strong>浏览器地址栏</strong>直接打开即可操控本机！<br/>
+              出门用手机 <strong>4G / 5G 流量或任意 Wi-Fi</strong> 打开「星屿」App 扫码/粘贴链接，或在外地电脑的<strong>浏览器地址栏</strong>直接打开即可操控本机！<br/>
               全程 HTTPS 加密 + 32 位配对令牌拦截（外人无令牌无法进入），关闭开关瞬间断网。
             </div>
             <div class="remote-url-box">
@@ -6491,7 +6524,7 @@ async function openRemoteAccessModal(silentRefresh = false) {
             <div>
               <strong>🌍 一键公网随身穿透（免注册免费 HTTPS · 多线路自动容灾）</strong><br/>
               <span class="muted-text">
-                无需注册账号、无需买服务器、无需改路由器！优先使用免下载的 <strong>localhost.run（国内 5G 直连免梯子，约 3~5 秒秒连）</strong>，并内置 Cloudflare / Serveo 多线路自动切换容灾。<br/>
+                无需注册账号、无需买服务器、无需改路由器！优先使用免下载的 <strong>localhost.run（国内 4G/5G 免梯子直连，约 3~5 秒秒连）</strong>，并内置 Cloudflare / Serveo 多线路自动切换容灾。<br/>
                 关闭开关或退出软件即刻断开公网入口，数据与账号 100% 留在本机。
               </span>
             </div>
@@ -6541,15 +6574,15 @@ async function openRemoteAccessModal(silentRefresh = false) {
     ? `
       <div class="remote-tab-bar">
         <button type="button" class="remote-tab-btn ${tab === "lan" ? "active" : ""}" data-remote-tab="lan">🏠 局域网直连</button>
-        <button type="button" class="remote-tab-btn ${tab === "public" ? "active" : ""}" data-remote-tab="public">🌍 公网穿透 (5G)${tunnel.running ? " ●" : ""}</button>
+        <button type="button" class="remote-tab-btn ${tab === "public" ? "active" : ""}" data-remote-tab="public">🌍 公网穿透 (4G/5G)${tunnel.running ? " ●" : ""}</button>
         <button type="button" class="remote-tab-btn ${tab === "custom" ? "active" : ""}" data-remote-tab="custom">🔗 组网 / 自定义</button>
       </div>
       ${tabContent}`
     : `
       <div class="auth-panel" style="gap:6px;line-height:1.6">
-        <div style="font-weight:600;font-size:13.5px">本地优先 · 零云端泄露风险 · 局域网与 5G 公网任选</div>
+        <div style="font-weight:600;font-size:13.5px">本地优先 · 零云端泄露风险 · 局域网与 4G/5G 公网任选</div>
         <div>开启后，本机将按需启动安全接入端口并生成加密配对二维码与链接：</div>
-        <div>• <strong>手机 / 平板</strong>：用「星屿」App 扫码或粘贴链接，支持同 Wi-Fi 极速连接与一键开启 <strong>5G 公网随身穿透</strong>；</div>
+        <div>• <strong>手机 / 平板</strong>：在「星屿」App 内直接点 <strong>📷 扫码直连</strong>（未装 App 时用浏览器扫码按提示下载安装），支持同 Wi-Fi 极速连接与 <strong>4G / 5G 公网随身穿透</strong>；</div>
         <div>• <strong>其他电脑</strong>：无需安装软件，直接在 Chrome / Edge / Safari 浏览器粘贴配对链接即可操控本机！</div>
         <div class="muted-text" style="font-size:12px">关闭时本机不开放任何网络端口；若需 24 小时云服务器运行，可执行 <code>Aether --serve</code> 无头模式。</div>
       </div>`;
@@ -6562,7 +6595,7 @@ async function openRemoteAccessModal(silentRefresh = false) {
         ${st.enabled ? `<button type="button" id="btn-remote-rotate" class="mini-btn ghost">重置配对码</button>` : ""}
       </div>
       <div style="display:flex;gap:6px;flex-wrap:wrap">
-        ${!st.enabled && !st.headless ? `<button type="button" id="btn-remote-toggle" class="mini-btn ghost">仅开局域网</button><button type="button" id="btn-remote-enable-public" class="mini-btn">🌍 开启并打通公网 (5G)</button>` : ""}
+        ${!st.enabled && !st.headless ? `<button type="button" id="btn-remote-toggle" class="mini-btn ghost">仅开局域网</button><button type="button" id="btn-remote-enable-public" class="mini-btn">🌍 开启并打通公网 (4G/5G)</button>` : ""}
         ${st.enabled && !st.headless ? `<button type="button" id="btn-remote-toggle" class="mini-btn danger">关闭远程接入</button>` : ""}
         ${st.headless ? `<span class="dot-pill ok">无头服务运行中</span>` : ""}
       </div>
@@ -7809,11 +7842,27 @@ async function init() {
   wireEvents();
   setupSelectionToolbar();
   setupMessageListAutoPin();
+
+  // Clean `?pair=` from address bar once paired — EXCEPT in WeChat/QQ/Alipay scanner mini-browsers
+  // so tapping "在浏览器打开" still carries `?pair=` to Chrome/Quark/Safari seamlessly!
+  try {
+    const ua = navigator.userAgent || "";
+    const inMiniScanner = /MicroMessenger|QQ\/|AlipayClient/i.test(ua);
+    if (!inMiniScanner && location.search && /[?&]pair=/.test(location.search)) {
+      history.replaceState(null, "", location.pathname || "/");
+    }
+  } catch {}
+
   connectWS();
   if ("Notification" in window && Notification.permission === "default") {
     Notification.requestPermission().catch(() => {});
   }
-  await Promise.all([loadPlatformInfo(), loadEngines(), loadRooms(), loadUpdateState(), loadRemoteStatus(), loadInbox(), loadSkills()]);
+  // Load critical UI path FIRST so remote/mobile clients become interactive immediately,
+  // then load secondary metadata (and skip heavy QR SVGs until the user opens the remote modal!)
+  await Promise.all([loadRooms(), loadEngines(), loadPlatformInfo()]);
+  setTimeout(() => {
+    Promise.all([loadRemoteStatus(true), loadInbox(), loadSkills(), loadUpdateState()]).catch(() => {});
+  }, isRemoteWebClient() ? 220 : 40);
 }
 
 init();

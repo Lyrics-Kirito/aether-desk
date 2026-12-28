@@ -716,7 +716,7 @@ class RemoteAccessManager:
         self._tunnel.stop()
         self.disable_lan_access()
 
-    def get_status(self) -> dict[str, Any]:
+    def get_status(self, *, include_qr: bool = True) -> dict[str, Any]:
         with self._lock:
             self._prune_expired_sessions_locked()
             all_ips = get_lan_ipv4_addresses()
@@ -725,18 +725,18 @@ class RemoteAccessManager:
             primary_ip = lan_ips[0] if lan_ips else "127.0.0.1"
             base_url = f"http://{primary_ip}:{self._lan_port}"
             pair_url = f"{base_url}/?pair={self._token}"
-            qr_svg = render_qr_svg(pair_url) if self._enabled else ""
+            qr_svg = render_qr_svg(pair_url) if (include_qr and self._enabled) else ""
 
             tunnel_info = self._tunnel.get_state()
             pub_base = str(tunnel_info.get("public_url") or "").rstrip("/")
             pub_pair_url = f"{pub_base}/?pair={self._token}" if (self._enabled and pub_base) else ""
-            pub_qr_svg = render_qr_svg(pub_pair_url) if pub_pair_url else ""
+            pub_qr_svg = render_qr_svg(pub_pair_url) if (include_qr and pub_pair_url) else ""
             tunnel_info["pair_url"] = pub_pair_url
             tunnel_info["qr_svg"] = pub_qr_svg
 
             custom_base = self._custom_public_url.rstrip("/")
             custom_pair_url = f"{custom_base}/?pair={self._token}" if (self._enabled and custom_base) else ""
-            custom_qr_svg = render_qr_svg(custom_pair_url) if custom_pair_url else ""
+            custom_qr_svg = render_qr_svg(custom_pair_url) if (include_qr and custom_pair_url) else ""
 
             apk_path = get_frontend_dir() / "Aether-Android.apk"
             apk_ok = apk_path.is_file() and apk_path.stat().st_size > 4096
