@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Zero-Gradle ultra-fast builder for native Aether-Android.apk (~90 KB)
+# Uses preinstalled Android SDK (aapt2, d8, zipalign, apksigner) + JDK on Ubuntu CI.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
+APP_DIR="$ROOT_DIR/mobile/android"
+OUT_DIR="${1:-$ROOT_DIR/release}"
+VERSION="${2:-2.0.2}"
+
+SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+if [ ! -d "$SDK" ]; then
+  echo "Android SDK not found at $SDK" >&2
+  exit 1
+fi
+
+BUILD_TOOLS="$(ls -d "$SDK"/build-tools/* 2>/dev/null | sort -V | tail -n 1)"
+PLATFORM_DIR="$(ls -d "$SDK"/platforms/android-* 2>/dev/null | sort -V | tail -n 1)"
+ANDROID_JAR="$PLATFORM_DIR/android.jar"
+
+echo "Using build-tools: $BUILD_TOOLS"
+echo "Using platform   : $ANDROID_JAR"
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+# Prepare resources (copy crisp PNG launcher icons from frontend/)
+mkdir -p "$WORK/res/mipmap-xxhdpi" "$WORK/res/mipmap-xxxhdpi" "$WORK/res/values"
+cp "$ROOT_DIR/frontend/icon-192.png" "$WORK/res/mipmap-xxhdpi/ic_launcher.png"
+cp "$ROOT_DIR/frontend/icon-512.png" "$WORK/res/mipmap-xxxhdpi/ic_launcher.png"
+cp "$APP_DIR/res/values/styles.xml" "$WORK/res/values/styles.xml"
+
+# Patch versionName in temporary manifest copy
+sed "s/android:versionName=\"[^\"]*\"/android:versionName=\"$VERSION\"/" \
+  "$APP_DIR/AndroidManifest.xml" > "$WORK/AndroidManifest.xml"
+
+# 1. Compile resources with aapt2
+"$BUILD_TOOLS/aapt2" compile --dir "$WORK/res" -o "$WORK/res.zip"
+"$BUILD_TOOLS/aapt2" link \
+  -o "$WORK/unsigned.apk" \
+  -I "$ANDROID_JAR" \
+  --manifest "$WORK/AndroidManifest.xml" \
+  --java "$WORK/gen" \
+  "$WORK/res.zip"
+
+# 2. Compile MainActivity.java (+ generated R.java) to JVM bytecode
+mkdir -p "$WORK/classes"
+javac -source 11 -target 11 \
+  -classpath "$ANDROID_JAR" \
+  -d "$WORK/classes" \
+  "$WORK/gen/io/aetherdesk/mobile/R.java" \
+  "$APP_DIR/src/io/aetherdesk/mobile/MainActivity.java"
+
+# 3. Convert bytecode to classes.dex with d8
+mkdir -p "$WORK/dex"
+"$BUILD_TOOLS/d8" \
+  --lib "$ANDROID_JAR" \
+  --min-api 24 \
+  --output "$WORK/dex" \
+  $(find "$WORK/classes" -name '*.class')
+
+# 4. Pack classes.dex into APK
+(cd "$WORK/dex" && zip -q "$WORK/unsigned.apk" classes.dex)
+
+# 5. Zipalign
+"$BUILD_TOOLS/zipalign" -f 4 "$WORK/unsigned.apk" "$WORK/aligned.apk"
+
+# 6. Sign APK (APK Signature Scheme v1 + v2 + v3 for full Android 7~16 compatibility)
+KEYSTORE="$WORK/aether.keystore"
+keytool -genkeypair -v \
+  -keystore "$KEYSTORE" \
+  -storepass aetherdesk2026 \
+  -keypass aetherdesk2026 \
+  -alias aether \
+  -keyalg RSA \
+  -keysize 2048 \
+  -validity 10000 \
+  -dname "CN=Aether Desk, OU=Mobile, O=Aether, C=CN" >/dev/null 2>&1
+
+mkdir -p "$OUT_DIR"
+OUT_APK="$OUT_DIR/Aether-Android.apk"
+"$BUILD_TOOLS/apksigner" sign \
+  --ks "$KEYSTORE" \
+  --ks-pass pass:aetherdesk2026 \
+  --key-pass pass:aetherdesk2026 \
+  --ks-key-alias aether \
+  --out "$OUT_APK" \
+  "$WORK/aligned.apk"
+
+"$BUILD_TOOLS/apksigner" verify --verbose "$OUT_APK" | head -n 6
+ls -lh "$OUT_APK"
+echo "ANDROID_APK_BUILD_SUCCESS: $OUT_APK"

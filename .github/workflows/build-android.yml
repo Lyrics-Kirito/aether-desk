@@ -1,0 +1,29 @@
+name: Build Android Companion APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version string (e.g. 2.0.2)"
+        required: false
+        default: "2.0.2"
+
+jobs:
+  build-android:
+    name: Build Signed Aether-Android.apk
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build & verify native Android APK
+        run: |
+          chmod +x mobile/android/build_apk.sh
+          ./mobile/android/build_apk.sh release "${{ github.event.inputs.version || '2.0.2' }}"
+
+      - name: Upload Aether-Android.apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aether-android-apk
+          path: release/Aether-Android.apk
+          if-no-files-found: error
