@@ -75,9 +75,9 @@ public class MainActivity extends Activity {
     private static final int REQ_CAMERA_PERM = 1005;
     private static final String NOTIF_CHANNEL_ID = "aether_tasks";
     private static final int PROBE_TIMEOUT_LAN_MS = 2500;
-    private static final int PROBE_TIMEOUT_PUBLIC_MS = 6000;
+    private static final int PROBE_TIMEOUT_PUBLIC_MS = 8000;
     private static final int PAGE_LOAD_WATCHDOG_LAN_MS = 7500;
-    private static final int PAGE_LOAD_WATCHDOG_PUBLIC_MS = 15000;
+    private static final int PAGE_LOAD_WATCHDOG_PUBLIC_MS = 22000;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicInteger probeSeq = new AtomicInteger(0);
@@ -187,16 +187,21 @@ public class MainActivity extends Activity {
                 if (url == null || "about:blank".equals(url)) {
                     return;
                 }
-                cancelPageLoadWatchdog();
                 try {
                     CookieManager.getInstance().flush();
                 } catch (Exception ignored) {}
-                if (!lastLoadFailed) {
-                    isSessionActive = true;
-                    hideLoadingOverlay();
-                    hideSetupOverlay();
-                    webView.setVisibility(View.VISIBLE);
+                if (lastLoadFailed || isSessionActive) {
+                    return;
                 }
+                // Verify DOM actually rendered (never reveal a blank dark screen if tunnel dropped assets!)
+                view.evaluateJavascript(
+                        "(function(){return !!(document.getElementById('app')||document.getElementById('tok'));})()",
+                        val -> {
+                            if ("true".equals(val) || "\"true\"".equals(val)) {
+                                revealWebViewIfReady();
+                            }
+                        }
+                );
             }
 
             @Override
@@ -246,6 +251,17 @@ public class MainActivity extends Activity {
         });
 
         webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onProgressChanged(WebView view, int newProgress) {
+                super.onProgressChanged(view, newProgress);
+                if (!isSessionActive && loadingOverlay != null && loadingOverlay.getVisibility() == View.VISIBLE && newProgress > 0 && newProgress < 100) {
+                    if (loadingSubText != null) {
+                        loadingSubText.setText("正在加载工作台界面 " + newProgress + "%…");
+                        loadingSubText.setVisibility(View.VISIBLE);
+                    }
+                }
+            }
+
             @Override
             public boolean onShowFileChooser(
                     WebView view,
@@ -540,14 +556,26 @@ public class MainActivity extends Activity {
         }, "aether-host-probe").start();
     }
 
+    private void revealWebViewIfReady() {
+        if (lastLoadFailed || isFinishing()) return;
+        cancelPageLoadWatchdog();
+        isSessionActive = true;
+        hideLoadingOverlay();
+        hideSetupOverlay();
+        if (webView != null) {
+            webView.setVisibility(View.VISIBLE);
+        }
+    }
+
     private void loadUrlWithWatchdog(final String url) {
         cancelPageLoadWatchdog();
+        isSessionActive = false;
         lastLoadFailed = false;
         retriedPairOn401 = false;
         pageLoadWatchdog = () -> {
             if (!isSessionActive && !isFinishing()
                     && (setupOverlay == null || setupOverlay.getVisibility() != View.VISIBLE)) {
-                handleDisconnectedOnUi("加载电脑工作台超时，已自动返回登录界面。\n请检查电脑端「📱 远程连入」状态后重试。");
+                handleDisconnectedOnUi("加载电脑工作台超时（公网节点可能拥堵）。\n请点击下方「连接」重试，或在电脑端切换穿透线路后重新扫码。");
             }
         };
         int watchdogMs = isLocalLanUrl(url) ? PAGE_LOAD_WATCHDOG_LAN_MS : PAGE_LOAD_WATCHDOG_PUBLIC_MS;
@@ -666,6 +694,11 @@ public class MainActivity extends Activity {
             return;
         }
         String base = parsed.getScheme() + "://" + parsed.getAuthority();
+        // Reset session active BEFORE probe so onResume() right after QrScannerActivity never cancels this connect!
+        isSessionActive = false;
+        if (webView != null) {
+            webView.setVisibility(View.INVISIBLE);
+        }
         getPrefs().edit()
                 .putString(KEY_PAIR_URL, cleaned)
                 .putString(KEY_BASE_URL, base)
@@ -1120,6 +1153,11 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void openQrScanner() {
             runOnUiThread(() -> launchQrScanner());
+        }
+
+        @JavascriptInterface
+        public void notifyAppReady() {
+            runOnUiThread(() -> revealWebViewIfReady());
         }
 
         @JavascriptInterface

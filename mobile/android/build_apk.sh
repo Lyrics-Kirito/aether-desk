@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 APP_DIR="$ROOT_DIR/mobile/android"
 OUT_DIR="${1:-$ROOT_DIR/release}"
-VERSION="${2:-2.3.0}"
+VERSION="${2:-2.4.0}"
 
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
 if [ ! -d "$SDK" ]; then
