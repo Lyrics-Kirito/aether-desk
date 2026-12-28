@@ -34,7 +34,7 @@ from .live_realtime import (
 )
 from .paths import get_frontend_dir
 from .platform_compat import get_arch_name, get_os_name, get_platform_tag, is_windows
-from .remote_access import REMOTE_COOKIE_NAME, RemoteAccessManager
+from .remote_access import REMOTE_COOKIE_NAME, RemoteAccessManager, build_ios_mobileconfig
 from .store import Store
 from .updater import AutoUpdater
 from .version import APP_VERSION
@@ -138,9 +138,10 @@ async def remote_auth_and_cache_middleware(request: Request, call_next):
             return redir
         return HTMLResponse(_REMOTE_PAIR_HTML, status_code=401)
 
-    # Allow pairing endpoint and PWA manifest/icons without auth
+    # Allow pairing endpoint, generic Android companion APK, and PWA manifest/icons without auth
     if p not in (
         "/api/remote/pair",
+        "/api/remote/download/android",
         "/static/manifest.json",
         "/static/favicon.svg",
         "/static/icon-192.png",
@@ -1469,6 +1470,41 @@ def api_remote_pair(request: Request, req: RemotePairRequest) -> JSONResponse:
         max_age=7 * 24 * 3600,
     )
     return resp
+
+
+@app.get("/api/remote/download/android")
+def api_remote_download_android() -> FileResponse:
+    apk_path = FRONTEND_DIR / "Aether-Android.apk"
+    if not apk_path.is_file():
+        raise HTTPException(404, "当前版本未内嵌安卓客户端安装包，请更新至最新版或从 GitHub Releases 下载")
+    return FileResponse(
+        path=str(apk_path),
+        media_type="application/vnd.android.package-archive",
+        filename="Aether-Android.apk",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/api/remote/download/ios.mobileconfig")
+def api_remote_download_ios(request: Request) -> Response:
+    st = remote_access.get_status()
+    host_hdr = (request.headers.get("host") or "").strip()
+    if host_hdr and not host_hdr.startswith(("127.0.0.1", "localhost", "[::1]")):
+        scheme = request.url.scheme or "http"
+        pair_url = f"{scheme}://{host_hdr}/?pair={remote_access.token}"
+    else:
+        pair_url = st["pair_url"]
+    icon_path = FRONTEND_DIR / "icon-192.png"
+    icon_bytes = icon_path.read_bytes() if icon_path.is_file() else None
+    xml_bytes = build_ios_mobileconfig(pair_url, label="星屿", icon_png=icon_bytes)
+    return Response(
+        content=xml_bytes,
+        media_type="application/x-apple-aspen-config",
+        headers={
+            "Content-Disposition": 'attachment; filename="Aether-iOS.mobileconfig"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @app.get("/api/fs/suggest")

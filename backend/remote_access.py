@@ -13,13 +13,18 @@ Architecture (inspired by Orca's local-first Host + thin-client model):
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import hmac
 import secrets
 import socket
 import threading
 import time
+import uuid
 from typing import Any
+from xml.sax.saxutils import escape as _xml_escape
 
+from .paths import get_frontend_dir
 from .platform_compat import get_lan_ipv4_addresses
 from .store import Store
 
@@ -507,6 +512,9 @@ class RemoteAccessManager:
             base_url = f"http://{primary_ip}:{self._lan_port}"
             pair_url = f"{base_url}/?pair={self._token}"
             qr_svg = render_qr_svg(pair_url) if self._enabled else ""
+            apk_path = get_frontend_dir() / "Aether-Android.apk"
+            apk_ok = apk_path.is_file() and apk_path.stat().st_size > 4096
+            apk_size = apk_path.stat().st_size if apk_ok else 0
             return {
                 "enabled": self._enabled,
                 "headless": self._headless_mode,
@@ -518,4 +526,87 @@ class RemoteAccessManager:
                 "token_preview": self._token[:6] + "…" + self._token[-4:],
                 "active_devices": len(self._paired_sessions),
                 "qr_svg": qr_svg,
+                "android_apk_available": apk_ok,
+                "android_apk_size": apk_size,
             }
+
+
+def build_ios_mobileconfig(
+    pair_url: str,
+    *,
+    label: str = "星屿",
+    icon_png: bytes | None = None,
+) -> bytes:
+    """Generate an Apple iOS/iPadOS FullScreen Web Clip (.mobileconfig) profile.
+
+    Installing this profile places a native-looking full-screen 「星屿」 app icon on the
+    iPhone/iPad home screen with zero Safari address/bottom bars and automatic pairing.
+    """
+    clip_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"aether-webclip:{pair_url}")).upper()
+    root_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"aether-profile:{pair_url}")).upper()
+    url_xml = _xml_escape(pair_url)
+    lbl_xml = _xml_escape(label)
+
+    icon_block = ""
+    if icon_png:
+        b64 = base64.b64encode(icon_png).decode("ascii")
+        lines = "\n".join(b64[i : i + 72] for i in range(0, len(b64), 72))
+        icon_block = f"""            <key>Icon</key>
+            <data>
+{lines}
+            </data>"""
+
+    xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>PayloadContent</key>
+    <array>
+        <dict>
+            <key>FullScreen</key>
+            <true/>
+            <key>IgnoreManifestScope</key>
+            <true/>
+            <key>IsRemovable</key>
+            <true/>
+            <key>Label</key>
+            <string>{lbl_xml}</string>
+{icon_block}
+            <key>PayloadDescription</key>
+            <string>将「星屿 · Aether」以全屏应用图标添加到主屏幕</string>
+            <key>PayloadDisplayName</key>
+            <string>{lbl_xml} 全屏快捷应用</string>
+            <key>PayloadIdentifier</key>
+            <string>io.aetherdesk.mobile.webclip.{clip_uuid}</string>
+            <key>PayloadType</key>
+            <string>com.apple.webClip.managed</string>
+            <key>PayloadUUID</key>
+            <string>{clip_uuid}</string>
+            <key>PayloadVersion</key>
+            <integer>1</integer>
+            <key>Precomposed</key>
+            <true/>
+            <key>URL</key>
+            <string>{url_xml}</string>
+        </dict>
+    </array>
+    <key>PayloadDescription</key>
+    <string>安装后将在主屏幕生成全屏「星屿 · Aether」独立图标，直连您的局域网电脑主机。</string>
+    <key>PayloadDisplayName</key>
+    <string>星屿 · Aether 手机桌面应用</string>
+    <key>PayloadIdentifier</key>
+    <string>io.aetherdesk.mobile.profile</string>
+    <key>PayloadOrganization</key>
+    <string>星屿 · Aether</string>
+    <key>PayloadRemovalDisallowed</key>
+    <false/>
+    <key>PayloadType</key>
+    <string>Configuration</string>
+    <key>PayloadUUID</key>
+    <string>{root_uuid}</string>
+    <key>PayloadVersion</key>
+    <integer>1</integer>
+</dict>
+</plist>
+"""
+    return xml.encode("utf-8")

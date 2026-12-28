@@ -370,6 +370,7 @@ function applyTheme(theme) {
   if (metaTheme) metaTheme.setAttribute("content", isLight ? "#f6f6f4" : "#111214");
   try { localStorage.setItem("aether_theme", isLight ? "light" : "dark"); } catch {}
   window.pywebview?.api?.set_titlebar_theme?.(!isLight);
+  try { window.AetherNative?.setTheme?.(isLight); } catch {}
 }
 
 // ---------- WebSocket ----------
@@ -5346,52 +5347,158 @@ function renderMobileControlsSummary() {
   bar.querySelectorAll("[data-mob-ctrl-open]").forEach((b) => b.addEventListener("click", toggleFn));
 }
 
+function isNativeMobileApp() {
+  try {
+    if (window.AetherNative && typeof window.AetherNative.isNativeApp === "function" && window.AetherNative.isNativeApp()) {
+      return true;
+    }
+  } catch {}
+  return /AetherMobileApp/i.test(navigator.userAgent || "");
+}
+
+function getMobilePairUrl() {
+  const st = state.remoteStatus || {};
+  if (st.pair_url && !/127\.0\.0\.1|localhost/i.test(st.pair_url)) {
+    const curOrigin = location.origin;
+    if (curOrigin && !/127\.0\.0\.1|localhost/i.test(curOrigin)) {
+      const m = String(st.pair_url).match(/\?pair=([^&]+)/);
+      if (m) return `${curOrigin}/?pair=${m[1]}`;
+    }
+    return st.pair_url;
+  }
+  return st.pair_url || location.href;
+}
+
+function getAndroidDeepLinkUrl() {
+  return `aether://connect?url=${encodeURIComponent(getMobilePairUrl())}`;
+}
+
+function renderMobileAppBanner() {
+  const el = $("mobile-app-banner");
+  if (!el) return;
+  const isStandalone = window.matchMedia?.("(display-mode: standalone)")?.matches || window.navigator.standalone === true;
+  if (!isMobileViewport() || isNativeMobileApp() || isStandalone || sessionStorage.getItem("aether_hide_app_banner") === "1") {
+    el.classList.add("hidden");
+    el.innerHTML = "";
+    return;
+  }
+  const ua = navigator.userAgent || "";
+  const isIOS = /iPhone|iPad|iPod/i.test(ua);
+  const isAndroid = /Android/i.test(ua);
+  const apkReady = Boolean(state.remoteStatus?.android_apk_available);
+
+  if (isAndroid && apkReady) {
+    el.classList.remove("hidden");
+    el.innerHTML = `
+      <div class="mobile-app-banner-left">
+        <img class="mobile-app-banner-icon" src="/static/icon-192.png" alt="星屿" />
+        <span class="mobile-app-banner-txt">星屿安卓独立 App · 全屏免浏览器</span>
+      </div>
+      <div class="mobile-app-banner-acts">
+        <a class="mini-btn" href="/api/remote/download/android" download="Aether-Android.apk" style="text-decoration:none;display:inline-flex;align-items:center">下载安装</a>
+        <a class="mini-btn ghost" id="btn-banner-open-app" href="${escapeHtml(getAndroidDeepLinkUrl())}" style="text-decoration:none;display:inline-flex;align-items:center">打开 App</a>
+        <button type="button" class="mobile-app-banner-close" id="btn-banner-close" title="暂不提示">×</button>
+      </div>
+    `;
+  } else if (isIOS) {
+    el.classList.remove("hidden");
+    el.innerHTML = `
+      <div class="mobile-app-banner-left">
+        <img class="mobile-app-banner-icon" src="/static/icon-192.png" alt="星屿" />
+        <span class="mobile-app-banner-txt">安装「星屿」全屏桌面 App</span>
+      </div>
+      <div class="mobile-app-banner-acts">
+        <button type="button" class="mini-btn" id="btn-banner-ios-install">一键安装</button>
+        <button type="button" class="mobile-app-banner-close" id="btn-banner-close" title="暂不提示">×</button>
+      </div>
+    `;
+  } else {
+    el.classList.add("hidden");
+    el.innerHTML = "";
+    return;
+  }
+
+  $("btn-banner-close")?.addEventListener("click", () => {
+    try { sessionStorage.setItem("aether_hide_app_banner", "1"); } catch {}
+    el.classList.add("hidden");
+  });
+  $("btn-banner-ios-install")?.addEventListener("click", openAddToHomeScreenGuide);
+  $("btn-banner-open-app")?.addEventListener("click", () => {
+    copyTextToClipboard(getMobilePairUrl()).catch(() => {});
+  });
+}
+
 function openAddToHomeScreenGuide() {
   const ua = navigator.userAgent || "";
   const isIOS = /iPhone|iPad|iPod/i.test(ua);
-  const isQuark = /Quark/i.test(ua);
-  const isWeChat = /MicroMessenger/i.test(ua);
-  const isEdge = /EdgA|EdgiOS/i.test(ua);
-  const isChrome = /Chrome|CriOS/i.test(ua) && !isEdge && !isQuark;
+  const isAndroid = /Android/i.test(ua);
   const isStandalone = window.matchMedia?.("(display-mode: standalone)")?.matches || window.navigator.standalone === true;
+  const apkReady = Boolean(state.remoteStatus?.android_apk_available);
+  const apkKb = Math.max(50, Math.round((state.remoteStatus?.android_apk_size || 90000) / 1024));
+  const pairUrl = getMobilePairUrl();
+  const deepLink = getAndroidDeepLinkUrl();
 
-  let detectedHtml = "";
-  if (isStandalone) {
-    detectedHtml = `<div class="pwa-step-card"><span class="pwa-step-badge">已独立运行</span><br/>您当前已经是从手机桌面独立应用打开的「星屿 · Aether」啦！</div>`;
-  } else if (isWeChat) {
-    detectedHtml = `<div class="pwa-step-card"><span class="pwa-step-badge">微信内置浏览器</span><br/>1. 点击右上角 <strong>···</strong> → 选择 <strong>「在默认浏览器中打开」</strong>；<br/>2. 在系统浏览器（Safari / Chrome / 夸克）中即可添加到桌面。</div>`;
+  let bodyHtml = "";
+  if (isNativeMobileApp() || isStandalone) {
+    bodyHtml = `<div class="pwa-step-card"><span class="pwa-step-badge">已安装独立版</span><br/>您当前已经在「星屿 · Aether」全屏独立应用中运行！</div>`;
+  } else if (isAndroid || (!isIOS && apkReady)) {
+    bodyHtml = `
+      <div class="pwa-step-card" style="display:flex;flex-direction:column;gap:10px">
+        <div>
+          <span class="pwa-step-badge">推荐 · 真原生安卓独立 App（约 ${apkKb} KB）</span><br/>
+          像 ChatGPT / Gemini 手机 App 一样独立全屏运行，彻底告别浏览器地址栏与底部广告栏，且界面自动随电脑端热更！
+        </div>
+        ${apkReady
+          ? `<a href="/api/remote/download/android" download="Aether-Android.apk" class="mini-btn" style="width:100%;height:40px;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;font-size:13.5px">⬇️ 第 1 步：下载并安装「星屿」安卓 App</a>`
+          : `<div class="muted-text">当前电脑尚未内置 APK，请将电脑端星屿更新至 v2.0.2+</div>`}
+        <a href="${escapeHtml(deepLink)}" id="btn-guide-open-native" class="mini-btn ghost" style="width:100%;height:38px;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;font-size:13px">🚀 第 2 步：已装好，一键唤起星屿 App 自动绑定</a>
+        <button type="button" id="btn-guide-copy-pair" class="mini-btn ghost" style="width:100%;height:34px;font-size:12px">📋 复制配对链接（打开 App 时会自动识别剪贴板）</button>
+      </div>
+      <div class="muted-text" style="margin-top:8px;line-height:1.55">
+        小贴士：安卓下载完成后直接点「安装」；若系统提示「未知来源应用」，允许本次安装即可。装完后点上面「第 2 步」按钮，以后每次直接点桌面「星屿」图标秒进工作台！
+      </div>
+    `;
   } else if (isIOS) {
-    detectedHtml = `<div class="pwa-step-card"><span class="pwa-step-badge">iPhone / iPad Safari</span><br/>1. 点击浏览器底部中间的 <strong>「分享 ⬆️」</strong> 按钮；<br/>2. 向下滑动并点击 <strong>「添加到主屏幕」</strong> → 右上角点 <strong>「添加」</strong>，桌面即出现「星屿」应用图标。</div>`;
-  } else if (isQuark) {
-    detectedHtml = `<div class="pwa-step-card"><span class="pwa-step-badge">夸克浏览器（Android）</span><br/>1. 点击底部右下角 <strong>「≡」</strong> 菜单按钮；<br/>2. 点击 <strong>「工具箱」</strong>（或底部更多页）→ 选择 <strong>「添加到桌面」/「发送至桌面」</strong>；<br/><span class="muted-text">提示：若系统拦截创建快捷方式，请到手机「设置 → 应用管理 → 夸克 → 权限 → 桌面快捷方式」点允许；或改用系统自带 Chrome / Edge 浏览器打开本链接，在右上角 <strong>⋮ → 添加到主屏幕</strong> 即可一步生成全屏图标。</span></div>`;
-  } else if (isChrome || isEdge) {
-    detectedHtml = `<div class="pwa-step-card"><span class="pwa-step-badge">${isEdge ? "Microsoft Edge" : "Chrome"}（Android）</span><br/>1. 点击浏览器右上角 <strong>「⋮」</strong>（或底部菜单 <strong>「≡」</strong>）；<br/>2. 选择 <strong>「添加到主屏幕」</strong> 或 <strong>「安装应用」</strong> → 确认「添加」，桌面即生成独立图标。</div>`;
+    bodyHtml = `
+      <div class="pwa-step-card" style="display:flex;flex-direction:column;gap:10px">
+        <div>
+          <span class="pwa-step-badge">推荐 · iPhone / iPad 一键全屏桌面 App</span><br/>
+          通过苹果官方 Web Clip 描述文件生成独立桌面图标，打开无 Safari 地址栏与底部栏，并自动携带配对凭证直连您的电脑主机。
+        </div>
+        <a href="/api/remote/download/ios.mobileconfig" class="mini-btn" style="width:100%;height:40px;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;font-size:13.5px">🍎 一键下载「星屿」iOS 桌面应用配置</a>
+        <div style="font-size:12px;color:var(--text-secondary);line-height:1.55">
+          <strong>安装步骤（10 秒）：</strong><br/>
+          1. 点击上方按钮并点「允许」下载描述文件；<br/>
+          2. 打开 iPhone / iPad <strong>设置</strong> → 点击顶部的 <strong>「已下载描述文件」</strong> → 右上角点 <strong>「安装」</strong>，桌面立刻出现全屏「星屿」应用！
+        </div>
+      </div>
+      <div class="muted-text" style="margin-top:8px;line-height:1.5">
+        备选方式：在 Safari 底部点「分享 ⬆️」→「添加到主屏幕」也可添加。
+      </div>
+    `;
   } else {
-    detectedHtml = `<div class="pwa-step-card"><span class="pwa-step-badge">手机浏览器通用步骤</span><br/>1. <strong>Android（Chrome / Edge / 夸克 / 华为 / 小米）</strong>：点浏览器菜单 <strong>⋮ / ≡</strong> → <strong>「添加到主屏幕 / 添加到桌面」</strong>；<br/>2. <strong>iPhone / iPad（Safari）</strong>：点底部 <strong>分享 ⬆️</strong> → <strong>「添加到主屏幕」</strong>。</div>`;
+    bodyHtml = `
+      <div class="pwa-step-card">
+        <span class="pwa-step-badge">手机 / 平板安装独立 App</span><br/>
+        • <strong>Android 手机 / 平板</strong>：用手机扫码进入后，点击顶部「下载安装」即可安装约 ${apkKb} KB 的原生「星屿」独立 APK；<br/>
+        • <strong>iPhone / iPad</strong>：用 Safari 扫码进入后，点「一键安装」下载官方全屏描述文件即可生成桌面图标。
+      </div>
+    `;
   }
 
-  const nativeBtn = state.deferredPwaPrompt
-    ? `<button type="button" id="btn-pwa-native-install" class="mini-btn" style="width:100%;height:38px;margin-bottom:10px">📲 一键安装「星屿 · Aether」到桌面</button>`
-    : "";
-
-  openModal("添加到手机 / 平板桌面", `
-    ${nativeBtn}
-    ${detectedHtml}
-    <div class="muted-text" style="margin-top:10px;line-height:1.55">
-      说明：局域网直连采用 <code>http://</code> 协议，手机浏览器出于安全策略不会自动弹出安装横幅，通过上述 2 步手动「添加到桌面 / 主屏幕」即可获得与原生 App 几乎一致的独立桌面图标与全屏体验。
-    </div>
+  openModal("安装「星屿」手机 / 平板独立 App", `
+    ${bodyHtml}
     <div class="modal-footer">
-      <button type="button" id="btn-pwa-guide-ok" class="mini-btn">我知道了</button>
+      <button type="button" id="btn-pwa-guide-ok" class="mini-btn ghost">关闭</button>
     </div>
   `);
   $("btn-pwa-guide-ok")?.addEventListener("click", closeModal);
-  $("btn-pwa-native-install")?.addEventListener("click", async () => {
-    const p = state.deferredPwaPrompt;
-    if (!p) return;
-    p.prompt();
-    try { await p.userChoice; } catch {}
-    state.deferredPwaPrompt = null;
-    closeModal();
+  $("btn-guide-copy-pair")?.addEventListener("click", async () => {
+    await copyTextToClipboard(pairUrl);
+    showToast("已复制配对链接，打开星屿 App 会自动识别连接");
+  });
+  $("btn-guide-open-native")?.addEventListener("click", () => {
+    copyTextToClipboard(pairUrl).catch(() => {});
   });
 }
 
@@ -5402,13 +5509,19 @@ function openMobileMoreSheet() {
   const curShareMap = { facts: "纯净 · 同步态势", digest: "思绪摘要共享", off: "完全隔离" };
   const curShare = curShareMap[r?.thought_share || "facts"] || "纯净 · 同步态势";
   const isLight = document.body.classList.contains("light");
+  const inNative = isNativeMobileApp();
 
   openModal("更多功能与设置", `
     <div class="mob-sheet-list">
-      <button type="button" class="mob-sheet-btn highlight" id="mob-act-pwa">
-        <div><strong>📲 添加到手机 / 平板桌面</strong><div class="mob-sheet-sub">生成桌面图标，全屏随身操控主机</div></div>
+      ${inNative ? `
+      <button type="button" class="mob-sheet-btn highlight" id="mob-act-host">
+        <div><strong>🔄 切换电脑主机 / 重新配对</strong><div class="mob-sheet-sub">更换局域网主机或更新配对令牌</div></div>
         <span>›</span>
-      </button>
+      </button>` : `
+      <button type="button" class="mob-sheet-btn highlight" id="mob-act-pwa">
+        <div><strong>📱 下载安装「星屿」手机独立 App</strong><div class="mob-sheet-sub">安卓直装原生 APK / iPhone 全屏桌面图标</div></div>
+        <span>›</span>
+      </button>`}
       ${isGroup ? `
       <button type="button" class="mob-sheet-btn" id="mob-act-collab">
         <div><strong>协作方式</strong><div class="mob-sheet-sub">当前：${escapeHtml(curCollab)}（点此切换）</div></div>
@@ -5437,6 +5550,10 @@ function openMobileMoreSheet() {
     </div>
   `);
 
+  $("mob-act-host")?.addEventListener("click", () => {
+    closeModal();
+    try { window.AetherNative?.openHostSetup?.(); } catch {}
+  });
   $("mob-act-pwa")?.addEventListener("click", () => openAddToHomeScreenGuide());
   $("mob-act-invite")?.addEventListener("click", () => openInviteMemberModal());
   $("mob-act-search")?.addEventListener("click", () => openQuickSearchModal());
@@ -5469,6 +5586,24 @@ function openMobileMoreSheet() {
     closeModal();
   });
 }
+
+// Android physical / gesture Back button handler (invoked by Aether-Android.apk)
+window.__aetherHandleBack = function () {
+  if (!$("modal-backdrop")?.classList.contains("hidden")) {
+    closeModal();
+    return true;
+  }
+  if ($("app")?.classList.contains("mobile-drawer-open") || (isMobileViewport() && !$("app")?.classList.contains("right-collapsed"))) {
+    closeMobileDrawer();
+    return true;
+  }
+  if ($("controls-strip")?.classList.contains("mobile-expanded")) {
+    $("controls-strip").classList.remove("mobile-expanded");
+    renderMobileControlsSummary();
+    return true;
+  }
+  return false;
+};
 
 function syncWorktreeToggleBtn() {
   const btn = $("btn-worktree-toggle");
@@ -6004,6 +6139,7 @@ async function loadRemoteStatus() {
   try {
     state.remoteStatus = await api("/api/remote/status");
     renderRemoteButton();
+    renderMobileAppBanner();
   } catch {}
 }
 
@@ -6026,7 +6162,7 @@ async function openRemoteAccessModal(silentRefresh = false) {
       <div class="remote-qr-box">
         <div class="remote-qr-svg">${st.qr_svg || ""}</div>
         <div class="muted-text" style="text-align:center;line-height:1.5">
-          用手机 / iPad / Mac 浏览器扫描上方二维码，即可免装 App 直接连入当前主机（支持在手机浏览器菜单中「添加到桌面 / 主屏幕」获得独立应用图标）。<br/>
+          用手机 / 平板扫码打开后，顶部即可<strong>一键下载安装「星屿」安卓原生独立 App（免浏览器全屏）或 iPhone 桌面全屏应用</strong>，之后直接点手机桌面图标秒进工作台！<br/>
           数据与代码 100% 保留在本机，非本机连接必须经过加密令牌校验。
         </div>
         <div class="remote-url-box">
