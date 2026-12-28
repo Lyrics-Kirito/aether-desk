@@ -71,6 +71,8 @@ public class MainActivity extends Activity {
     private static final int REQ_FILE_CHOOSER = 1001;
     private static final int REQ_AUDIO_PERM = 1002;
     private static final int REQ_NOTIF_PERM = 1003;
+    private static final int REQ_QR_SCAN = 1004;
+    private static final int REQ_CAMERA_PERM = 1005;
     private static final String NOTIF_CHANNEL_ID = "aether_tasks";
     private static final int PROBE_TIMEOUT_LAN_MS = 2500;
     private static final int PROBE_TIMEOUT_PUBLIC_MS = 6000;
@@ -89,6 +91,7 @@ public class MainActivity extends Activity {
     private TextView setupTitleText;
     private TextView setupStatusText;
     private EditText urlInput;
+    private Button btnScanQr;
     private Button btnConnect;
     private Button btnPaste;
     private Button resumeBtn;
@@ -772,8 +775,20 @@ public class MainActivity extends Activity {
         stLp.bottomMargin = dp(16);
         setupCard.addView(setupStatusText, stLp);
 
+        // Prominent 1-tap built-in QR Scanner button right at top of login card!
+        btnScanQr = new Button(this);
+        btnScanQr.setText("📷 扫码直连电脑工作台");
+        btnScanQr.setAllCaps(false);
+        btnScanQr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        btnScanQr.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams scanLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(46));
+        scanLp.bottomMargin = dp(14);
+        btnScanQr.setOnClickListener(v -> launchQrScanner());
+        setupCard.addView(btnScanQr, scanLp);
+
         urlInput = new EditText(this);
-        urlInput.setHint("粘贴局域网或公网配对链接（http://... 或 https://...）");
+        urlInput.setHint("或手动粘贴配对链接（http://... 或 https://...）");
         urlInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         urlInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         urlInput.setSingleLine(false);
@@ -785,13 +800,13 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         btnConnect = new Button(this);
-        btnConnect.setText("🚀 立即连接电脑工作台");
+        btnConnect.setText("🚀 连接上方配对链接");
         btnConnect.setAllCaps(false);
-        btnConnect.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        btnConnect.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
         btnConnect.setTypeface(Typeface.DEFAULT_BOLD);
         LinearLayout.LayoutParams b1Lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
-        b1Lp.topMargin = dp(14);
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
+        b1Lp.topMargin = dp(12);
         btnConnect.setOnClickListener(v -> connectToPairUrl(urlInput.getText().toString()));
         setupCard.addView(btnConnect, b1Lp);
 
@@ -871,13 +886,17 @@ public class MainActivity extends Activity {
             urlInput.setHintTextColor(textMuted);
             urlInput.setBackground(roundRect(inputBg, inputBorder, 10));
         }
+        if (btnScanQr != null) {
+            btnScanQr.setTextColor(primaryBtnFg);
+            btnScanQr.setBackground(roundRect(primaryBtnBg, 0, 10));
+        }
         if (btnConnect != null) {
-            btnConnect.setTextColor(primaryBtnFg);
-            btnConnect.setBackground(roundRect(primaryBtnBg, 0, 10));
+            btnConnect.setTextColor(secondaryBtnFg);
+            btnConnect.setBackground(roundRect(secondaryBtnBg, secondaryBtnBorder, 10));
         }
         if (btnPaste != null) {
-            btnPaste.setTextColor(secondaryBtnFg);
-            btnPaste.setBackground(roundRect(secondaryBtnBg, secondaryBtnBorder, 10));
+            btnPaste.setTextColor(textSecondary);
+            btnPaste.setBackground(roundRect(Color.TRANSPARENT, ghostBorder, 10));
         }
         if (resumeBtn != null) {
             resumeBtn.setTextColor(textSecondary);
@@ -977,9 +996,34 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void launchQrScanner() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA_PERM);
+            return;
+        }
+        try {
+            startActivityForResult(new Intent(this, QrScannerActivity.class), REQ_QR_SCAN);
+        } catch (Exception e) {
+            Toast.makeText(this, "无法启动扫码器：" + e.getMessage(), Toast.LENGTH_SHORT).show();
+        }
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_QR_SCAN && resultCode == RESULT_OK && data != null) {
+            String qr = data.getStringExtra(QrScannerActivity.EXTRA_QR_RESULT);
+            if (qr != null && !qr.trim().isEmpty()) {
+                String cleaned = qr.trim();
+                if (cleaned.startsWith("aether://")) {
+                    handleDeepLinkUri(Uri.parse(cleaned));
+                } else {
+                    connectToPairUrl(cleaned);
+                }
+            }
+            return;
+        }
         if (requestCode == REQ_FILE_CHOOSER && fileUploadCallback != null) {
             Uri[] results = null;
             if (resultCode == RESULT_OK && data != null) {
@@ -1001,6 +1045,14 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_CAMERA_PERM) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                launchQrScanner();
+            } else {
+                Toast.makeText(this, "未授予相机权限，可改为手动粘贴配对链接", Toast.LENGTH_SHORT).show();
+            }
+            return;
+        }
         if (requestCode == REQ_AUDIO_PERM && pendingWebPermission != null) {
             if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
                 pendingWebPermission.grant(pendingWebPermission.getResources());
@@ -1062,7 +1114,12 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void openHostSetup() {
-            runOnUiThread(() -> showSetupOverlay("更换电脑主机或重新配对：请粘贴新主机的配对链接。"));
+            runOnUiThread(() -> showSetupOverlay("更换电脑主机或重新配对：可直接扫码或粘贴新主机的配对链接。"));
+        }
+
+        @JavascriptInterface
+        public void openQrScanner() {
+            runOnUiThread(() -> launchQrScanner());
         }
 
         @JavascriptInterface

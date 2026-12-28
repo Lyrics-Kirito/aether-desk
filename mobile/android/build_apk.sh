@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 APP_DIR="$ROOT_DIR/mobile/android"
 OUT_DIR="${1:-$ROOT_DIR/release}"
-VERSION="${2:-2.2.0}"
+VERSION="${2:-2.3.0}"
 
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
 if [ ! -d "$SDK" ]; then
@@ -44,20 +44,27 @@ sed "s/android:versionName=\"[^\"]*\"/android:versionName=\"$VERSION\"/" \
   --java "$WORK/gen" \
   "$WORK/res.zip"
 
-# 2. Compile MainActivity.java (+ generated R.java) to JVM bytecode
+# Download pure-Java Apache-2.0 ZXing Core (~550 KB) for built-in native QR code scanning
+ZXING_JAR="$WORK/zxing-core-3.5.3.jar"
+curl -fsSL "https://repo1.maven.org/maven2/com/google/zxing/core/3.5.3/core-3.5.3.jar" -o "$ZXING_JAR"
+echo "Bundled ZXing Core: $(ls -lh "$ZXING_JAR" | awk '{print $5}')"
+
+# 2. Compile MainActivity.java + QrScannerActivity.java (+ generated R.java) to JVM bytecode
 mkdir -p "$WORK/classes"
 javac -source 11 -target 11 \
-  -classpath "$ANDROID_JAR" \
+  -classpath "$ANDROID_JAR:$ZXING_JAR" \
   -d "$WORK/classes" \
   "$WORK/gen/io/aetherdesk/mobile/R.java" \
-  "$APP_DIR/src/io/aetherdesk/mobile/MainActivity.java"
+  "$APP_DIR/src/io/aetherdesk/mobile/MainActivity.java" \
+  "$APP_DIR/src/io/aetherdesk/mobile/QrScannerActivity.java"
 
-# 3. Convert bytecode to classes.dex with d8
+# 3. Convert bytecode (+ ZXing Core) to classes.dex with d8
 mkdir -p "$WORK/dex"
 "$BUILD_TOOLS/d8" \
   --lib "$ANDROID_JAR" \
   --min-api 24 \
   --output "$WORK/dex" \
+  "$ZXING_JAR" \
   $(find "$WORK/classes" -name '*.class')
 
 # 4. Pack classes.dex into APK
