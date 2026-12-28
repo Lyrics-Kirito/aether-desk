@@ -361,32 +361,157 @@ function triggerDesktopNotify(evt) {
   }
 }
 
-function applyTheme(theme) {
+function isRemoteWebClient() {
+  const h = (location.hostname || "").toLowerCase();
+  return h !== "" && h !== "127.0.0.1" && h !== "localhost" && h !== "::1" && h !== "[::1]";
+}
+
+function getSystemTheme() {
+  try {
+    if (window.AetherNative && typeof window.AetherNative.isSystemLight === "function") {
+      return window.AetherNative.isSystemLight() ? "light" : "dark";
+    }
+  } catch {}
+  try {
+    if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+      return "dark";
+    }
+  } catch {}
+  return "light";
+}
+
+function applyTheme(theme, opts = {}) {
   const isLight = theme === "light";
   document.body.classList.toggle("light", isLight);
   $("icon-theme-sun").classList.toggle("hidden", !isLight);
   $("icon-theme-moon").classList.toggle("hidden", isLight);
   const metaTheme = document.querySelector('meta[name="theme-color"]');
   if (metaTheme) metaTheme.setAttribute("content", isLight ? "#f6f6f4" : "#111214");
-  try { localStorage.setItem("aether_theme", isLight ? "light" : "dark"); } catch {}
+  try {
+    localStorage.setItem("aether_theme", isLight ? "light" : "dark");
+    if (opts && opts.manual) {
+      localStorage.setItem("aether_theme_manual", isLight ? "light" : "dark");
+    }
+  } catch {}
   window.pywebview?.api?.set_titlebar_theme?.(!isLight);
   try { window.AetherNative?.setTheme?.(isLight); } catch {}
+}
+
+window.__aetherOnSystemThemeChange = function (isLight) {
+  try {
+    if (localStorage.getItem("aether_theme_manual")) return;
+  } catch {}
+  applyTheme(isLight ? "light" : "dark", { manual: false });
+};
+
+function notifyRemoteDisconnected(reasonText) {
+  if (state.remoteDisconnectedHandled) return;
+  state.remoteDisconnectedHandled = true;
+  state.remoteKicked = true;
+  try {
+    if (state.ws) {
+      state.ws.onclose = null;
+      state.ws.close();
+    }
+  } catch {}
+  const msg = reasonText || "电脑端已关闭远程连接，已自动断开。";
+  try {
+    if (window.AetherNative && typeof window.AetherNative.onHostDisconnected === "function") {
+      window.AetherNative.onHostDisconnected(msg);
+      return;
+    }
+  } catch {}
+  // Fallback overlay for mobile/desktop remote web browsers (Safari, Quark, Edge, etc.)
+  let ov = document.getElementById("aether-remote-disconnect-overlay");
+  if (!ov) {
+    ov = document.createElement("div");
+    ov.id = "aether-remote-disconnect-overlay";
+    ov.style.cssText =
+      "position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;padding:22px;" +
+      "background:var(--bg-chrome);color:var(--text-primary);";
+    ov.innerHTML =
+      `<div style="width:100%;max-width:360px;background:var(--bg-elevated);border:1px solid var(--border-subtle);border-radius:16px;padding:24px;box-shadow:var(--shadow-popover);">` +
+      `<div style="font-size:18px;font-weight:700;margin-bottom:8px;">远程连接已断开</div>` +
+      `<div id="aether-remote-disconnect-msg" style="font-size:13px;color:var(--text-secondary);line-height:1.55;margin-bottom:18px;"></div>` +
+      `<button id="aether-remote-reconnect-btn" type="button" style="width:100%;height:42px;border:none;border-radius:10px;background:var(--accent-primary);color:var(--accent-primary-ink);font-size:14px;font-weight:600;cursor:pointer;">重新连接主机</button>` +
+      `</div>`;
+    document.body.appendChild(ov);
+    ov.querySelector("#aether-remote-reconnect-btn").onclick = () => location.reload();
+  }
+  const msgEl = ov.querySelector("#aether-remote-disconnect-msg");
+  if (msgEl) msgEl.textContent = msg;
+}
+
+async function probeRemoteAlive(timeoutMs = 2600) {
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  try {
+    const resp = await fetch("/api/remote/ping?t=" + Date.now(), {
+      cache: "no-store",
+      signal: ctrl ? ctrl.signal : undefined,
+    });
+    if (timer) clearTimeout(timer);
+    if (resp.status === 403) return { alive: false, reason: "电脑端已关闭远程连接，已自动断开。" };
+    if (resp.status === 401) return { alive: false, reason: "远程连接授权已失效，请重新配对连接。" };
+    if (resp.ok) {
+      const data = await resp.json().catch(() => ({}));
+      if (data && data.enabled === false) return { alive: false, reason: "电脑端已关闭远程连接，已自动断开。" };
+      if (data && data.authorized === false) return { alive: false, reason: "远程会话已过期，请重新扫码或粘贴配对链接。" };
+      return { alive: true };
+    }
+    return { alive: resp.status !== 0 };
+  } catch {
+    if (timer) clearTimeout(timer);
+    return { alive: false, reason: "无法连接到电脑主机（可能已关闭远程连入或网络已断开），已自动返回登录界面。" };
+  }
 }
 
 // ---------- WebSocket ----------
 
 function connectWS() {
+  if (state.remoteKicked) return;
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const ws = new WebSocket(`${proto}://${location.host}/ws`);
   state.ws = ws;
+  ws.onopen = () => {
+    state.wsEverOpened = true;
+    state.wsFailStreak = 0;
+  };
   ws.onmessage = (ev) => {
     try { handleWsEvent(JSON.parse(ev.data)); } catch {}
   };
-  ws.onclose = () => setTimeout(connectWS, 1500);
+  ws.onclose = async (ev) => {
+    if (state.remoteKicked) return;
+    if (isRemoteWebClient()) {
+      if (ev && ev.code === 4403) {
+        notifyRemoteDisconnected("电脑端已关闭远程连接，已自动断开。");
+        return;
+      }
+      if (ev && ev.code === 4401) {
+        notifyRemoteDisconnected("远程连接授权已失效，请重新扫码或粘贴配对链接。");
+        return;
+      }
+      state.wsFailStreak = (state.wsFailStreak || 0) + 1;
+      const probe = await probeRemoteAlive(2400);
+      if (!probe.alive && (state.wsFailStreak >= 2 || state.wsEverOpened)) {
+        notifyRemoteDisconnected(probe.reason);
+        return;
+      }
+    }
+    setTimeout(connectWS, 1500);
+  };
 }
 
 function handleWsEvent(evt) {
   switch (evt.type) {
+    case "remote_disconnected":
+      if (isRemoteWebClient()) {
+        const msg = evt.reason === "rotated"
+          ? "电脑端已重置配对令牌，请重新扫码或粘贴新配对链接。"
+          : "电脑端已关闭远程连接，已自动断开。";
+        notifyRemoteDisconnected(msg);
+      }
+      break;
     case "rooms_updated":
       loadRooms();
       break;
@@ -5682,7 +5807,7 @@ function openMobileMoreSheet() {
   $("mob-act-invite")?.addEventListener("click", () => openInviteMemberModal());
   $("mob-act-search")?.addEventListener("click", () => openQuickSearchModal());
   $("mob-act-theme")?.addEventListener("click", () => {
-    applyTheme(isLight ? "dark" : "light");
+    applyTheme(isLight ? "dark" : "light", { manual: true });
     closeModal();
   });
   $("mob-act-review")?.addEventListener("click", () => {
@@ -7069,7 +7194,7 @@ function wireEvents() {
   });
 
   // Theme, Engines, Modals
-  $("btn-theme").onclick = () => applyTheme(document.body.classList.contains("light") ? "dark" : "light");
+  $("btn-theme").onclick = () => applyTheme(document.body.classList.contains("light") ? "dark" : "light", { manual: true });
   $("btn-refresh-engines").onclick = () => loadEngines(true, { manual: true });
   $("card-codex").onclick = () => openEngineModal("codex");
   $("card-agy").onclick = () => openEngineModal("antigravity");
@@ -7410,8 +7535,38 @@ async function init() {
     syncShellChromeMode();
   });
   setTimeout(() => { unlockPywebviewTextSelect(); syncShellChromeMode(); }, 350);
-  const savedTheme = (() => { try { return localStorage.getItem("aether_theme") || "light"; } catch { return "light"; } })();
-  applyTheme(savedTheme);
+  const savedTheme = (() => {
+    try {
+      const manual = localStorage.getItem("aether_theme_manual");
+      if (isNativeMobileApp() && !manual) {
+        return getSystemTheme();
+      }
+      return localStorage.getItem("aether_theme") || (isNativeMobileApp() ? getSystemTheme() : "light");
+    } catch {
+      return isNativeMobileApp() ? getSystemTheme() : "light";
+    }
+  })();
+  applyTheme(savedTheme, { manual: false });
+  try {
+    const mq = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)");
+    if (mq && mq.addEventListener) {
+      mq.addEventListener("change", (e) => {
+        if (isNativeMobileApp() && !localStorage.getItem("aether_theme_manual")) {
+          applyTheme(e.matches ? "dark" : "light", { manual: false });
+        }
+      });
+    }
+  } catch {}
+  if (isRemoteWebClient()) {
+    document.addEventListener("visibilitychange", async () => {
+      if (document.visibilityState === "visible" && !state.remoteKicked) {
+        const probe = await probeRemoteAlive(2400);
+        if (!probe.alive) {
+          notifyRemoteDisconnected(probe.reason);
+        }
+      }
+    });
+  }
   wireEvents();
   setupSelectionToolbar();
   setupMessageListAutoPin();

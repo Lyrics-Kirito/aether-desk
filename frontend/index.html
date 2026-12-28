@@ -15,6 +15,32 @@
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
+  <script>
+    (function () {
+      try {
+        var isNative = !!(window.AetherNative && typeof window.AetherNative.isNativeApp === "function" && window.AetherNative.isNativeApp());
+        var manual = localStorage.getItem("aether_theme_manual");
+        var saved = localStorage.getItem("aether_theme");
+        var isLight;
+        if (isNative && !manual) {
+          if (typeof window.AetherNative.isSystemLight === "function") {
+            isLight = !!window.AetherNative.isSystemLight();
+          } else {
+            isLight = !(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+          }
+        } else if (saved === "light" || saved === "dark") {
+          isLight = saved === "light";
+        } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches && isNative) {
+          isLight = false;
+        } else {
+          isLight = true;
+        }
+        document.body.classList.toggle("light", isLight);
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute("content", isLight ? "#f6f6f4" : "#111214");
+      } catch (e) {}
+    })();
+  </script>
   <!-- Frameless resize handles for seamless Windows borderless resizing -->
   <div class="win-resize n" data-edge="n"></div>
   <div class="win-resize s" data-edge="s"></div>

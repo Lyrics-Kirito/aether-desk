@@ -34,7 +34,12 @@ from .live_realtime import (
 )
 from .paths import get_frontend_dir
 from .platform_compat import get_arch_name, get_os_name, get_platform_tag, is_windows
-from .remote_access import REMOTE_COOKIE_NAME, RemoteAccessManager, build_ios_mobileconfig
+from .remote_access import (
+    REMOTE_COOKIE_NAME,
+    RemoteAccessManager,
+    build_ios_mobileconfig,
+    is_loopback_host,
+)
 from .store import Store
 from .updater import AutoUpdater
 from .version import APP_VERSION
@@ -61,18 +66,33 @@ _REMOTE_PAIR_HTML = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
 <title>星屿 · Aether 远程安全配对</title>
 <style>
+  :root {
+    color-scheme: light dark;
+    --p-bg: #f6f6f4; --p-card: #ffffff; --p-border: #e5e5e0;
+    --p-text: #17181a; --p-muted: #5a5f69; --p-in-bg: #f4f4f2; --p-in-bd: #d6d8de;
+    --p-btn-bg: #17181a; --p-btn-fg: #ffffff; --p-err: #d64c4c;
+    --p-shadow: 0 12px 32px rgba(0,0,0,.08);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --p-bg: #111214; --p-card: #1c1e22; --p-border: #2d313a;
+      --p-text: #eceef2; --p-muted: #a1a7b3; --p-in-bg: #14161a; --p-in-bd: #343946;
+      --p-btn-bg: #f2ede4; --p-btn-fg: #121316; --p-err: #e57373;
+      --p-shadow: 0 14px 36px rgba(0,0,0,.42);
+    }
+  }
   body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
-         background:#f6f6f4; color:#1c1c1a; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei UI",sans-serif; padding:16px; }
-  .card { width:100%; max-width:380px; background:#fff; border:1px solid #e5e5e0; border-radius:16px;
-          padding:24px; box-shadow:0 12px 32px rgba(0,0,0,.08); }
-  h1 { margin:0 0 6px; font-size:18px; }
-  p { margin:0 0 16px; font-size:13px; color:#6b6b66; line-height:1.5; }
-  input { width:100%; box-sizing:border-box; height:40px; border:1px solid #d4d4ce; border-radius:10px;
-          padding:0 12px; font-size:14px; outline:none; margin-bottom:12px; }
+         background:var(--p-bg); color:var(--p-text); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei UI",sans-serif; padding:16px; box-sizing:border-box; }
+  .card { width:100%; max-width:380px; background:var(--p-card); border:1px solid var(--p-border); border-radius:16px;
+          padding:24px; box-shadow:var(--p-shadow); }
+  h1 { margin:0 0 6px; font-size:18px; color:var(--p-text); }
+  p { margin:0 0 16px; font-size:13px; color:var(--p-muted); line-height:1.5; }
+  input { width:100%; box-sizing:border-box; height:40px; border:1px solid var(--p-in-bd); border-radius:10px;
+          background:var(--p-in-bg); color:var(--p-text); padding:0 12px; font-size:14px; outline:none; margin-bottom:12px; }
   input:focus { border-color:#5b8def; }
-  button { width:100%; height:40px; border:none; border-radius:10px; background:#1b1d24; color:#fff;
+  button { width:100%; height:40px; border:none; border-radius:10px; background:var(--p-btn-bg); color:var(--p-btn-fg);
            font-size:14px; font-weight:600; cursor:pointer; }
-  .err { color:#dc2626; font-size:12px; margin-bottom:10px; min-height:16px; }
+  .err { color:var(--p-err); font-size:12px; margin-bottom:10px; min-height:16px; }
 </style>
 </head>
 <body>
@@ -145,9 +165,10 @@ async def remote_auth_and_cache_middleware(request: Request, call_next):
             return redir
         return HTMLResponse(_REMOTE_PAIR_HTML, status_code=401)
 
-    # Allow pairing endpoint, generic Android companion APK, and PWA manifest/icons without auth
+    # Allow pairing/ping endpoints, generic Android companion APK, and PWA manifest/icons without auth
     if p not in (
         "/api/remote/pair",
+        "/api/remote/ping",
         "/api/remote/download/android",
         "/static/manifest.json",
         "/static/favicon.svg",
@@ -161,6 +182,13 @@ async def remote_auth_and_cache_middleware(request: Request, call_next):
             query_token=request.query_params.get("token"),
         )
         if not authed:
+            if not is_loopback_host(client_host) and not remote_access.is_enabled:
+                if p.startswith("/api/"):
+                    return JSONResponse(
+                        {"detail": "宿主机已关闭远程访问", "reason": "remote_disabled"},
+                        status_code=403,
+                    )
+                return HTMLResponse(_REMOTE_PAIR_HTML, status_code=403)
             if p.startswith("/api/"):
                 return JSONResponse(
                     {"detail": "远程访问未授权，请先扫描桌面端二维码或输入配对令牌"},
@@ -183,16 +211,41 @@ extra_engines = ExtraEngineManager(store)
 class ConnectionHub:
     def __init__(self) -> None:
         self._sockets: set[WebSocket] = set()
+        self._remote_sockets: set[WebSocket] = set()
         self._lock = asyncio.Lock()
 
-    async def connect(self, ws: WebSocket) -> None:
+    async def connect(self, ws: WebSocket, *, is_remote: bool = False) -> None:
         await ws.accept()
         async with self._lock:
             self._sockets.add(ws)
+            if is_remote:
+                self._remote_sockets.add(ws)
 
     async def disconnect(self, ws: WebSocket) -> None:
         async with self._lock:
             self._sockets.discard(ws)
+            self._remote_sockets.discard(ws)
+
+    async def disconnect_remote(self, *, reason: str = "disabled", code: int = 4403) -> int:
+        """Immediately notify and close all non-loopback WebSocket clients."""
+        async with self._lock:
+            targets = list(self._remote_sockets)
+            for ws in targets:
+                self._remote_sockets.discard(ws)
+                self._sockets.discard(ws)
+        if not targets:
+            return 0
+        payload = json.dumps({"type": "remote_disconnected", "reason": reason}, ensure_ascii=False)
+        for ws in targets:
+            try:
+                await asyncio.wait_for(ws.send_text(payload), timeout=0.6)
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(ws.close(code=code, reason=reason), timeout=0.6)
+            except Exception:
+                pass
+        return len(targets)
 
     async def broadcast(self, event: dict[str, Any]) -> None:
         raw = json.dumps(event, ensure_ascii=False)
@@ -208,6 +261,7 @@ class ConnectionHub:
             async with self._lock:
                 for ws in dead:
                     self._sockets.discard(ws)
+                    self._remote_sockets.discard(ws)
 
 
 hub = ConnectionHub()
@@ -388,15 +442,19 @@ async def on_shutdown() -> None:
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket) -> None:
     client_host = ws.client.host if ws.client else "127.0.0.1"
+    is_remote = not is_loopback_host(client_host)
+    if is_remote and not remote_access.is_enabled:
+        await ws.close(code=4403, reason="remote_disabled")
+        return
     if not remote_access.is_request_authorized(
         client_host=client_host,
         cookie_sid=ws.cookies.get(REMOTE_COOKIE_NAME),
         auth_header=ws.headers.get("authorization"),
         query_token=ws.query_params.get("token"),
     ):
-        await ws.close(code=4401)
+        await ws.close(code=4401, reason="unauthorized")
         return
-    await hub.connect(ws)
+    await hub.connect(ws, is_remote=is_remote)
     try:
         while True:
             await ws.receive_text()
@@ -1438,12 +1496,39 @@ class RemoteToggleRequest(BaseModel):
     port: int | None = None
 
 
+@app.get("/api/remote/ping")
+async def api_remote_ping(request: Request) -> JSONResponse:
+    """Fast unauthenticated liveness & session-validity probe for mobile clients."""
+    client_host = request.client.host if request.client else "127.0.0.1"
+    is_local = is_loopback_host(client_host)
+    enabled = bool(remote_access.is_enabled or is_local)
+    if not enabled:
+        return JSONResponse(
+            {"ok": False, "enabled": False, "authorized": False, "reason": "remote_disabled"},
+            status_code=403,
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+        )
+    authed = remote_access.is_request_authorized(
+        client_host=client_host,
+        cookie_sid=request.cookies.get(REMOTE_COOKIE_NAME),
+        auth_header=request.headers.get("authorization"),
+        query_token=request.query_params.get("token"),
+    )
+    return JSONResponse(
+        {"ok": True, "enabled": True, "authorized": bool(authed), "version": APP_VERSION},
+        status_code=200,
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    )
+
+
 @app.post("/api/remote/toggle")
 async def api_remote_toggle(req: RemoteToggleRequest) -> dict[str, Any]:
     try:
         if req.enabled:
             st = await asyncio.to_thread(remote_access.enable_lan_access, req.port)
         else:
+            # Notify & close all connected mobile/remote WebSockets BEFORE tearing down LAN listener
+            await hub.disconnect_remote(reason="disabled", code=4403)
             st = await asyncio.to_thread(remote_access.disable_lan_access)
         await hub.broadcast({"type": "remote_status_updated", "status": st})
         return st
@@ -1454,6 +1539,7 @@ async def api_remote_toggle(req: RemoteToggleRequest) -> dict[str, Any]:
 @app.post("/api/remote/rotate")
 async def api_remote_rotate() -> dict[str, Any]:
     remote_access.rotate_token()
+    await hub.disconnect_remote(reason="rotated", code=4401)
     st = remote_access.get_status()
     await hub.broadcast({"type": "remote_status_updated", "status": st})
     return st
