@@ -330,6 +330,42 @@ def is_loopback_host(host: str | None) -> bool:
     return h in ("127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1", "testclient")
 
 
+def _normalize_device_signature(client_ip: str, user_agent: str) -> tuple[str, str]:
+    """Return `(device_key, friendly_label)` so the same phone/tablet never counts twice."""
+    ip = (client_ip or "").strip() or "unknown"
+    ua = (user_agent or "").strip()
+    low = ua.lower()
+    if "aethermobileapp" in low:
+        kind = "aether_android_app"
+        label = "星屿安卓 App"
+    elif "iphone" in low:
+        kind = "iphone"
+        label = "iPhone"
+    elif "ipad" in low:
+        kind = "ipad"
+        label = "iPad"
+    elif "android" in low:
+        kind = "android_browser"
+        if "quark" in low:
+            label = "Android · 夸克"
+        elif "edg" in low:
+            label = "Android · Edge"
+        elif "chrome" in low:
+            label = "Android · Chrome"
+        else:
+            label = "Android 浏览器"
+    elif "macintosh" in low or "mac os" in low:
+        kind = "mac_browser"
+        label = "Mac 浏览器"
+    elif "windows" in low:
+        kind = "win_browser"
+        label = "Windows 浏览器"
+    else:
+        kind = "web_client"
+        label = "远程设备"
+    return f"{ip}|{kind}", f"{label} ({ip})"
+
+
 class RemoteAccessManager:
     """Manages secure pairing tokens, sessions, and on-demand LAN uvicorn listener."""
 
@@ -380,14 +416,42 @@ class RemoteAccessManager:
         with self._lock:
             return hmac.compare_digest(cand, self._token)
 
-    def create_session(self, client_ip: str = "", user_agent: str = "") -> str:
-        sid = secrets.token_urlsafe(24)
+    def create_session(
+        self,
+        client_ip: str = "",
+        user_agent: str = "",
+        existing_sid: str | None = None,
+    ) -> str:
+        now = time.time()
+        dev_key, dev_label = _normalize_device_signature(client_ip, user_agent)
         with self._lock:
+            # 1. Reuse existing valid session cookie from the same client (zero duplication!)
+            if existing_sid and existing_sid in self._paired_sessions:
+                rec = self._paired_sessions[existing_sid]
+                rec["last_seen"] = now
+                rec["ip"] = client_ip or rec.get("ip", "")
+                if dev_label:
+                    rec["label"] = dev_label
+                    rec["device_key"] = dev_key
+                return existing_sid
+
+            # 2. Deduplicate by (IP + device family): re-pairing from the same phone/app replaces its old entry
+            dup_sids = [
+                k
+                for k, v in self._paired_sessions.items()
+                if v.get("device_key") == dev_key
+            ]
+            for old_sid in dup_sids:
+                self._paired_sessions.pop(old_sid, None)
+
+            sid = secrets.token_urlsafe(24)
             self._paired_sessions[sid] = {
                 "ip": client_ip,
                 "ua": (user_agent or "")[:120],
-                "paired_at": time.time(),
-                "last_seen": time.time(),
+                "device_key": dev_key,
+                "label": dev_label,
+                "paired_at": now,
+                "last_seen": now,
             }
             if len(self._paired_sessions) > 32:
                 oldest = sorted(
@@ -395,6 +459,12 @@ class RemoteAccessManager:
                 )[0][0]
                 self._paired_sessions.pop(oldest, None)
         return sid
+
+    def _prune_expired_sessions_locked(self) -> None:
+        cutoff = time.time() - 7 * 24 * 3600
+        expired = [k for k, v in self._paired_sessions.items() if v.get("last_seen", 0) < cutoff]
+        for k in expired:
+            self._paired_sessions.pop(k, None)
 
     def verify_session(self, sid: str | None) -> bool:
         if not sid:
@@ -507,6 +577,7 @@ class RemoteAccessManager:
 
     def get_status(self) -> dict[str, Any]:
         with self._lock:
+            self._prune_expired_sessions_locked()
             ips = get_lan_ipv4_addresses()
             primary_ip = ips[0] if ips else "127.0.0.1"
             base_url = f"http://{primary_ip}:{self._lan_port}"
@@ -515,6 +586,18 @@ class RemoteAccessManager:
             apk_path = get_frontend_dir() / "Aether-Android.apk"
             apk_ok = apk_path.is_file() and apk_path.stat().st_size > 4096
             apk_size = apk_path.stat().st_size if apk_ok else 0
+            devices = [
+                {
+                    "label": str(v.get("label") or v.get("ip") or "远程设备"),
+                    "ip": str(v.get("ip") or ""),
+                    "last_seen": float(v.get("last_seen") or 0),
+                }
+                for v in sorted(
+                    self._paired_sessions.values(),
+                    key=lambda x: x.get("last_seen", 0),
+                    reverse=True,
+                )
+            ]
             return {
                 "enabled": self._enabled,
                 "headless": self._headless_mode,
@@ -525,6 +608,7 @@ class RemoteAccessManager:
                 "pair_url": pair_url,
                 "token_preview": self._token[:6] + "…" + self._token[-4:],
                 "active_devices": len(self._paired_sessions),
+                "devices": devices,
                 "qr_svg": qr_svg,
                 "android_apk_available": apk_ok,
                 "android_apk_size": apk_size,

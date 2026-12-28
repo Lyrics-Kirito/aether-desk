@@ -483,6 +483,27 @@ function handleWsEvent(evt) {
       state.pendingApprovals = state.pendingApprovals.filter((a) => a.id !== evt.id);
       renderApprovals();
       break;
+    case "inbox_notification": {
+      if (evt.inbox) {
+        state.inbox = evt.inbox;
+        if (evt.inbox.room_statuses) state.roomStatuses = evt.inbox.room_statuses;
+        renderInboxBadge();
+        renderRoomList();
+      }
+      if (evt.notification) {
+        const n = evt.notification;
+        try {
+          window.AetherNative?.notifyTask?.(n.title || "星屿 · Aether", n.body || "", n.room_id || "", Boolean(n.urgent));
+        } catch {}
+      }
+      break;
+    }
+    case "room_statuses_updated":
+      if (evt.room_statuses) {
+        state.roomStatuses = evt.room_statuses;
+        renderRoomList();
+      }
+      break;
     case "desktop_notify":
       triggerDesktopNotify(evt);
       break;
@@ -991,16 +1012,23 @@ async function loadRooms() {
 function renderRoomList() {
   const list = $("room-list");
   list.innerHTML = "";
+  const stMap = state.roomStatuses || {};
+  const stLabelMap = { running: "运行中", approval: "待审批", review: "待验收" };
   for (const r of state.rooms) {
     const el = document.createElement("div");
     el.className = `room-item ${r.id === state.activeRoomId ? "active" : ""}`;
     const glyph = r.members.length > 1 ? SVG.group : agentMeta(r.members[0]).icon;
+    const rst = stMap[r.id]?.status || "";
+    const statusPill = rst && stLabelMap[rst]
+      ? `<span class="room-status-pill st-${escapeHtml(rst)}">${stLabelMap[rst]}</span>`
+      : "";
     el.innerHTML = `
       <span class="room-glyph">${glyph}</span>
       <div class="room-item-body">
         <div class="room-item-title">${escapeHtml(r.title)}</div>
         <div class="room-item-sub">${escapeHtml(r.workspace_dir.split(/[\\/]/).pop() || r.workspace_dir)}</div>
       </div>
+      ${statusPill}
       ${r.unread_count > 0 ? `<span class="unread-dot">${r.unread_count}</span>` : ""}
       <button class="room-del-btn" title="删除会话">${SVG.close}</button>
     `;
@@ -1042,6 +1070,17 @@ async function selectRoom(roomId, fromHistory = false) {
   }
   state.activeRoomId = roomId;
   if (isMobileViewport()) closeMobileDrawer();
+  api("/api/notifications/read", { method: "POST", body: JSON.stringify({ room_id: roomId }) })
+    .then((d) => {
+      if (d) {
+        state.inbox = d;
+        if (d.room_statuses) state.roomStatuses = d.room_statuses;
+        renderInboxBadge();
+        renderRoomList();
+      }
+    })
+    .catch(() => {});
+  loadSkills(roomId).catch(() => {});
   const r = state.rooms.find((x) => x.id === roomId);
   if (r) r.unread_count = 0;
   const data = await api(`/api/rooms/${roomId}/messages`);
@@ -2004,20 +2043,57 @@ function buildMessageEl(m) {
   const isUser = m.sender === "user";
   const timeStr = new Date((m.created_at || Date.now() / 1000) * 1000).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
 
-  // Unified live progress (Antigravity update_steps/update_focus & Codex turn/plan/updated/commentary)
+  // Unified live progress (Antigravity / Codex / Claude / Muse / DeepSeek / Doubao)
   const isStreaming = m.status === "streaming";
   const runningTool = (m.tool_calls || []).find((t) => t.status === "running");
   const prog = m.meta?.progress || {};
   const progFocus = String(prog.focus || "").trim();
   const progSteps = Array.isArray(prog.steps) ? prog.steps : [];
+  const progUpdates = Array.isArray(prog.updates) ? prog.updates : [];
+  const progLiveStage = String(prog.live_stage || "").trim();
 
   let focusHtml = "";
-  if (isStreaming && !m.content && progFocus) {
+  if (isStreaming && progFocus && (runningTool || !m.content || progLiveStage)) {
     focusHtml = `
       <div class="progress-focus-line" title="${escapeHtml(progFocus)}">
         <span class="pulse-dot"></span>
         <span class="progress-focus-text">${escapeHtml(progFocus)}</span>
       </div>`;
+  }
+
+  // Always-visible stage commentary timeline during work, preserved neatly after completion!
+  let stageHtml = "";
+  if (isStreaming && (progUpdates.length || progLiveStage)) {
+    const itemsHtml = progUpdates.map((u, idx) => `
+      <div class="stage-update-item">
+        <span class="stage-update-tag">阶段 ${idx + 1}</span>${renderMarkdown(String(u.text || ""))}
+      </div>`).join("");
+    const liveHtml = progLiveStage
+      ? `<div class="stage-update-item"><span class="stage-update-tag">当前进展</span>${renderMarkdown(progLiveStage)}</div>`
+      : "";
+    stageHtml = `
+      <div class="stage-updates-live">
+        <div class="stage-updates-head"><span class="pulse-dot"></span><span>阶段进展与小结</span></div>
+        ${itemsHtml}${liveHtml}
+      </div>`;
+  } else if (!isStreaming && progUpdates.length) {
+    const deduped = progUpdates.filter((u, idx) => {
+      if (idx === progUpdates.length - 1 && m.content && String(u.text || "").trim() === String(m.content || "").trim()) {
+        return false;
+      }
+      return Boolean(String(u.text || "").trim());
+    });
+    if (deduped.length) {
+      const itemsHtml = deduped.map((u, idx) => `
+        <div class="stage-update-item">
+          <span class="stage-update-tag">阶段 ${idx + 1}</span>${renderMarkdown(String(u.text || ""))}
+        </div>`).join("");
+      stageHtml = `
+        <details class="drawer stage-drawer" data-drawer-key="stages">
+          <summary>${SVG.chev}<span class="drawer-summary-text">阶段进展小结 · ${deduped.length} 条</span></summary>
+          <div class="stage-list">${itemsHtml}</div>
+        </details>`;
+    }
   }
 
   let stepsHtml = "";
@@ -2098,7 +2174,7 @@ function buildMessageEl(m) {
 
   const contentHtml = m.content
     ? renderMarkdown(m.content)
-    : isStreaming && !m.thinking && !(m.tool_calls && m.tool_calls.length) && !progFocus && !progSteps.length
+    : isStreaming && !m.thinking && !(m.tool_calls && m.tool_calls.length) && !progFocus && !progSteps.length && !progUpdates.length && !progLiveStage
     ? `<span class="streaming-inline-hint"><span class="pulse-dot"></span><span>正在思考…</span></span>`
     : "";
 
@@ -2168,7 +2244,7 @@ function buildMessageEl(m) {
           ${isStreaming && m.content ? `<span class="streaming-meta-pill"><span class="pulse-dot"></span><span>输出中</span></span>` : ""}
           <span>${timeStr}</span>
         </div>
-        <div class="msg-bubble">${focusHtml}${stepsHtml}${thinkingHtml}${toolsHtml}${contentHtml ? `<div class="msg-content">${contentHtml}</div>` : ""}${attHtml}</div>
+        <div class="msg-bubble">${focusHtml}${stepsHtml}${thinkingHtml}${toolsHtml}${stageHtml}${contentHtml ? `<div class="msg-content">${contentHtml}</div>` : ""}${attHtml}</div>
         ${actionsHtml}
       </div>`;
   }
@@ -5233,6 +5309,35 @@ async function handleMentionAutocomplete() {
   const inp = $("composer-input");
   const pos = inp.selectionStart;
   const before = inp.value.slice(0, pos);
+
+  // Cross-engine `/slash` skills autocomplete when typing `/` at start of composer
+  const sm = before.match(/^\/([^\s/]*)$/);
+  if (sm) {
+    const sq = sm[1].toLowerCase();
+    const list = (state.skills || []).filter(
+      (sk) => !sq || sk.command.toLowerCase().includes(sq) || (sk.title || "").toLowerCase().includes(sq)
+    );
+    const pop = $("mention-popup");
+    if (!list.length) { hideMentionPopup(); return; }
+    pop.classList.remove("hidden");
+    pop.innerHTML = list.map((sk, i) => `
+      <div class="mention-item" data-si="${i}">
+        <span><strong>${escapeHtml(sk.command)}</strong> · ${escapeHtml(sk.title)}</span>
+        <span class="muted-text">${escapeHtml(sk.description || "")}</span>
+      </div>`).join("");
+    pop.querySelectorAll(".mention-item").forEach((el, i) => {
+      el.addEventListener("click", () => {
+        const chosen = list[i];
+        const suffix = inp.value.slice(pos).trimStart();
+        inp.value = chosen.prompt + (suffix ? "\n\n" + suffix : "\n\n");
+        hideMentionPopup();
+        autoGrowInput();
+        inp.focus();
+      });
+    });
+    return;
+  }
+
   const m = before.match(/@([^\s@]*)$/);
   if (!m) { hideMentionPopup(); return; }
   const q = m[1];
@@ -5535,6 +5640,18 @@ function openMobileMoreSheet() {
         <div><strong>${state.crossReviewMode ? "退出交叉评审模式" : "✓ 开启交叉评审模式"}</strong><div class="mob-sheet-sub">只读盲评找漏洞，互不干扰</div></div>
         <span>›</span>
       </button>` : ""}
+      <button type="button" class="mob-sheet-btn" id="mob-act-inbox">
+        <div><strong>🔔 任务提醒收件箱</strong><div class="mob-sheet-sub">查看任务完成、审批请求与自动切号动态${(state.inbox?.unread_count || 0) > 0 ? `（${state.inbox.unread_count} 条未读）` : ""}</div></div>
+        <span>›</span>
+      </button>
+      <button type="button" class="mob-sheet-btn" id="mob-act-skills">
+        <div><strong>✨ 跨引擎 / 技能指令库</strong><div class="mob-sheet-sub">一键调用或自定义全引擎通用工作流模板</div></div>
+        <span>›</span>
+      </button>
+      <button type="button" class="mob-sheet-btn" id="mob-act-hosts">
+        <div><strong>🌐 多主机通讯录切换</strong><div class="mob-sheet-sub">在多台电脑 / 云服务器主机之间一键切换</div></div>
+        <span>›</span>
+      </button>
       <button type="button" class="mob-sheet-btn" id="mob-act-invite">
         <div><strong>+ 邀请 / 管理群成员</strong><div class="mob-sheet-sub">中途拉入或移出智能体伙伴</div></div>
         <span>›</span>
@@ -5555,6 +5672,9 @@ function openMobileMoreSheet() {
     try { window.AetherNative?.openHostSetup?.(); } catch {}
   });
   $("mob-act-pwa")?.addEventListener("click", () => openAddToHomeScreenGuide());
+  $("mob-act-inbox")?.addEventListener("click", () => openInboxModal());
+  $("mob-act-skills")?.addEventListener("click", () => openSkillsManagerModal());
+  $("mob-act-hosts")?.addEventListener("click", () => openMultiHostModal());
   $("mob-act-invite")?.addEventListener("click", () => openInviteMemberModal());
   $("mob-act-search")?.addEventListener("click", () => openQuickSearchModal());
   $("mob-act-theme")?.addEventListener("click", () => {
@@ -6170,6 +6290,7 @@ async function openRemoteAccessModal(silentRefresh = false) {
           <button type="button" id="btn-remote-copy" class="mini-btn ghost">复制链接</button>
         </div>
         <div class="muted-text">当前已配对设备：<strong>${st.active_devices || 0}</strong> 台 · 监听端口 <code>${st.port}</code>${(st.lan_ips || []).length > 1 ? ` · 可用局域网 IP：${escapeHtml(st.lan_ips.join(", "))}` : ""}</div>
+        ${(st.devices || []).length ? `<div class="device-chip-list">${st.devices.map((d) => `<span class="device-chip">${escapeHtml(d.label || d.ip)}</span>`).join("")}</div>` : ""}
       </div>`
     : `
       <div class="auth-panel" style="line-height:1.6">
@@ -6181,7 +6302,8 @@ async function openRemoteAccessModal(silentRefresh = false) {
   openModal("远程与手机随身连入", `
     ${qrBlock}
     <div class="modal-footer" style="justify-content:space-between">
-      <div style="display:flex;gap:6px">
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button type="button" id="btn-remote-hosts" class="mini-btn ghost">🌐 多主机切换</button>
         ${st.enabled ? `<button type="button" id="btn-remote-rotate" class="mini-btn ghost">重置配对码</button>` : ""}
       </div>
       <div style="display:flex;gap:6px">
@@ -6232,6 +6354,505 @@ async function openRemoteAccessModal(silentRefresh = false) {
       showToast("已复制带加密令牌的配对链接");
     };
   }
+  $("btn-remote-hosts")?.addEventListener("click", () => openMultiHostModal());
+}
+
+// ---------- v2.1.0: Task Inbox, Checkpoints, aether.yaml, Git/PR/CI Loop, /Slash Skills & Multi-Host ----------
+
+window.__aetherJumpRoom = function (roomId) {
+  if (roomId) selectRoom(roomId);
+};
+
+async function loadInbox() {
+  try {
+    const data = await api("/api/notifications");
+    state.inbox = data;
+    if (data.room_statuses) state.roomStatuses = data.room_statuses;
+    renderInboxBadge();
+    renderRoomList();
+  } catch {}
+}
+
+function renderInboxBadge() {
+  const b = $("inbox-badge");
+  if (!b) return;
+  const n = Number(state.inbox?.unread_count || 0);
+  b.textContent = n > 99 ? "99+" : String(n);
+  b.classList.toggle("hidden", n <= 0);
+}
+
+async function openInboxModal() {
+  await loadInbox();
+  const items = state.inbox?.items || [];
+  const kindGlyph = { task_done: "✅", approval: "🔐", account_switch: "⚡", error: "⚠️" };
+  const listHtml = items.length
+    ? items.map((it) => `
+        <div class="inbox-card clickable ${it.read ? "" : "unread"}" data-inbox-room="${escapeHtml(it.room_id || "")}" data-inbox-id="${escapeHtml(it.id)}">
+          <div style="flex:1;min-width:0">
+            <div style="font-size:13px;font-weight:600">${kindGlyph[it.kind] || "🔔"} ${escapeHtml(it.title || "")}</div>
+            <div class="muted-text" style="margin-top:2px;line-height:1.45;word-break:break-word">${escapeHtml(it.body || "")}</div>
+            <div class="muted-text" style="font-size:11px;margin-top:4px">${escapeHtml(it.room_title || "")} · ${new Date((it.created_at || 0) * 1000).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}</div>
+          </div>
+        </div>`).join("")
+    : `<div class="muted-text" style="padding:20px;text-align:center">暂无任务通知，长任务完成、审批请求与自动切号动态会汇总在这里</div>`;
+
+  openModal("任务动态与待办收件箱", `
+    <div class="inbox-list">${listHtml}</div>
+    <div class="modal-footer" style="justify-content:space-between">
+      <button type="button" id="btn-inbox-clear" class="mini-btn ghost">清空全部</button>
+      <button type="button" id="btn-inbox-readall" class="mini-btn">全部标记已读</button>
+    </div>
+  `);
+  document.querySelectorAll("[data-inbox-id]").forEach((el) => {
+    el.addEventListener("click", async () => {
+      const rid = el.dataset.inboxRoom;
+      const nid = el.dataset.inboxId;
+      await api("/api/notifications/read", { method: "POST", body: JSON.stringify({ id: nid }) }).catch(() => {});
+      closeModal();
+      if (rid) await selectRoom(rid);
+      await loadInbox();
+    });
+  });
+  $("btn-inbox-readall")?.addEventListener("click", async () => {
+    state.inbox = await api("/api/notifications/read", { method: "POST", body: JSON.stringify({}) });
+    renderInboxBadge();
+    renderRoomList();
+    closeModal();
+  });
+  $("btn-inbox-clear")?.addEventListener("click", async () => {
+    state.inbox = await api("/api/notifications", { method: "DELETE" });
+    renderInboxBadge();
+    closeModal();
+  });
+}
+
+async function saveQuickCheckpoint() {
+  if (!state.activeRoomId) return;
+  const btn = $("btn-cp-save");
+  const restore = setBtnLoading(btn, "存档中…");
+  try {
+    const res = await api(`/api/rooms/${state.activeRoomId}/checkpoints`, {
+      method: "POST",
+      body: JSON.stringify({
+        label: `手动存档 (${new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" })})`,
+        target: state.activeWorktreeTarget || "main",
+      }),
+    });
+    showToast(`📸 已保存检查点「${res.checkpoint?.label || "快照"}」`);
+  } catch (err) {
+    showToast(`存档失败：${err.message || err}`, 4000);
+  } finally {
+    restore();
+  }
+}
+
+async function openCheckpointsModal() {
+  if (!state.activeRoomId) return;
+  const tgt = state.activeWorktreeTarget || "main";
+  let items = [];
+  try {
+    const res = await api(`/api/rooms/${state.activeRoomId}/checkpoints?target=${encodeURIComponent(tgt)}`);
+    items = res.checkpoints || [];
+  } catch {}
+  const listHtml = items.length
+    ? items.map((cp) => `
+        <div class="cp-card">
+          <div style="flex:1;min-width:0">
+            <div style="font-size:13px;font-weight:600">${cp.auto ? "🔄" : "📸"} ${escapeHtml(cp.label || cp.id)}</div>
+            <div class="muted-text" style="font-size:11.2px;margin-top:3px">
+              分支 <code>${escapeHtml(cp.branch || "-")}</code> · 变更 ${cp.dirty_count || 0} 处 · ${new Date((cp.created_at || 0) * 1000).toLocaleString("zh-CN")}
+            </div>
+          </div>
+          <button type="button" class="mini-btn ghost" data-cp-restore="${escapeHtml(cp.id)}">一键回滚</button>
+        </div>`).join("")
+    : `<div class="muted-text" style="padding:18px;text-align:center">暂无检查点。每次智能体修改代码前会自动存档，也可随时点「📸 存档」手动保存。</div>`;
+
+  openModal(`代码检查点与秒级回滚（${tgt === "main" ? "主工作区" : agentMeta(tgt).name}）`, `
+    <div class="muted-text" style="margin-bottom:8px;line-height:1.5">零污染 Git 树快照（不弄脏提交记录），回滚前会自动保留一份保护快照，可放心回退。</div>
+    <div class="cp-list">${listHtml}</div>
+    <div class="modal-footer">
+      <button type="button" id="btn-cp-new-now" class="mini-btn">📸 立即存档当前状态</button>
+    </div>
+  `);
+  $("btn-cp-new-now")?.addEventListener("click", async () => {
+    await saveQuickCheckpoint();
+    openCheckpointsModal();
+  });
+  document.querySelectorAll("[data-cp-restore]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const cpId = btn.dataset.cpRestore;
+      const restore = setBtnLoading(btn, "回滚中…");
+      try {
+        await api(`/api/rooms/${state.activeRoomId}/checkpoints/${encodeURIComponent(cpId)}/restore`, { method: "POST" });
+        showToast("⏪ 已无损回滚工作区至选定检查点！");
+        closeModal();
+        refreshGitDiff();
+      } catch (err) {
+        showToast(`回滚失败：${err.message || err}`, 4200);
+      } finally {
+        restore();
+      }
+    });
+  });
+}
+
+async function openWorkflowConfigModal() {
+  if (!state.activeRoomId) return;
+  const cfg = await api(`/api/rooms/${state.activeRoomId}/workflow-config`).catch(() => ({
+    setup: "", verify: "", verify_before_merge: false, copy_files: [".env", ".env.local"], path: "",
+  }));
+  openModal("项目自动化脚本（aether.yaml）", `
+    <div style="display:flex;flex-direction:column;gap:10px">
+      <div class="muted-text" style="font-size:11.5px">配置文件：<code>${escapeHtml(cfg.path || ".aether/config.yaml")}</code></div>
+      <label class="field-label">新建隔离分支（Worktree）自动复制的本地文件（逗号分隔）
+        <input id="wf-copy" class="auth-input" value="${escapeHtml((cfg.copy_files || []).join(", "))}" placeholder=".env, .env.local" />
+      </label>
+      <label class="field-label">初始化命令（setup · 新建隔离分支后自动运行，如 npm ci）
+        <input id="wf-setup" class="auth-input" value="${escapeHtml(cfg.setup || "")}" placeholder="留空跳过，例如：npm ci 或 pip install -r requirements.txt" />
+      </label>
+      <label class="field-label">验收门禁命令（verify · 点「🧪 验收」或合并前自动执行）
+        <input id="wf-verify" class="auth-input" value="${escapeHtml(cfg.verify || "")}" placeholder="例如：pytest -q 或 npm test" />
+      </label>
+      <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer">
+        <input type="checkbox" id="wf-vbm" ${cfg.verify_before_merge ? "checked" : ""} />
+        <span>合并回主分支前强制运行验收门禁（测试不通过自动阻止合并）</span>
+      </label>
+    </div>
+    <div class="modal-footer">
+      <button type="button" id="btn-wf-save" class="mini-btn">保存配置</button>
+    </div>
+  `);
+  $("btn-wf-save")?.addEventListener("click", async () => {
+    const btn = $("btn-wf-save");
+    const restore = setBtnLoading(btn, "保存中…");
+    try {
+      const copyFiles = ($("wf-copy").value || "").split(",").map((s) => s.trim()).filter(Boolean);
+      await api(`/api/rooms/${state.activeRoomId}/workflow-config`, {
+        method: "PUT",
+        body: JSON.stringify({
+          setup: $("wf-setup").value || "",
+          verify: $("wf-verify").value || "",
+          verify_before_merge: Boolean($("wf-vbm").checked),
+          copy_files: copyFiles,
+        }),
+      });
+      showToast("✅ 项目自动化脚本已保存");
+      closeModal();
+    } catch (err) {
+      showToast(`保存失败：${err.message || err}`);
+    } finally {
+      restore();
+    }
+  });
+}
+
+async function runVerifyGateUi() {
+  if (!state.activeRoomId) return;
+  const btn = $("btn-wf-verify");
+  const restore = setBtnLoading(btn, "验收中…");
+  try {
+    const res = await api(`/api/rooms/${state.activeRoomId}/verify`, {
+      method: "POST",
+      body: JSON.stringify({ target: state.activeWorktreeTarget || "main" }),
+    });
+    if (!res.configured) {
+      showToast(res.error || "尚未配置验收命令");
+      openWorkflowConfigModal();
+      return;
+    }
+    const ok = Boolean(res.ok);
+    openModal(ok ? "✅ 项目验收门禁通过" : "❌ 项目验收门禁未通过", `
+      <div class="muted-text" style="margin-bottom:8px">命令：<code>${escapeHtml(res.command || "")}</code> · 退出码 <strong>${res.exit_code}</strong> · 耗时 ${((res.duration_ms || 0) / 1000).toFixed(1)}s</div>
+      <pre class="term-output" style="max-height:42vh">${escapeHtml(res.output || "（无输出）")}</pre>
+      <div class="modal-footer">
+        ${!ok ? `<button type="button" id="btn-verify-send-fix" class="mini-btn">🔧 发给伙伴自动修复</button>` : ""}
+        <button type="button" id="btn-verify-close" class="mini-btn ghost">关闭</button>
+      </div>
+    `);
+    $("btn-verify-close")?.addEventListener("click", closeModal);
+    $("btn-verify-send-fix")?.addEventListener("click", () => {
+      const inp = $("composer-input");
+      inp.value = `验收门禁命令 \`${res.command}\` 执行失败（退出码 ${res.exit_code}），请定位根因并修复至全绿：\n\`\`\`\n${(res.output || "").slice(-3000)}\n\`\`\``;
+      closeModal();
+      autoGrowInput();
+      inp.focus();
+    });
+  } catch (err) {
+    showToast(`验收执行失败：${err.message || err}`);
+  } finally {
+    restore();
+  }
+}
+
+async function openGitOpsModal() {
+  if (!state.activeRoomId) return;
+  const tgt = state.activeWorktreeTarget || "main";
+  openModal("Git 提交推送 & GitHub PR / CI 闭环", `<div class="muted-text" style="padding:18px;text-align:center">正在读取 Git 与 GitHub Actions 状态…</div>`);
+  let info = {};
+  try {
+    info = await api(`/api/rooms/${state.activeRoomId}/git/ops?target=${encodeURIComponent(tgt)}`);
+  } catch (err) {
+    openModal("Git 提交推送 & GitHub PR / CI 闭环", `<div class="muted-text">${escapeHtml(err.message || String(err))}</div>`);
+    return;
+  }
+  const runsHtml = (info.runs || []).length
+    ? info.runs.map((r) => {
+        const failed = r.conclusion === "failure";
+        const ok = r.conclusion === "success";
+        return `
+          <div class="cp-card">
+            <div style="flex:1;min-width:0">
+              <div style="font-size:12.5px;font-weight:600">${ok ? "✅" : failed ? "❌" : "⏳"} ${escapeHtml(r.displayTitle || r.workflowName || "Workflow")}</div>
+              <div class="muted-text" style="font-size:11px">${escapeHtml(r.headBranch || "")} · ${escapeHtml(r.conclusion || r.status || "")}</div>
+            </div>
+            ${failed ? `<button type="button" class="mini-btn" data-ci-fix="${escapeHtml(String(r.databaseId))}">🔧 拉报错修 Bug</button>` : ""}
+          </div>`;
+      }).join("")
+    : `<div class="muted-text" style="font-size:12px">${escapeHtml(info.warning || info.error || "暂无 GitHub Actions 记录")}</div>`;
+
+  openModal(`Git 提交推送 & GitHub PR / CI（${escapeHtml(info.branch || tgt)}）`, `
+    <div style="display:flex;flex-direction:column;gap:12px">
+      <div class="auth-panel" style="display:flex;flex-direction:column;gap:8px">
+        <strong>1. 一键提交 / 推送 / 创建 Draft PR</strong>
+        <input id="git-commit-msg" class="auth-input" value="${escapeHtml(info.suggested_commit || "feat: update")}" placeholder="输入 Git Commit 提交说明…" />
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button type="button" id="btn-do-commit" class="mini-btn">仅本地提交</button>
+          <button type="button" id="btn-do-commit-push" class="mini-btn">提交并推送 origin</button>
+          ${info.gh_available ? `<button type="button" id="btn-do-draft-pr" class="mini-btn ghost">🐙 创建 Draft PR</button>` : ""}
+        </div>
+      </div>
+      <div class="auth-panel" style="display:flex;flex-direction:column;gap:8px">
+        <strong>2. 最近 GitHub Actions CI 状态（红灯一键拉日志发给伙伴修）</strong>
+        <div class="cp-list" style="max-height:30vh">${runsHtml}</div>
+      </div>
+    </div>
+  `);
+
+  const runCommit = async (push, btn) => {
+    const msg = ($("git-commit-msg")?.value || "").trim();
+    const restore = setBtnLoading(btn, push ? "提交并推送中…" : "提交中…");
+    try {
+      const res = await api(`/api/rooms/${state.activeRoomId}/git/commit`, {
+        method: "POST",
+        body: JSON.stringify({ message: msg, push, target: tgt }),
+      });
+      showToast(res.pushed ? `✅ 已提交 (${res.sha}) 并推送至远端！` : `✅ 已提交 (${res.sha})！`);
+      refreshGitDiff();
+      closeModal();
+    } catch (err) {
+      showToast(err.message || "操作失败", 4500);
+    } finally {
+      restore();
+    }
+  };
+  $("btn-do-commit")?.addEventListener("click", () => runCommit(false, $("btn-do-commit")));
+  $("btn-do-commit-push")?.addEventListener("click", () => runCommit(true, $("btn-do-commit-push")));
+  $("btn-do-draft-pr")?.addEventListener("click", async () => {
+    const btn = $("btn-do-draft-pr");
+    const restore = setBtnLoading(btn, "创建 PR 中…");
+    try {
+      const title = ($("git-commit-msg")?.value || "").trim() || "feat: Aether collaborative changes";
+      const res = await api(`/api/rooms/${state.activeRoomId}/git/pr`, {
+        method: "POST",
+        body: JSON.stringify({ title, draft: true, target: tgt }),
+      });
+      showToast(`🐙 Draft PR 已创建：${res.url || "成功"}`, 4500);
+      closeModal();
+    } catch (err) {
+      showToast(`创建 PR 失败：${err.message || err}`, 4500);
+    } finally {
+      restore();
+    }
+  });
+  document.querySelectorAll("[data-ci-fix]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const runId = btn.dataset.ciFix;
+      const restore = setBtnLoading(btn, "拉取日志…");
+      try {
+        const res = await api(`/api/rooms/${state.activeRoomId}/git/ci-log`, {
+          method: "POST",
+          body: JSON.stringify({ run_id: runId }),
+        });
+        const inp = $("composer-input");
+        inp.value = `GitHub Actions 流水线 #${runId} 运行失败，请根据以下失败日志定位根因并修复至全绿：\n\`\`\`\n${res.log}\n\`\`\``;
+        closeModal();
+        autoGrowInput();
+        inp.focus();
+        showToast("已将 CI 失败日志填入输入框，按 Enter 即可派伙伴修复！");
+      } catch (err) {
+        showToast(`拉取日志失败：${err.message || err}`, 4200);
+      } finally {
+        restore();
+      }
+    });
+  });
+}
+
+async function loadSkills(roomId = "") {
+  try {
+    const rid = roomId || state.activeRoomId || "";
+    const res = await api(`/api/skills?room_id=${encodeURIComponent(rid)}`);
+    state.skills = res.skills || [];
+  } catch {}
+}
+
+async function openSkillsManagerModal() {
+  await loadSkills();
+  const list = state.skills || [];
+  const scopeTag = { builtin: "内置", global: "全局自定义", workspace: "本项目" };
+  const listHtml = list.map((sk, idx) => `
+    <div class="skill-card">
+      <div style="flex:1;min-width:0">
+        <div style="font-size:13px;font-weight:600"><code>${escapeHtml(sk.command)}</code> · ${escapeHtml(sk.title)} <span class="room-chip">${scopeTag[sk.scope] || sk.scope}</span></div>
+        <div class="muted-text" style="font-size:11.5px;margin-top:3px">${escapeHtml(sk.description || "")}</div>
+      </div>
+      <div style="display:flex;gap:5px;flex-shrink:0">
+        <button type="button" class="mini-btn" data-use-skill="${idx}">使用</button>
+        ${!sk.builtin ? `<button type="button" class="mini-btn ghost" data-del-skill="${escapeHtml(sk.scope)}:${escapeHtml(sk.slug)}">删除</button>` : ""}
+      </div>
+    </div>`).join("");
+
+  openModal("跨引擎 / 技能指令库（全 6 位伙伴共享）", `
+    <div class="muted-text" style="margin-bottom:8px">在输入框开头直接敲 <code>/</code> 即可快速联想调用；也可新建常用提示词技能包复用到所有引擎。</div>
+    <div class="skill-list">${listHtml}</div>
+    <div class="auth-panel" style="margin-top:10px;display:flex;flex-direction:column;gap:7px">
+      <strong>+ 新增自定义技能指令</strong>
+      <div style="display:flex;gap:6px">
+        <input id="sk-cmd" class="auth-input" style="max-width:130px" placeholder="/my-skill" />
+        <input id="sk-title" class="auth-input" placeholder="技能名称（如：论文查重润色）" />
+        <select id="sk-scope" class="ghost-select"><option value="global">全局可用</option><option value="workspace">仅当前项目</option></select>
+      </div>
+      <textarea id="sk-prompt" class="auth-input" rows="2" style="height:auto;padding:8px" placeholder="输入调用该指令时自动展开的完整指令模板…"></textarea>
+      <div style="display:flex;justify-content:flex-end">
+        <button type="button" id="btn-sk-save" class="mini-btn">保存技能</button>
+      </div>
+    </div>
+  `);
+  document.querySelectorAll("[data-use-skill]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sk = list[Number(btn.dataset.useSkill)];
+      if (!sk) return;
+      const inp = $("composer-input");
+      inp.value = sk.prompt + "\n\n";
+      closeModal();
+      autoGrowInput();
+      inp.focus();
+    });
+  });
+  document.querySelectorAll("[data-del-skill]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const [scope, slug] = String(btn.dataset.delSkill).split(":");
+      await api(`/api/skills/${encodeURIComponent(scope)}/${encodeURIComponent(slug)}?room_id=${encodeURIComponent(state.activeRoomId || "")}`, { method: "DELETE" });
+      openSkillsManagerModal();
+    });
+  });
+  $("btn-sk-save")?.addEventListener("click", async () => {
+    const btn = $("btn-sk-save");
+    const restore = setBtnLoading(btn, "保存中…");
+    try {
+      await api("/api/skills", {
+        method: "POST",
+        body: JSON.stringify({
+          command: $("sk-cmd").value,
+          title: $("sk-title").value,
+          prompt: $("sk-prompt").value,
+          scope: $("sk-scope").value,
+          room_id: state.activeRoomId || "",
+        }),
+      });
+      showToast("✅ 技能指令已保存，输入 / 即可立即调用");
+      openSkillsManagerModal();
+    } catch (err) {
+      showToast(err.message || "保存失败");
+    } finally {
+      restore();
+    }
+  });
+}
+
+async function openMultiHostModal() {
+  const res = await api("/api/hosts").catch(() => ({ hosts: [] }));
+  const hosts = res.hosts || [];
+  const listHtml = hosts.length
+    ? hosts.map((h) => `
+        <div class="host-card">
+          <div style="flex:1;min-width:0">
+            <div style="font-size:13px;font-weight:600">🖥️ ${escapeHtml(h.name)}</div>
+            <div class="muted-text" style="font-size:11.2px;word-break:break-all">${escapeHtml(h.url.split("?")[0])}${h.note ? ` · ${escapeHtml(h.note)}` : ""}</div>
+            <div class="muted-text" id="host-probe-${escapeHtml(h.id)}" style="font-size:11px;margin-top:2px"></div>
+          </div>
+          <div style="display:flex;gap:5px;flex-shrink:0">
+            <button type="button" class="mini-btn ghost" data-probe-host="${escapeHtml(h.id)}" data-probe-url="${escapeHtml(h.url)}">测速</button>
+            <button type="button" class="mini-btn" data-open-host="${escapeHtml(h.url)}">切入</button>
+            <button type="button" class="mini-btn ghost" data-del-host="${escapeHtml(h.id)}">删</button>
+          </div>
+        </div>`).join("")
+    : `<div class="muted-text" style="padding:14px;text-align:center">暂未保存远端主机。把家里主力机、实验室电脑或云服务器的 <code>Aether --serve</code> 配对链接存进来，即可一键切换！</div>`;
+
+  openModal("多主机无缝切换通讯录", `
+    <div class="host-list">${listHtml}</div>
+    <div class="auth-panel" style="margin-top:10px;display:flex;flex-direction:column;gap:7px">
+      <strong>+ 添加新主机</strong>
+      <input id="host-name" class="auth-input" placeholder="主机名称（如：实验室 GPU 机 / AWS 云主机）" />
+      <input id="host-url" class="auth-input" placeholder="配对链接或地址（如 http://192.168.1.20:18766/?pair=...）" />
+      <div style="display:flex;justify-content:flex-end">
+        <button type="button" id="btn-host-add" class="mini-btn">保存主机</button>
+      </div>
+    </div>
+  `);
+  document.querySelectorAll("[data-probe-host]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const hid = btn.dataset.probeHost;
+      const url = btn.dataset.probeUrl;
+      const restore = setBtnLoading(btn, "测速…");
+      try {
+        const p = await api("/api/hosts/probe", { method: "POST", body: JSON.stringify({ url }) });
+        const slot = $(`host-probe-${hid}`);
+        if (slot) {
+          slot.textContent = p.online
+            ? `🟢 在线 · ${p.latency_ms}ms${p.os ? ` · ${p.os} v${p.version || ""}` : ""}`
+            : `🔴 不可达（${p.error || "离线"}）`;
+        }
+      } finally {
+        restore();
+      }
+    });
+  });
+  document.querySelectorAll("[data-open-host]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const u = btn.dataset.openHost;
+      if (isNativeMobileApp() && window.AetherNative?.connectUrl) {
+        window.AetherNative.connectUrl(u);
+      } else if (window.pywebview?.api?.open_browser_window) {
+        window.pywebview.api.open_browser_window(u);
+      } else {
+        window.open(u, "_blank");
+      }
+      closeModal();
+    });
+  });
+  document.querySelectorAll("[data-del-host]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await api(`/api/hosts/${encodeURIComponent(btn.dataset.delHost)}`, { method: "DELETE" });
+      openMultiHostModal();
+    });
+  });
+  $("btn-host-add")?.addEventListener("click", async () => {
+    const btn = $("btn-host-add");
+    const restore = setBtnLoading(btn, "保存中…");
+    try {
+      await api("/api/hosts", {
+        method: "POST",
+        body: JSON.stringify({ name: $("host-name").value, url: $("host-url").value }),
+      });
+      showToast("✅ 主机已加入通讯录");
+      openMultiHostModal();
+    } catch (err) {
+      showToast(err.message || "保存失败");
+    } finally {
+      restore();
+    }
+  });
 }
 
 async function loadPlatformInfo() {
@@ -6372,6 +6993,13 @@ function wireEvents() {
   $("mobile-sidebar-backdrop")?.addEventListener("click", closeMobileDrawer);
   $("btn-mobile-more")?.addEventListener("click", openMobileMoreSheet);
   $("btn-close-right-mobile")?.addEventListener("click", closeMobileDrawer);
+  $("btn-inbox")?.addEventListener("click", openInboxModal);
+  $("btn-skills-mgr")?.addEventListener("click", openSkillsManagerModal);
+  $("btn-cp-save")?.addEventListener("click", saveQuickCheckpoint);
+  $("btn-cp-list")?.addEventListener("click", openCheckpointsModal);
+  $("btn-wf-cfg")?.addEventListener("click", openWorkflowConfigModal);
+  $("btn-wf-verify")?.addEventListener("click", runVerifyGateUi);
+  $("btn-git-ops")?.addEventListener("click", openGitOpsModal);
   $("btn-remote")?.addEventListener("click", () => openRemoteAccessModal(false));
   $("btn-worktree-toggle")?.addEventListener("click", toggleWorktreeMode);
   $("btn-wt-merge")?.addEventListener("click", mergeActiveWorktree);
@@ -6785,7 +7413,7 @@ async function init() {
   if ("Notification" in window && Notification.permission === "default") {
     Notification.requestPermission().catch(() => {});
   }
-  await Promise.all([loadPlatformInfo(), loadEngines(), loadRooms(), loadUpdateState(), loadRemoteStatus()]);
+  await Promise.all([loadPlatformInfo(), loadEngines(), loadRooms(), loadUpdateState(), loadRemoteStatus(), loadInbox(), loadSkills()]);
 }
 
 init();

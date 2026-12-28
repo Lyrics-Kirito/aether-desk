@@ -41,7 +41,7 @@ if (-not $Version) {
 Write-Host "=== Building 星屿 · Aether v$Version ===" -ForegroundColor Cyan
 Set-Location $Root
 
-& $PyExe -m py_compile launch.pyw backend/version.py backend/platform_compat.py backend/worktree_mgr.py backend/remote_access.py backend/browser_proxy.py backend/updater.py backend/account_pool.py backend/wsl_agy.py backend/cli_installer.py backend/attachments.py backend/extra_engines.py backend/voice.py backend/live_realtime.py backend/paths.py backend/store.py backend/server.py backend/agy_adapter.py backend/codex_adapter.py backend/coordinator.py
+& $PyExe -m py_compile launch.pyw backend/version.py backend/platform_compat.py backend/worktree_mgr.py backend/engineering_ops.py backend/workspace_hub.py backend/remote_access.py backend/browser_proxy.py backend/updater.py backend/account_pool.py backend/wsl_agy.py backend/cli_installer.py backend/attachments.py backend/extra_engines.py backend/voice.py backend/live_realtime.py backend/paths.py backend/store.py backend/server.py backend/agy_adapter.py backend/codex_adapter.py backend/coordinator.py
 if ($LASTEXITCODE -ne 0) { throw "py_compile failed" }
 
 if ($FastHotPatch -and (Test-Path "$Root\dist\Aether\Aether.exe") -and (Test-Path "$Root\dist\Aether\_internal\app_code")) {

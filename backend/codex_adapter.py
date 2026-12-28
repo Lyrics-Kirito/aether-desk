@@ -379,18 +379,18 @@ class CodexAdapter:
                 phase = handler["agent_msg_phases"].get(iid)
                 if iid:
                     handler["streamed_agent_items"].add(iid)
-                # Route intermediate execution narration (phase == "commentary") into the collapsed
-                # thinking drawer just like Antigravity, keeping the main answer bubble clean!
+                # Surface intermediate execution narration (phase == "commentary") visibly as a
+                # live stage summary card instead of burying it invisibly inside collapsed thinking!
                 if phase == "commentary":
                     buf = handler["commentary_bufs"].get(iid, "") + delta
                     handler["commentary_bufs"][iid] = buf
-                    if handler.get("on_thinking"):
-                        await handler["on_thinking"](delta)
-                    # Surface concise 1-line live focus headline (matching Antigravity's update_focus!)
-                    focus_line = self._extract_focus_headline(buf)
-                    if focus_line and focus_line != handler.get("last_focus_sent") and handler.get("on_progress"):
-                        handler["last_focus_sent"] = focus_line
-                        await handler["on_progress"]({"focus": focus_line})
+                    if handler.get("on_progress"):
+                        patch: dict[str, Any] = {"live_stage": buf}
+                        focus_line = self._extract_focus_headline(buf)
+                        if focus_line and focus_line != handler.get("last_focus_sent"):
+                            handler["last_focus_sent"] = focus_line
+                            patch["focus"] = focus_line
+                        await handler["on_progress"](patch)
                 else:
                     if handler.get("on_text"):
                         await handler["on_text"](delta)
@@ -443,13 +443,13 @@ class CodexAdapter:
                 if phase == "commentary":
                     if txt:
                         handler["last_commentary_text"] = txt
-                        focus_line = self._extract_focus_headline(txt)
-                        if focus_line and focus_line != handler.get("last_focus_sent") and handler.get("on_progress"):
-                            handler["last_focus_sent"] = focus_line
-                            await handler["on_progress"]({"focus": focus_line})
-                    if iid not in handler["streamed_agent_items"] and txt and handler.get("on_thinking"):
-                        prefix = "\n\n" if handler.get("has_thinking_content") else ""
-                        await handler["on_thinking"](prefix + txt)
+                        if handler.get("on_progress"):
+                            patch2: dict[str, Any] = {"append_update": txt, "live_stage": ""}
+                            focus_line = self._extract_focus_headline(txt)
+                            if focus_line and focus_line != handler.get("last_focus_sent"):
+                                handler["last_focus_sent"] = focus_line
+                                patch2["focus"] = focus_line
+                            await handler["on_progress"](patch2)
                 else:
                     if txt:
                         handler["last_final_text"] = txt

@@ -548,6 +548,23 @@ class AntigravityAdapter:
                         "detail": detail,
                     }
                 )
+        elif utype == "plan":
+            entries = update.get("entries") or []
+            if isinstance(entries, list) and handler.get("on_progress"):
+                norm_steps = []
+                for st in entries:
+                    if not isinstance(st, dict):
+                        continue
+                    title = str(st.get("content") or st.get("title") or st.get("step") or "").strip()
+                    status_val = str(st.get("status") or "pending").strip().lower()
+                    if status_val == "completed":
+                        status_val = "done"
+                    elif status_val == "inprogress":
+                        status_val = "in_progress"
+                    if title:
+                        norm_steps.append({"title": title, "status": status_val})
+                if norm_steps:
+                    await handler["on_progress"]({"steps": norm_steps})
         elif utype == "usage_update":
             if handler.get("on_usage"):
                 await handler["on_usage"](update)

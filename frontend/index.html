@@ -114,8 +114,13 @@
         </button>
 
         <button id="btn-sound" class="icon-btn active" title="开启 / 关闭消息提示音">
-          <svg id="icon-bell-on" class="svg-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
-          <svg id="icon-bell-off" class="svg-15 hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5"/><path d="M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.7"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/><path d="m2 2 20 20"/></svg>
+          <svg id="icon-bell-on" class="svg-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4V5Z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+          <svg id="icon-bell-off" class="svg-15 hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4V5Z"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg>
+        </button>
+
+        <button id="btn-inbox" class="icon-btn inbox-btn" title="任务完成 / 审批提醒收件箱">
+          <svg class="svg-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+          <span id="inbox-badge" class="inbox-badge hidden">0</span>
         </button>
 
         <button id="btn-remote" class="icon-btn" title="远程与手机连入（扫码配对 · 同局域网 / VPN 随身掌控）">
@@ -345,6 +350,9 @@
                   <button id="btn-voice" class="tool-icon-btn" title="点击开始 / 结束语音转文字">
                     <svg class="svg-16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
                   </button>
+                  <button id="btn-skills-mgr" class="tool-icon-btn" title="跨引擎 / 技能指令库（也可在输入框开头直接输入 / 唤出）">
+                    <svg class="svg-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M7 20 17 4"/><path d="M4 11h5"/><path d="M15 13h5"/></svg>
+                  </button>
                   <span class="toolbar-sep"></span>
                   <div id="at-chips-slot" class="at-chips-slot"></div>
                 </div>
@@ -427,6 +435,13 @@
               <button id="btn-wt-discard" class="mini-btn ghost hidden" title="删除该伙伴的隔离工作树与分支">丢弃分支</button>
               <button id="btn-refresh-diff" class="mini-btn ghost">刷新</button>
             </div>
+          </div>
+          <div class="diff-ops-row">
+            <button id="btn-cp-save" class="crumb-action" title="为当前工作区打一个零污染 Git 快照检查点">📸 存档</button>
+            <button id="btn-cp-list" class="crumb-action" title="查看并一键回滚历史代码检查点">⏪ 检查点</button>
+            <button id="btn-wf-cfg" class="crumb-action" title="配置 aether.yaml：新建隔离分支自动初始化与合并前验收门禁">⚙️ 脚本</button>
+            <button id="btn-wf-verify" class="crumb-action" title="立即执行项目验收门禁测试脚本">🧪 验收</button>
+            <button id="btn-git-ops" class="crumb-action" title="提交推送、创建 Draft PR 与一键拉取失败 CI 日志给伙伴修 Bug">✓ 提交 / PR</button>
           </div>
           <div id="diff-notes-bar" class="diff-notes-bar hidden"></div>
           <pre id="git-status-box" class="code-box small"></pre>

@@ -51,6 +51,8 @@ hiddenimports = [
     "backend.updater",
     "backend.platform_compat",
     "backend.worktree_mgr",
+    "backend.engineering_ops",
+    "backend.workspace_hub",
     "backend.remote_access",
     "backend.browser_proxy",
     "backend.account_pool",

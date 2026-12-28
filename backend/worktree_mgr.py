@@ -197,6 +197,14 @@ class GitWorktreeManager:
                 "error": (res.stderr or res.stdout or "git worktree add 失败").strip()[:280],
             }
 
+        setup_res: dict[str, Any] | None = None
+        try:
+            from .engineering_ops import ProjectWorkflowConfig
+
+            setup_res = ProjectWorkflowConfig.run_worktree_setup(repo_root, wt_dir)
+        except Exception:
+            setup_res = None
+
         return {
             "ok": True,
             "is_git": True,
@@ -204,6 +212,7 @@ class GitWorktreeManager:
             "path": str(wt_dir),
             "branch": branch,
             "repo_root": str(repo_root),
+            "setup_result": setup_res,
         }
 
     def list_room_worktrees(
@@ -373,6 +382,7 @@ class GitWorktreeManager:
         engine: str,
         *,
         cleanup_after: bool = False,
+        skip_verify: bool = False,
     ) -> dict[str, Any]:
         """Commit pending worktree changes and merge the agent's branch cleanly into main workspace."""
         repo_root = self.get_git_root(workspace_dir)
@@ -382,12 +392,36 @@ class GitWorktreeManager:
         if not (wt_dir.is_dir() and (wt_dir / ".git").exists()):
             return {"ok": False, "error": f"未找到 {engine} 的隔离工作树"}
 
+        # Optional `aether.yaml` verify_before_merge gate!
+        if not skip_verify:
+            try:
+                from .engineering_ops import ProjectWorkflowConfig
+
+                wcfg = ProjectWorkflowConfig.load_config(str(repo_root))
+                if wcfg.get("verify_before_merge") and (wcfg.get("verify") or "").strip():
+                    vg = ProjectWorkflowConfig.run_verify_gate(str(wt_dir), str(repo_root))
+                    if not vg.get("ok"):
+                        return {
+                            "ok": False,
+                            "verify_failed": True,
+                            "verify_output": vg.get("output", ""),
+                            "error": f"合并前验收门禁（{wcfg['verify']}）未通过（退出码 {vg.get('exit_code')}），已阻止合并以保护主分支。",
+                        }
+            except Exception:
+                pass
+
         branch = self.get_current_branch(wt_dir)
         main_branch = self.get_current_branch(repo_root)
 
-        # Ensure main repo has no uncommitted tracked modifications that would block merge
+        # Ensure main repo has no uncommitted modifications that would block merge
+        # (ignore untracked Aether metadata under `.aether/` such as MEMORY.md & config.yaml)
         main_st = _run_git(["status", "--porcelain"], repo_root, timeout=6.0)
-        if (main_st.stdout or "").strip():
+        dirty_lines = [
+            ln
+            for ln in (main_st.stdout or "").splitlines()
+            if ln.strip() and not (ln.startswith("?? ") and ln[3:].strip().replace("\\", "/").startswith(".aether/"))
+        ]
+        if dirty_lines:
             return {
                 "ok": False,
                 "error": f"主工作区（{main_branch}）当前有未提交的改动，请先提交或清理主工作区后再合并，避免覆盖您的本地修改。",

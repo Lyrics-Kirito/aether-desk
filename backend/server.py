@@ -40,6 +40,8 @@ from .updater import AutoUpdater
 from .version import APP_VERSION
 from .voice import DEFAULT_VOICE_BY_ENGINE, NEURAL_VOICES, synthesize_speech, transcribe_audio
 from .worktree_mgr import GitWorktreeManager, WorkspaceMemoryManager, WorkspaceTerminalManager
+from .engineering_ops import GitHubOpsManager, ProjectWorkflowConfig, WorkspaceCheckpointManager
+from .workspace_hub import HostRegistryManager, NotificationInboxManager, SkillsRegistryManager
 
 FRONTEND_DIR = get_frontend_dir()
 
@@ -123,9 +125,14 @@ async def remote_auth_and_cache_middleware(request: Request, call_next):
     pair_tok = request.query_params.get("pair")
     if p == "/" and pair_tok:
         if remote_access.is_enabled and remote_access.verify_token(pair_tok):
+            existing_sid = request.cookies.get(REMOTE_COOKIE_NAME)
             sid = remote_access.create_session(
                 client_ip=client_host,
                 user_agent=request.headers.get("user-agent", ""),
+                existing_sid=existing_sid,
+            )
+            asyncio.create_task(
+                hub.broadcast({"type": "remote_status_updated", "status": remote_access.get_status()})
             )
             redir = RedirectResponse(url="/", status_code=302)
             redir.set_cookie(
@@ -209,6 +216,10 @@ account_pool = AccountPoolManager(store, agy, codex, hub.broadcast, extra=extra_
 worktree_mgr = GitWorktreeManager()
 memory_mgr = WorkspaceMemoryManager()
 terminal_mgr = WorkspaceTerminalManager(hub.broadcast)
+checkpoint_mgr = WorkspaceCheckpointManager()
+inbox_mgr = NotificationInboxManager(store)
+skills_mgr = SkillsRegistryManager()
+hosts_mgr = HostRegistryManager(store)
 remote_access = RemoteAccessManager(store)
 remote_access.attach_app(app)
 coordinator = Coordinator(
@@ -220,6 +231,8 @@ coordinator = Coordinator(
     account_pool=account_pool,
     worktree_mgr=worktree_mgr,
     memory_mgr=memory_mgr,
+    checkpoint_mgr=checkpoint_mgr,
+    inbox_mgr=inbox_mgr,
 )
 updater = AutoUpdater(store, hub.broadcast)
 
@@ -1451,7 +1464,7 @@ class RemotePairRequest(BaseModel):
 
 
 @app.post("/api/remote/pair")
-def api_remote_pair(request: Request, req: RemotePairRequest) -> JSONResponse:
+async def api_remote_pair(request: Request, req: RemotePairRequest) -> JSONResponse:
     if not remote_access.is_enabled:
         raise HTTPException(403, "宿主机尚未开启远程访问")
     if not remote_access.verify_token(req.token):
@@ -1460,7 +1473,9 @@ def api_remote_pair(request: Request, req: RemotePairRequest) -> JSONResponse:
     sid = remote_access.create_session(
         client_ip=client_host,
         user_agent=request.headers.get("user-agent", ""),
+        existing_sid=request.cookies.get(REMOTE_COOKIE_NAME),
     )
+    await hub.broadcast({"type": "remote_status_updated", "status": remote_access.get_status()})
     resp = JSONResponse({"ok": True})
     resp.set_cookie(
         REMOTE_COOKIE_NAME,
@@ -1505,6 +1520,293 @@ def api_remote_download_ios(request: Request) -> Response:
             "Cache-Control": "no-store",
         },
     )
+
+
+# ---------- Checkpoints, aether.yaml Workflow Scripts & Git/PR/CI Loop ----------
+
+class CheckpointCreateRequest(BaseModel):
+    label: str = "手动存档检查点"
+    target: str = "main"
+
+
+@app.get("/api/rooms/{room_id}/checkpoints")
+def api_list_checkpoints(room_id: str, target: str | None = None) -> dict[str, Any]:
+    return {"checkpoints": checkpoint_mgr.list_checkpoints(room_id, target=target)}
+
+
+@app.post("/api/rooms/{room_id}/checkpoints")
+async def api_create_checkpoint(room_id: str, req: CheckpointCreateRequest) -> dict[str, Any]:
+    room = store.get_room(room_id)
+    if not room:
+        raise HTTPException(404, "Room not found")
+    cwd = room["workspace_dir"]
+    t = (req.target or "main").strip() or "main"
+    if t != "main":
+        wt_dir = worktree_mgr.worktree_dir_for(room_id, t)
+        if wt_dir.is_dir():
+            cwd = str(wt_dir)
+    res = await asyncio.to_thread(
+        checkpoint_mgr.create_checkpoint, room_id, cwd, label=req.label.strip() or "手动存档检查点", target=t, auto=False
+    )
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error", "创建检查点失败"))
+    return res
+
+
+@app.post("/api/rooms/{room_id}/checkpoints/{cp_id}/restore")
+async def api_restore_checkpoint(room_id: str, cp_id: str) -> dict[str, Any]:
+    room = store.get_room(room_id)
+    if not room:
+        raise HTTPException(404, "Room not found")
+    res = await asyncio.to_thread(
+        checkpoint_mgr.restore_checkpoint, room_id, cp_id, room["workspace_dir"]
+    )
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error", "回滚失败"))
+    div = store.add_message(
+        room_id=room_id,
+        sender="system",
+        kind="divider",
+        content=f"⏪ 已回滚工作区至检查点「{res['checkpoint'].get('label', cp_id)}」（回滚前已自动保留保护快照）",
+    )
+    await hub.broadcast({"type": "message_created", "message": div})
+    return res
+
+
+class WorkflowConfigRequest(BaseModel):
+    setup: str = ""
+    verify: str = ""
+    verify_before_merge: bool = False
+    copy_files: list[str] | None = None
+
+
+@app.get("/api/rooms/{room_id}/workflow-config")
+def api_get_workflow_config(room_id: str) -> dict[str, Any]:
+    room = store.get_room(room_id)
+    if not room:
+        raise HTTPException(404, "Room not found")
+    return ProjectWorkflowConfig.load_config(room["workspace_dir"])
+
+
+@app.put("/api/rooms/{room_id}/workflow-config")
+def api_save_workflow_config(room_id: str, req: WorkflowConfigRequest) -> dict[str, Any]:
+    room = store.get_room(room_id)
+    if not room:
+        raise HTTPException(404, "Room not found")
+    return ProjectWorkflowConfig.save_config(
+        room["workspace_dir"],
+        setup=req.setup,
+        verify=req.verify,
+        verify_before_merge=req.verify_before_merge,
+        copy_files=req.copy_files,
+    )
+
+
+class VerifyGateRequest(BaseModel):
+    target: str = "main"
+
+
+@app.post("/api/rooms/{room_id}/verify")
+async def api_run_verify_gate(room_id: str, req: VerifyGateRequest) -> dict[str, Any]:
+    room = store.get_room(room_id)
+    if not room:
+        raise HTTPException(404, "Room not found")
+    cwd = room["workspace_dir"]
+    t = (req.target or "main").strip() or "main"
+    if t != "main":
+        wt_dir = worktree_mgr.worktree_dir_for(room_id, t)
+        if wt_dir.is_dir():
+            cwd = str(wt_dir)
+    return await asyncio.to_thread(ProjectWorkflowConfig.run_verify_gate, cwd, room["workspace_dir"])
+
+
+@app.get("/api/rooms/{room_id}/git/ops")
+async def api_git_ops_status(room_id: str, target: str = "main") -> dict[str, Any]:
+    room = store.get_room(room_id)
+    if not room:
+        raise HTTPException(404, "Room not found")
+    cwd = room["workspace_dir"]
+    t = (target or "main").strip() or "main"
+    if t != "main":
+        wt_dir = worktree_mgr.worktree_dir_for(room_id, t)
+        if wt_dir.is_dir():
+            cwd = str(wt_dir)
+    suggested = await asyncio.to_thread(GitHubOpsManager.suggest_commit_message, cwd)
+    gh_info = await asyncio.to_thread(GitHubOpsManager.get_ci_and_pr_status, cwd)
+    return {"suggested_commit": suggested, **gh_info}
+
+
+class GitCommitRequest(BaseModel):
+    message: str
+    push: bool = False
+    target: str = "main"
+
+
+@app.post("/api/rooms/{room_id}/git/commit")
+async def api_git_commit(room_id: str, req: GitCommitRequest) -> dict[str, Any]:
+    room = store.get_room(room_id)
+    if not room:
+        raise HTTPException(404, "Room not found")
+    cwd = room["workspace_dir"]
+    t = (req.target or "main").strip() or "main"
+    if t != "main":
+        wt_dir = worktree_mgr.worktree_dir_for(room_id, t)
+        if wt_dir.is_dir():
+            cwd = str(wt_dir)
+    res = await asyncio.to_thread(GitHubOpsManager.commit_and_push, cwd, req.message, push=req.push)
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error", "提交失败"))
+    return res
+
+
+class GitPrRequest(BaseModel):
+    title: str
+    body: str = ""
+    draft: bool = True
+    target: str = "main"
+
+
+@app.post("/api/rooms/{room_id}/git/pr")
+async def api_git_create_pr(room_id: str, req: GitPrRequest) -> dict[str, Any]:
+    room = store.get_room(room_id)
+    if not room:
+        raise HTTPException(404, "Room not found")
+    cwd = room["workspace_dir"]
+    t = (req.target or "main").strip() or "main"
+    if t != "main":
+        wt_dir = worktree_mgr.worktree_dir_for(room_id, t)
+        if wt_dir.is_dir():
+            cwd = str(wt_dir)
+    res = await asyncio.to_thread(GitHubOpsManager.create_draft_pr, cwd, req.title, req.body, draft=req.draft)
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error", "创建 PR 失败"))
+    return res
+
+
+class CiLogRequest(BaseModel):
+    run_id: str
+
+
+@app.post("/api/rooms/{room_id}/git/ci-log")
+async def api_git_ci_log(room_id: str, req: CiLogRequest) -> dict[str, Any]:
+    room = store.get_room(room_id)
+    if not room:
+        raise HTTPException(404, "Room not found")
+    res = await asyncio.to_thread(GitHubOpsManager.fetch_failed_ci_log, room["workspace_dir"], req.run_id)
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error", "拉取 CI 日志失败"))
+    return res
+
+
+# ---------- Task Notification Inbox, Cross-Engine /Slash Skills & Multi-Host Switcher ----------
+
+@app.get("/api/notifications")
+def api_list_notifications() -> dict[str, Any]:
+    return inbox_mgr.list_inbox()
+
+
+class NotifReadRequest(BaseModel):
+    id: str | None = None
+    room_id: str | None = None
+
+
+@app.post("/api/notifications/read")
+async def api_read_notifications(req: NotifReadRequest) -> dict[str, Any]:
+    data = inbox_mgr.mark_read(notif_id=req.id, room_id=req.room_id)
+    await hub.broadcast({"type": "room_statuses_updated", "room_statuses": data["room_statuses"]})
+    return data
+
+
+@app.delete("/api/notifications")
+async def api_clear_notifications() -> dict[str, Any]:
+    return inbox_mgr.clear_all()
+
+
+@app.get("/api/skills")
+def api_list_skills(room_id: str = "") -> dict[str, Any]:
+    ws = ""
+    if room_id:
+        rm = store.get_room(room_id)
+        if rm:
+            ws = rm.get("workspace_dir", "")
+    return {"skills": skills_mgr.list_skills(ws)}
+
+
+class SkillSaveRequest(BaseModel):
+    command: str
+    title: str
+    description: str = ""
+    prompt: str
+    scope: str = "global"
+    room_id: str = ""
+
+
+@app.post("/api/skills")
+def api_save_skill(req: SkillSaveRequest) -> dict[str, Any]:
+    ws = ""
+    if req.room_id:
+        rm = store.get_room(req.room_id)
+        if rm:
+            ws = rm.get("workspace_dir", "")
+    try:
+        sk = skills_mgr.save_skill(
+            command=req.command,
+            title=req.title,
+            description=req.description,
+            prompt=req.prompt,
+            scope=req.scope,
+            workspace_dir=ws,
+        )
+        return {"ok": True, "skill": sk, "skills": skills_mgr.list_skills(ws)}
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.delete("/api/skills/{scope}/{slug}")
+def api_delete_skill(scope: str, slug: str, room_id: str = "") -> dict[str, Any]:
+    ws = ""
+    if room_id:
+        rm = store.get_room(room_id)
+        if rm:
+            ws = rm.get("workspace_dir", "")
+    ok = skills_mgr.delete_skill(slug, scope=scope, workspace_dir=ws)
+    return {"ok": ok, "skills": skills_mgr.list_skills(ws)}
+
+
+@app.get("/api/hosts")
+def api_list_hosts() -> dict[str, Any]:
+    return {"hosts": hosts_mgr.list_hosts()}
+
+
+class HostSaveRequest(BaseModel):
+    id: str | None = None
+    name: str
+    url: str
+    note: str = ""
+
+
+@app.post("/api/hosts")
+def api_save_host(req: HostSaveRequest) -> dict[str, Any]:
+    try:
+        rec = hosts_mgr.save_host(name=req.name, url=req.url, note=req.note, host_id=req.id)
+        return {"ok": True, "host": rec, "hosts": hosts_mgr.list_hosts()}
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.delete("/api/hosts/{host_id}")
+def api_delete_host(host_id: str) -> dict[str, Any]:
+    ok = hosts_mgr.delete_host(host_id)
+    return {"ok": ok, "hosts": hosts_mgr.list_hosts()}
+
+
+class HostProbeRequest(BaseModel):
+    url: str
+
+
+@app.post("/api/hosts/probe")
+async def api_probe_host(req: HostProbeRequest) -> dict[str, Any]:
+    return await hosts_mgr.probe_host(req.url)
 
 
 @app.get("/api/fs/suggest")

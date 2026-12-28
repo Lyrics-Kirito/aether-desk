@@ -55,6 +55,8 @@ class Coordinator:
         account_pool: AccountPoolManager | None = None,
         worktree_mgr: GitWorktreeManager | None = None,
         memory_mgr: WorkspaceMemoryManager | None = None,
+        checkpoint_mgr: Any = None,
+        inbox_mgr: Any = None,
     ) -> None:
         self.store = store
         self.codex = codex
@@ -63,6 +65,8 @@ class Coordinator:
         self.account_pool = account_pool
         self.worktree_mgr = worktree_mgr
         self.memory_mgr = memory_mgr
+        self.checkpoint_mgr = checkpoint_mgr
+        self.inbox_mgr = inbox_mgr
         self.broadcast = broadcast
         self._room_tasks: dict[str, asyncio.Task[None]] = {}
         self._engine_tasks: dict[str, dict[str, asyncio.Task[None]]] = {}
@@ -86,6 +90,25 @@ class Coordinator:
         self._pending_approvals[aid] = fut
         self._pending_approval_meta[aid] = req
         await self.broadcast({"type": "approval_request", "approval": req})
+        if self.inbox_mgr is not None:
+            rid = str(req.get("room_id") or "")
+            rm_obj = self.store.get_room(rid) if rid else None
+            notif = self.inbox_mgr.push(
+                kind="approval",
+                room_id=rid,
+                room_title=(rm_obj or {}).get("title", "当前会话"),
+                engine=str(req.get("engine") or "system"),
+                title=str(req.get("title") or "需要权限审批"),
+                body=str(req.get("detail") or "")[:140],
+                urgent=True,
+            )
+            await self.broadcast(
+                {
+                    "type": "inbox_notification",
+                    "notification": notif,
+                    "inbox": self.inbox_mgr.list_inbox(),
+                }
+            )
         await self.broadcast(
             {
                 "type": "desktop_notify",
@@ -103,6 +126,17 @@ class Coordinator:
         finally:
             self._pending_approvals.pop(aid, None)
             self._pending_approval_meta.pop(aid, None)
+            if self.inbox_mgr is not None:
+                rid = str(req.get("room_id") or "")
+                if rid:
+                    st_next = "running" if self._active_engines.get(rid) else "idle"
+                    self.inbox_mgr.set_room_status(rid, st_next)
+                    await self.broadcast(
+                        {
+                            "type": "room_statuses_updated",
+                            "room_statuses": self.inbox_mgr.get_room_statuses(),
+                        }
+                    )
             await self.broadcast({"type": "approval_resolved", "id": aid})
 
     def resolve_approval(self, approval_id: str, decision: str) -> bool:
@@ -927,7 +961,7 @@ class Coordinator:
                 f"2. **复杂任务（开发、改文档、仿真、多文件工程等）**：请根据内容自主决定如何配合，发挥你的长处直接推进或给出清晰分工；严禁与伙伴同时覆盖同一个文件。\n"
                 f"3. **自主接力**：如果确实需要某位伙伴接棒执行、对齐方案或交叉核验，在回复中明确 `@对方名称` 即可，系统会自动把接力交给对方。\n"
                 f"4. **引用回复**：当用户消息附带 `[被引用内容]`（或 `[被引用思考过程]`）时，请优先结合该条历史发言针对性回应或开展后续工作。\n"
-                f"5. **进度同步**：处理复杂多步任务时，善用原生步骤/进度工具回报阶段进展，正文保持聚焦结论与关键发现。\n"
+                f"5. **进度与阶段小结**：处理复杂多步任务时，善用原生步骤/进度工具回报进度；每完成一个阶段后，可先用 1～2 句简明中文说明阶段发现或下一步动作再调用工具，全部完成后再给出完整总结。\n"
                 f"6. **定向消息知情不越权**：若某条用户消息标注为「仅指派给某位伙伴」，请将其作为群聊背景知晓上下文，切勿替对方重复执行该指令。"
             )
 
@@ -1109,6 +1143,11 @@ class Coordinator:
 
         # Mark busy immediately at T=0ms before any health check or adapter call
         await self._set_engine_busy(room_id, engine, True)
+        if self.inbox_mgr is not None:
+            self.inbox_mgr.set_room_status(room_id, "running", f"{ENGINE_LABELS.get(engine, engine)} 处理中")
+            await self.broadcast(
+                {"type": "room_statuses_updated", "room_statuses": self.inbox_mgr.get_room_statuses()}
+            )
 
         active_model = (
             room["codex_model"]
@@ -1149,6 +1188,23 @@ class Coordinator:
                         content=div_txt,
                     )
                     await self.broadcast({"type": "message_created", "message": div})
+                    if self.inbox_mgr is not None:
+                        notif_sw = self.inbox_mgr.push(
+                            kind="account_switch",
+                            room_id=room_id,
+                            room_title=room.get("title", "会话"),
+                            engine=engine,
+                            title=f"{eng_name} 已自动切换账号",
+                            body=div_txt,
+                            urgent=False,
+                        )
+                        await self.broadcast(
+                            {
+                                "type": "inbox_notification",
+                                "notification": notif_sw,
+                                "inbox": self.inbox_mgr.list_inbox(),
+                            }
+                        )
             except Exception:
                 pass
 
@@ -1175,6 +1231,21 @@ class Coordinator:
                 role_directive = f"{wt_note}\n{role_directive}".strip() if role_directive else wt_note
                 if wt_info.get("created"):
                     await self.broadcast({"type": "worktrees_updated", "room_id": room_id})
+
+        # Automatic zero-pollution Git checkpoint right before agent modifies files (deduplicated by tree hash)
+        if self.checkpoint_mgr is not None and not override_readonly:
+            try:
+                cp_target = engine if active_wt_branch else "main"
+                await asyncio.to_thread(
+                    self.checkpoint_mgr.create_checkpoint,
+                    room_id,
+                    effective_cwd,
+                    label=f"{ENGINE_LABELS.get(engine, engine)} 执行前自动快照",
+                    target=cp_target,
+                    auto=True,
+                )
+            except Exception:
+                pass
 
         if (
             engine == "antigravity"
@@ -1235,9 +1306,29 @@ class Coordinator:
         text_buf: list[str] = []
         tools_map: dict[str, dict[str, Any]] = {}
         tools_order: list[str] = []
-        progress_state: dict[str, Any] = {"focus": "", "steps": []}
+        progress_state: dict[str, Any] = {"focus": "", "steps": [], "updates": [], "live_stage": ""}
         usage_info: dict[str, Any] = {}
         diff_holder: list[str] = []
+
+        def _append_stage_update(raw_txt: str) -> bool:
+            clean = (raw_txt or "").strip()
+            if not clean:
+                return False
+            updates = progress_state["updates"]
+            if updates and updates[-1].get("text") == clean:
+                return False
+            updates.append({"id": uuid.uuid4().hex[:8], "text": clean, "ts": time.time()})
+            if len(updates) > 24:
+                del updates[:-24]
+            return True
+
+        def _progress_snapshot() -> dict[str, Any]:
+            return {
+                "focus": progress_state["focus"],
+                "steps": list(progress_state["steps"]),
+                "updates": list(progress_state["updates"]),
+                "live_stage": progress_state["live_stage"],
+            }
 
         async def on_thinking(delta: str) -> None:
             m = await ensure_msg_created()
@@ -1273,6 +1364,15 @@ class Coordinator:
 
         async def on_tool(tc: dict[str, Any]) -> None:
             m = await ensure_msg_created()
+            # Unified stage-summary preservation across ALL 6 engines (Antigravity / Codex / Claude / Muse / DeepSeek / Doubao):
+            # Any visible text emitted BEFORE a tool call is an interim stage summary — promote it
+            # into the always-visible `progress.updates` timeline so it NEVER disappears or gets buried in thinking!
+            pre_txt = "".join(text_buf).strip()
+            promoted = False
+            if pre_txt:
+                _append_stage_update(pre_txt)
+                text_buf.clear()
+                promoted = True
             tid = tc.get("id") or uuid.uuid4().hex[:8]
             if tid not in tools_map:
                 tools_order.append(tid)
@@ -1285,14 +1385,28 @@ class Coordinator:
                 if fn and fn not in live_rec["touched_files"]:
                     live_rec["touched_files"] = (live_rec["touched_files"] + [fn])[-8:]
             ordered = [tools_map[i] for i in tools_order]
-            await self.broadcast(
-                {
-                    "type": "message_tools",
-                    "room_id": room_id,
-                    "msg_id": m["id"],
+            if promoted:
+                snapshot = {
+                    **m,
+                    "content": "",
+                    "thinking": "".join(thinking_buf),
                     "tool_calls": ordered,
+                    "meta": {
+                        **(m.get("meta") or {}),
+                        "progress": _progress_snapshot(),
+                    },
+                    "status": "streaming",
                 }
-            )
+                await self.broadcast({"type": "message_updated", "message": snapshot})
+            else:
+                await self.broadcast(
+                    {
+                        "type": "message_tools",
+                        "room_id": room_id,
+                        "msg_id": m["id"],
+                        "tool_calls": ordered,
+                    }
+                )
 
         async def on_progress(patch: dict[str, Any]) -> None:
             m = await ensure_msg_created()
@@ -1302,16 +1416,17 @@ class Coordinator:
             if "steps" in patch and isinstance(patch["steps"], list):
                 progress_state["steps"] = list(patch["steps"])
                 live_rec["steps"] = list(patch["steps"])
+            if "live_stage" in patch:
+                progress_state["live_stage"] = str(patch["live_stage"] or "")
+            if "append_update" in patch:
+                _append_stage_update(str(patch["append_update"] or ""))
             live_rec["updated_at"] = time.time()
             await self.broadcast(
                 {
                     "type": "message_progress",
                     "room_id": room_id,
                     "msg_id": m["id"],
-                    "progress": {
-                        "focus": progress_state["focus"],
-                        "steps": list(progress_state["steps"]),
-                    },
+                    "progress": _progress_snapshot(),
                 }
             )
 
@@ -1320,9 +1435,7 @@ class Coordinator:
             if not pre:
                 return
             m = await ensure_msg_created()
-            if "".join(thinking_buf).strip():
-                thinking_buf.append("\n\n")
-            thinking_buf.append(pre)
+            _append_stage_update(pre)
             text_buf.clear()
             ordered = [tools_map[i] for i in tools_order]
             snapshot = {
@@ -1332,10 +1445,7 @@ class Coordinator:
                 "tool_calls": ordered,
                 "meta": {
                     **(m.get("meta") or {}),
-                    "progress": {
-                        "focus": progress_state["focus"],
-                        "steps": list(progress_state["steps"]),
-                    },
+                    "progress": _progress_snapshot(),
                 },
                 "status": "streaming",
             }
@@ -1614,14 +1724,26 @@ class Coordinator:
         msg = await ensure_msg_created()
         msg_id = msg["id"]
         ordered_tools = [tools_map[i] for i in tools_order]
+        if progress_state.get("live_stage", "").strip():
+            _append_stage_update(progress_state["live_stage"])
+            progress_state["live_stage"] = ""
+        # Never end up with an empty reply when stage updates already produced the conclusion
+        if not (final_text or "").strip() and progress_state.get("updates"):
+            final_text = str(progress_state["updates"][-1].get("text") or "").strip()
         final_meta: dict[str, Any] = {
             "usage": usage_info,
             "diff": diff_holder[-1] if diff_holder else "",
         }
-        if progress_state.get("steps") or progress_state.get("focus"):
+        if (
+            progress_state.get("steps")
+            or progress_state.get("focus")
+            or progress_state.get("updates")
+        ):
             final_meta["progress"] = {
                 "focus": progress_state.get("focus", ""),
                 "steps": list(progress_state.get("steps") or []),
+                "updates": list(progress_state.get("updates") or []),
+                "live_stage": "",
             }
         updated = self.store.update_message(
             msg_id,
@@ -1633,13 +1755,38 @@ class Coordinator:
             status=status,
         )
         await self.broadcast({"type": "message_updated", "message": updated})
+        eng_lbl = ENGINE_LABELS.get(engine, engine)
+        n_tools = len(ordered_tools)
+        n_title = (
+            f"{eng_lbl} 执行异常"
+            if status == "error"
+            else (f"{eng_lbl} 已完成任务（{n_tools} 项操作）" if n_tools >= 2 else f"{eng_lbl} 发来回复")
+        )
+        n_body = (final_text or "")[:140]
+        if self.inbox_mgr is not None:
+            notif_done = self.inbox_mgr.push(
+                kind="error" if status == "error" else "task_done",
+                room_id=room_id,
+                room_title=room.get("title", "会话"),
+                engine=engine,
+                title=n_title,
+                body=n_body,
+                urgent=(status == "error"),
+            )
+            await self.broadcast(
+                {
+                    "type": "inbox_notification",
+                    "notification": notif_done,
+                    "inbox": self.inbox_mgr.list_inbox(),
+                }
+            )
         await self.broadcast(
             {
                 "type": "desktop_notify",
-                "title": f"{ENGINE_LABELS.get(engine, engine)} 发来回复",
-                "body": final_text[:120],
+                "title": n_title,
+                "body": n_body,
                 "engine": engine,
-                "urgent": False,
+                "urgent": (status == "error"),
                 "room_id": room_id,
             }
         )
