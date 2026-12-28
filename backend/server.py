@@ -139,7 +139,13 @@ async def remote_auth_and_cache_middleware(request: Request, call_next):
         return HTMLResponse(_REMOTE_PAIR_HTML, status_code=401)
 
     # Allow pairing endpoint and PWA manifest/icons without auth
-    if p not in ("/api/remote/pair", "/static/manifest.json", "/static/favicon.svg"):
+    if p not in (
+        "/api/remote/pair",
+        "/static/manifest.json",
+        "/static/favicon.svg",
+        "/static/icon-192.png",
+        "/static/icon-512.png",
+    ):
         authed = remote_access.is_request_authorized(
             client_host=client_host,
             cookie_sid=request.cookies.get(REMOTE_COOKIE_NAME),

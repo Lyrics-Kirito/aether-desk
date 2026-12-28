@@ -1,17 +1,30 @@
 {
   "name": "星屿 · Aether",
   "short_name": "星屿 Aether",
-  "description": "多智能体同席协作、Git Worktree 隔离、多账号无感续航与实时语音工作台",
+  "description": "多智能体同席协作与远程随身工作台",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
-  "background_color": "#f6f6f4",
-  "theme_color": "#1b1d24",
+  "orientation": "any",
+  "background_color": "#16171a",
+  "theme_color": "#111214",
   "icons": [
+    {
+      "src": "/static/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/static/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
     {
       "src": "/static/favicon.svg",
       "sizes": "any",
-      "type": "image/svg+xml",
-      "purpose": "any maskable"
+      "type": "image/svg+xml"
     }
   ]
 }

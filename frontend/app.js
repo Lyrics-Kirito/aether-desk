@@ -366,6 +366,8 @@ function applyTheme(theme) {
   document.body.classList.toggle("light", isLight);
   $("icon-theme-sun").classList.toggle("hidden", !isLight);
   $("icon-theme-moon").classList.toggle("hidden", isLight);
+  const metaTheme = document.querySelector('meta[name="theme-color"]');
+  if (metaTheme) metaTheme.setAttribute("content", isLight ? "#f6f6f4" : "#111214");
   try { localStorage.setItem("aether_theme", isLight ? "light" : "dark"); } catch {}
   window.pywebview?.api?.set_titlebar_theme?.(!isLight);
 }
@@ -945,6 +947,7 @@ function syncBottomControls() {
     setSelectValue($("sel-agy-effort"), r.agy_effort);
     setSelectValue($("sel-agy-mode"), r.agy_mode);
   }
+  renderMobileControlsSummary();
 }
 
 function setSelectValue(sel, val) {
@@ -1037,6 +1040,7 @@ async function selectRoom(roomId, fromHistory = false) {
     }).catch(() => {});
   }
   state.activeRoomId = roomId;
+  if (isMobileViewport()) closeMobileDrawer();
   const r = state.rooms.find((x) => x.id === roomId);
   if (r) r.unread_count = 0;
   const data = await api(`/api/rooms/${roomId}/messages`);
@@ -5292,7 +5296,178 @@ function isMobileViewport() {
 
 function closeMobileDrawer() {
   $("app")?.classList.remove("mobile-drawer-open");
+  if (isMobileViewport()) {
+    $("app")?.classList.add("right-collapsed");
+    $("btn-toggle-right")?.classList.remove("active");
+  }
   $("mobile-sidebar-backdrop")?.classList.add("hidden");
+}
+
+function renderMobileControlsSummary() {
+  const bar = $("mobile-controls-bar");
+  if (!bar) return;
+  const r = state.activeRoom;
+  if (!r) {
+    bar.innerHTML = "";
+    return;
+  }
+  const expanded = Boolean($("controls-strip")?.classList.contains("mobile-expanded"));
+  const mems = r.members || [];
+  const chips = [];
+  if (mems.includes("codex")) {
+    const m = (r.codex_model || "codex").replace(/^gpt-/, "GPT-").slice(0, 14);
+    const e = r.codex_effort || "medium";
+    chips.push(`Codex · ${m} · ${e}`);
+  }
+  if (mems.includes("antigravity")) {
+    const m = (r.agy_model || "gemini").replace(/^gemini-/, "G").slice(0, 12);
+    const e = r.agy_effort || "high";
+    chips.push(`Agy · ${m} · ${e}`);
+  }
+  for (const id of mems) {
+    if (id === "codex" || id === "antigravity") continue;
+    const cfg = state.engines?.[id];
+    const m = (cfg?.model || agentMeta(id).name).slice(0, 14);
+    chips.push(`${agentMeta(id).name} · ${m}`);
+  }
+  bar.innerHTML = `
+    <button type="button" class="mob-ctrl-chip ${expanded ? "active" : ""}" id="btn-mob-ctrl-toggle">
+      <span>⚙️ 模型与权限 ${expanded ? "▴" : "▾"}</span>
+    </button>
+    ${chips.map((txt) => `<button type="button" class="mob-ctrl-chip" data-mob-ctrl-open="1">${escapeHtml(txt)}</button>`).join("")}
+  `;
+  const toggleFn = () => {
+    const strip = $("controls-strip");
+    if (!strip) return;
+    strip.classList.toggle("mobile-expanded");
+    renderMobileControlsSummary();
+  };
+  $("btn-mob-ctrl-toggle")?.addEventListener("click", toggleFn);
+  bar.querySelectorAll("[data-mob-ctrl-open]").forEach((b) => b.addEventListener("click", toggleFn));
+}
+
+function openAddToHomeScreenGuide() {
+  const ua = navigator.userAgent || "";
+  const isIOS = /iPhone|iPad|iPod/i.test(ua);
+  const isQuark = /Quark/i.test(ua);
+  const isWeChat = /MicroMessenger/i.test(ua);
+  const isEdge = /EdgA|EdgiOS/i.test(ua);
+  const isChrome = /Chrome|CriOS/i.test(ua) && !isEdge && !isQuark;
+  const isStandalone = window.matchMedia?.("(display-mode: standalone)")?.matches || window.navigator.standalone === true;
+
+  let detectedHtml = "";
+  if (isStandalone) {
+    detectedHtml = `<div class="pwa-step-card"><span class="pwa-step-badge">已独立运行</span><br/>您当前已经是从手机桌面独立应用打开的「星屿 · Aether」啦！</div>`;
+  } else if (isWeChat) {
+    detectedHtml = `<div class="pwa-step-card"><span class="pwa-step-badge">微信内置浏览器</span><br/>1. 点击右上角 <strong>···</strong> → 选择 <strong>「在默认浏览器中打开」</strong>；<br/>2. 在系统浏览器（Safari / Chrome / 夸克）中即可添加到桌面。</div>`;
+  } else if (isIOS) {
+    detectedHtml = `<div class="pwa-step-card"><span class="pwa-step-badge">iPhone / iPad Safari</span><br/>1. 点击浏览器底部中间的 <strong>「分享 ⬆️」</strong> 按钮；<br/>2. 向下滑动并点击 <strong>「添加到主屏幕」</strong> → 右上角点 <strong>「添加」</strong>，桌面即出现「星屿」应用图标。</div>`;
+  } else if (isQuark) {
+    detectedHtml = `<div class="pwa-step-card"><span class="pwa-step-badge">夸克浏览器（Android）</span><br/>1. 点击底部右下角 <strong>「≡」</strong> 菜单按钮；<br/>2. 点击 <strong>「工具箱」</strong>（或底部更多页）→ 选择 <strong>「添加到桌面」/「发送至桌面」</strong>；<br/><span class="muted-text">提示：若系统拦截创建快捷方式，请到手机「设置 → 应用管理 → 夸克 → 权限 → 桌面快捷方式」点允许；或改用系统自带 Chrome / Edge 浏览器打开本链接，在右上角 <strong>⋮ → 添加到主屏幕</strong> 即可一步生成全屏图标。</span></div>`;
+  } else if (isChrome || isEdge) {
+    detectedHtml = `<div class="pwa-step-card"><span class="pwa-step-badge">${isEdge ? "Microsoft Edge" : "Chrome"}（Android）</span><br/>1. 点击浏览器右上角 <strong>「⋮」</strong>（或底部菜单 <strong>「≡」</strong>）；<br/>2. 选择 <strong>「添加到主屏幕」</strong> 或 <strong>「安装应用」</strong> → 确认「添加」，桌面即生成独立图标。</div>`;
+  } else {
+    detectedHtml = `<div class="pwa-step-card"><span class="pwa-step-badge">手机浏览器通用步骤</span><br/>1. <strong>Android（Chrome / Edge / 夸克 / 华为 / 小米）</strong>：点浏览器菜单 <strong>⋮ / ≡</strong> → <strong>「添加到主屏幕 / 添加到桌面」</strong>；<br/>2. <strong>iPhone / iPad（Safari）</strong>：点底部 <strong>分享 ⬆️</strong> → <strong>「添加到主屏幕」</strong>。</div>`;
+  }
+
+  const nativeBtn = state.deferredPwaPrompt
+    ? `<button type="button" id="btn-pwa-native-install" class="mini-btn" style="width:100%;height:38px;margin-bottom:10px">📲 一键安装「星屿 · Aether」到桌面</button>`
+    : "";
+
+  openModal("添加到手机 / 平板桌面", `
+    ${nativeBtn}
+    ${detectedHtml}
+    <div class="muted-text" style="margin-top:10px;line-height:1.55">
+      说明：局域网直连采用 <code>http://</code> 协议，手机浏览器出于安全策略不会自动弹出安装横幅，通过上述 2 步手动「添加到桌面 / 主屏幕」即可获得与原生 App 几乎一致的独立桌面图标与全屏体验。
+    </div>
+    <div class="modal-footer">
+      <button type="button" id="btn-pwa-guide-ok" class="mini-btn">我知道了</button>
+    </div>
+  `);
+  $("btn-pwa-guide-ok")?.addEventListener("click", closeModal);
+  $("btn-pwa-native-install")?.addEventListener("click", async () => {
+    const p = state.deferredPwaPrompt;
+    if (!p) return;
+    p.prompt();
+    try { await p.userChoice; } catch {}
+    state.deferredPwaPrompt = null;
+    closeModal();
+  });
+}
+
+function openMobileMoreSheet() {
+  const r = state.activeRoom;
+  const isGroup = Boolean(r && (r.members || []).length > 1);
+  const curCollab = r?.collab_mode === "relay" ? "接力串联" : "自然并行";
+  const curShareMap = { facts: "纯净 · 同步态势", digest: "思绪摘要共享", off: "完全隔离" };
+  const curShare = curShareMap[r?.thought_share || "facts"] || "纯净 · 同步态势";
+  const isLight = document.body.classList.contains("light");
+
+  openModal("更多功能与设置", `
+    <div class="mob-sheet-list">
+      <button type="button" class="mob-sheet-btn highlight" id="mob-act-pwa">
+        <div><strong>📲 添加到手机 / 平板桌面</strong><div class="mob-sheet-sub">生成桌面图标，全屏随身操控主机</div></div>
+        <span>›</span>
+      </button>
+      ${isGroup ? `
+      <button type="button" class="mob-sheet-btn" id="mob-act-collab">
+        <div><strong>协作方式</strong><div class="mob-sheet-sub">当前：${escapeHtml(curCollab)}（点此切换）</div></div>
+        <span>⇄</span>
+      </button>
+      <button type="button" class="mob-sheet-btn" id="mob-act-share">
+        <div><strong>思考与态势共享</strong><div class="mob-sheet-sub">当前：${escapeHtml(curShare)}（点此轮换）</div></div>
+        <span>⇄</span>
+      </button>
+      <button type="button" class="mob-sheet-btn" id="mob-act-review">
+        <div><strong>${state.crossReviewMode ? "退出交叉评审模式" : "✓ 开启交叉评审模式"}</strong><div class="mob-sheet-sub">只读盲评找漏洞，互不干扰</div></div>
+        <span>›</span>
+      </button>` : ""}
+      <button type="button" class="mob-sheet-btn" id="mob-act-invite">
+        <div><strong>+ 邀请 / 管理群成员</strong><div class="mob-sheet-sub">中途拉入或移出智能体伙伴</div></div>
+        <span>›</span>
+      </button>
+      <button type="button" class="mob-sheet-btn" id="mob-act-search">
+        <div><strong>🔍 搜索 / 切换会话</strong><div class="mob-sheet-sub">快速定位历史群聊与单聊</div></div>
+        <span>›</span>
+      </button>
+      <button type="button" class="mob-sheet-btn" id="mob-act-theme">
+        <div><strong>${isLight ? "🌙 切换为暗夜主题" : "☀️ 切换为浅色主题"}</strong><div class="mob-sheet-sub">护眼 Obsidian / 素纸 Paper</div></div>
+        <span>›</span>
+      </button>
+    </div>
+  `);
+
+  $("mob-act-pwa")?.addEventListener("click", () => openAddToHomeScreenGuide());
+  $("mob-act-invite")?.addEventListener("click", () => openInviteMemberModal());
+  $("mob-act-search")?.addEventListener("click", () => openQuickSearchModal());
+  $("mob-act-theme")?.addEventListener("click", () => {
+    applyTheme(isLight ? "dark" : "light");
+    closeModal();
+  });
+  $("mob-act-review")?.addEventListener("click", () => {
+    closeModal();
+    setCrossReviewMode(!state.crossReviewMode);
+  });
+  $("mob-act-collab")?.addEventListener("click", async () => {
+    if (!state.activeRoomId || !r) return;
+    const next = r.collab_mode === "relay" ? "natural" : "relay";
+    r.collab_mode = next;
+    renderHeaderModeControls(true, next, r.thought_share || "facts");
+    renderRelayOrderBar();
+    await api(`/api/rooms/${state.activeRoomId}`, { method: "PATCH", body: JSON.stringify({ collab_mode: next, emit_divider: false }) });
+    showToast(`已切换为「${next === "relay" ? "接力串联" : "自然并行"}」`);
+    closeModal();
+  });
+  $("mob-act-share")?.addEventListener("click", async () => {
+    if (!state.activeRoomId || !r) return;
+    const order = ["facts", "digest", "off"];
+    const next = order[(order.indexOf(r.thought_share || "facts") + 1) % order.length];
+    r.thought_share = next;
+    renderHeaderModeControls(true, r.collab_mode || "natural", next);
+    await api(`/api/rooms/${state.activeRoomId}`, { method: "PATCH", body: JSON.stringify({ thought_share: next, emit_divider: false }) });
+    showToast(`思考共享已切换为「${curShareMap[next]}」`);
+    closeModal();
+  });
 }
 
 function syncWorktreeToggleBtn() {
@@ -5851,7 +6026,7 @@ async function openRemoteAccessModal(silentRefresh = false) {
       <div class="remote-qr-box">
         <div class="remote-qr-svg">${st.qr_svg || ""}</div>
         <div class="muted-text" style="text-align:center;line-height:1.5">
-          用手机 / iPad / Mac 浏览器扫描上方二维码，即可免装 App 直接连入当前主机（支持添加到手机主屏幕作为 PWA 应用）。<br/>
+          用手机 / iPad / Mac 浏览器扫描上方二维码，即可免装 App 直接连入当前主机（支持在手机浏览器菜单中「添加到桌面 / 主屏幕」获得独立应用图标）。<br/>
           数据与代码 100% 保留在本机，非本机连接必须经过加密令牌校验。
         </div>
         <div class="remote-url-box">
@@ -6048,6 +6223,8 @@ function wireEvents() {
 
   $("btn-toggle-left").onclick = () => {
     if (isMobileViewport()) {
+      $("app").classList.add("right-collapsed");
+      $("btn-toggle-right")?.classList.remove("active");
       const open = $("app").classList.toggle("mobile-drawer-open");
       $("mobile-sidebar-backdrop")?.classList.toggle("hidden", !open);
       return;
@@ -6057,15 +6234,29 @@ function wireEvents() {
     applyPaneWidths(false);
   };
   $("mobile-sidebar-backdrop")?.addEventListener("click", closeMobileDrawer);
+  $("btn-mobile-more")?.addEventListener("click", openMobileMoreSheet);
+  $("btn-close-right-mobile")?.addEventListener("click", closeMobileDrawer);
   $("btn-remote")?.addEventListener("click", () => openRemoteAccessModal(false));
   $("btn-worktree-toggle")?.addEventListener("click", toggleWorktreeMode);
   $("btn-wt-merge")?.addEventListener("click", mergeActiveWorktree);
   $("btn-wt-discard")?.addEventListener("click", discardActiveWorktree);
   $("btn-toggle-right").onclick = () => {
+    if (isMobileViewport()) {
+      $("app").classList.remove("mobile-drawer-open");
+      const collapsed = $("app").classList.toggle("right-collapsed");
+      $("btn-toggle-right").classList.toggle("active", !collapsed);
+      $("mobile-sidebar-backdrop")?.classList.toggle("hidden", collapsed);
+      return;
+    }
     const collapsed = $("app").classList.toggle("right-collapsed");
     $("btn-toggle-right").classList.toggle("active", !collapsed);
     applyPaneWidths(false);
   };
+
+  window.addEventListener("beforeinstallprompt", (e) => {
+    e.preventDefault();
+    state.deferredPwaPrompt = e;
+  });
 
   // Room history navigation & Quick Search
   $("btn-nav-back").onclick = () => {
@@ -6282,6 +6473,8 @@ function wireEvents() {
     $(elId).onchange = async (e) => {
       if (extraHook) extraHook();
       if (!state.activeRoomId) return;
+      if (state.activeRoom) state.activeRoom[field] = e.target.value;
+      renderMobileControlsSummary();
       await api(`/api/rooms/${state.activeRoomId}`, { method: "PATCH", body: JSON.stringify({ [field]: e.target.value, emit_divider: true }) });
     };
   };
