@@ -2,6 +2,19 @@
 
 记录「星屿 · Aether」从初始版本到当前版本的完整迭代历程。
 
+## v2.1.1 (2026-12-29)
+- **彻底修复跨设备在线更新后「退出不安装且不重启」的顽疾，并补齐 macOS / Linux 三端热更**：
+  - **Windows 端根治（告别 PowerShell 策略拦截与静默锁文件竞态）**：
+    - 弃用易受部分电脑组策略（GPO `Restricted`/`AllSigned`）拦截的 `apply_patch.ps1`，改用 100% 原生 `%SystemRoot%\System32\cmd.exe` + `robocopy`（失败自动回退 `xcopy`）独立监督脚本，配合 `CREATE_BREAKAWAY_FROM_JOB`、精确 PID 退出等待（6 秒兜底清理残留 WebView2 树）与完整诊断日志（`data/updates/last_update.log`）；
+    - 若安装于 `Program Files` 等只读受保护目录自动拉起 UAC 提权执行，绝不再静默失败；
+    - 同步为 Tier 3 完整安装包（`Aether-Setup-*.exe`）增加独立 `apply_setup.cmd` 监督脚本，确保旧版进程 100% 释放单实例互斥锁后再静默安装，并在安装结束后兜底保证自动拉起新版 `Aether.exe`；
+  - **macOS & Linux 端跨平台热更修复**：
+    - 修复此前 macOS / Linux 检查更新时误匹配 Windows `.exe` 以及 macOS `.app` 误拷贝到 `Contents/MacOS/_internal` 路径的问题：现已正确映射至 `Aether.app/Contents/Frameworks`（通过 `open -n Aether.app` 原生重拉），支持跨平台 500 KB 纯 Python/前端微补丁热更，大版本则准确拉取对应系统的 `.dmg` / `.tar.gz` 并在文件管理器打开而非直接杀掉当前应用。
+- **多主机通讯录补充返回按钮**：从「远程与手机随身连入」点击进入「🌐 多主机切换」后，底部新增 **「← 返回远程与手机连入」** 按钮，来回切换更顺手。
+- **修复安卓独立 App 更新时「签名冲突」与浏览器拒下同名安装包的问题**：
+  - 启用固定长期的 Android 发布签名密钥（托管于 GitHub Secrets，不入源码库），从 `v2.1.1` 起后续所有新版安卓 App 均可**直接无缝覆盖安装**，彻底告别签名冲突；
+  - 手机端下载 APK 文件名升级为带版本号的动态文件名（如 `Aether-Android-v2.1.1.apk`）并附带防缓存参数，彻底解决夸克 / 手机浏览器因旧安装包未删除而无法下载新包的问题。
+
 ## v2.1.0 (2026-12-29)
 - **全智能体工作过程「阶段性文字总结」实时可见且永久保留（Antigravity / Codex / Claude / Muse / DeepSeek / 豆包统一升级）**：
   - 彻底解决此前执行多步任务时阶段性进展小结被塞入折叠思考抽屉、或在调用工具/任务结束后消失隐藏的问题：

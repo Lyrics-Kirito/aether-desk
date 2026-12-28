@@ -176,6 +176,7 @@ $LatestObj = [ordered]@{
     hotpatch_url      = if ($BaseDl) { "$BaseDl/$HotPatchName" } else { $HotPatchName }
     hotpatch_sha256   = $HotHash
     hotpatch_size     = $HotSize
+    hotpatch_min_version = "2.0.0"
     core_fingerprint  = $CoreFingerprint
     published_at      = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
     notes             = if ($Notes) { $Notes } else { "星屿 · Aether v$Version 更新" }

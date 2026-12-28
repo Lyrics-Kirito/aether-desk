@@ -31,8 +31,16 @@ from urllib.parse import urlparse
 
 import httpx
 
-from .paths import get_app_dir, get_data_dir, is_frozen
-from .platform_compat import get_system_proxy_url, is_windows, open_path_default
+from .paths import get_app_dir, get_bundle_dir, get_data_dir, is_frozen
+from .platform_compat import (
+    get_arch_name,
+    get_os_name,
+    get_system_proxy_url,
+    is_macos,
+    is_windows,
+    open_path_default,
+    reveal_path,
+)
 from .store import Store
 from .version import (
     APP_VERSION,
@@ -128,10 +136,11 @@ def _read_fp_file(path: Path) -> str:
 
 
 def compute_local_deps_fingerprint() -> str:
-    """Stable SHA-256 fingerprint of frozen `_internal/` excluding `frontend/` & `app_code/`."""
+    """Stable SHA-256 fingerprint of frozen bundle dir (`_internal` on Win/Linux, `Frameworks` on macOS)
+    excluding `frontend/` & `app_code/`."""
     if not is_frozen():
         return ""
-    internal_dir = get_app_dir() / "_internal"
+    internal_dir = get_bundle_dir()
     cached = _read_fp_file(internal_dir / "deps_fingerprint.txt")
     if cached:
         return cached
@@ -156,19 +165,19 @@ def compute_local_deps_fingerprint() -> str:
 
 
 def compute_local_core_fingerprint() -> str:
-    """Stable SHA-256 fingerprint of `Aether.exe` + `_internal` deps (for ~100KB micro hot-patches)."""
+    """Stable SHA-256 fingerprint of executable + bundle deps (for ~500KB micro hot-patches)."""
     if not is_frozen():
         return ""
     app_dir = get_app_dir()
-    internal_dir = app_dir / "_internal"
-    # Micro hot-patch requires `_internal/app_code/backend` loader to exist in this build
+    internal_dir = get_bundle_dir()
+    # Micro hot-patch requires `app_code/backend` loader to exist in this build
     if not (internal_dir / "app_code" / "backend").is_dir():
         return ""
     cached = _read_fp_file(internal_dir / "core_fingerprint.txt")
     if cached:
         return cached
     deps_fp = compute_local_deps_fingerprint()
-    exe_path = app_dir / "Aether.exe"
+    exe_path = app_dir / ("Aether.exe" if is_windows() else "Aether")
     if not deps_fp or not exe_path.is_file():
         return ""
     h = hashlib.sha256()
@@ -177,6 +186,58 @@ def compute_local_core_fingerprint() -> str:
         for chunk in iter(lambda: fh.read(512 * 1024), b""):
             h.update(chunk)
     return h.hexdigest().lower()
+
+
+def _dir_is_writable(path: Path) -> bool:
+    try:
+        probe = path / f".aether_upd_probe_{os.getpid()}"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def _spawn_windows_cmd_detached(cmd_script: Path, *, elevate: bool = False) -> None:
+    """Launch a `.cmd` helper with zero PowerShell GPO dependency & full Job-object breakaway."""
+    sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    cmd_exe = str(Path(sys_root) / "System32" / "cmd.exe")
+    if not Path(cmd_exe).is_file():
+        cmd_exe = "cmd.exe"
+
+    if elevate:
+        import ctypes
+
+        params = f'/d /c ""{cmd_script}""'
+        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", cmd_exe, params, str(cmd_script.parent), 0)
+        if int(rc) <= 32:
+            raise RuntimeError("安装目录需要管理员权限，但 UAC 提权未获批准，已取消更新")
+        return
+
+    base_flags = (
+        getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    )
+    breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+    argv = [cmd_exe, "/d", "/c", str(cmd_script)]
+    try:
+        subprocess.Popen(
+            argv,
+            creationflags=base_flags | breakaway,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+    except OSError:
+        subprocess.Popen(
+            argv,
+            creationflags=base_flags,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
 
 
 class AutoUpdater:
@@ -373,10 +434,10 @@ class AutoUpdater:
             latest_ver = info["version"]
             newer = is_newer_version(latest_ver, APP_VERSION)
 
-            # 3-Tier smart package selection:
-            # Tier 1: ~100KB micro hot-patch (core_fingerprint matches)
-            # Tier 2: ~9MB app patch (deps_fingerprint matches)
-            # Tier 3: ~48.5MB full Inno Setup installer
+            # 3-Tier smart cross-platform package selection:
+            # - Windows: Tier 1 HotPatch (core_fp match) -> Tier 2 AppPatch (deps_fp match) -> Tier 3 Full .exe
+            # - macOS / Linux: Tier 1 OS-independent HotPatch (pure Python/frontend, when >= hotpatch_min_version)
+            #   -> Native macOS (.dmg/.zip) or Linux (.tar.gz) package (NEVER download Windows .exe on POSIX!)
             chosen_kind = "full"
             chosen_url = info.get("download_url", "")
             chosen_name = info.get("asset_name") or f"Aether-Setup-{latest_ver}.exe"
@@ -387,37 +448,70 @@ class AutoUpdater:
             local_deps_fp = compute_local_deps_fingerprint()
             remote_core_fp = (info.get("core_fingerprint") or "").strip().lower()
             remote_deps_fp = (info.get("deps_fingerprint") or "").strip().lower()
+            hotpatch_min_ver = str(info.get("hotpatch_min_version") or "2.0.0").strip()
+            has_app_code = is_frozen() and (get_bundle_dir() / "app_code" / "backend").is_dir()
 
-            if (
-                is_frozen()
-                and info.get("hotpatch_url")
-                and info.get("hotpatch_sha256")
-                and remote_core_fp
-                and local_core_fp
-                and remote_core_fp == local_core_fp
-            ):
-                chosen_kind = "hotpatch"
-                chosen_url = info["hotpatch_url"]
-                chosen_name = (
-                    info.get("hotpatch_filename") or f"Aether-HotPatch-{latest_ver}.zip"
-                )
-                chosen_sha = info["hotpatch_sha256"]
-                chosen_size = int(info.get("hotpatch_size") or 0)
-            elif (
-                is_frozen()
-                and info.get("patch_url")
-                and info.get("patch_sha256")
-                and remote_deps_fp
-                and local_deps_fp
-                and remote_deps_fp == local_deps_fp
-            ):
-                chosen_kind = "patch"
-                chosen_url = info["patch_url"]
-                chosen_name = (
-                    info.get("patch_filename") or f"Aether-Patch-{latest_ver}.zip"
-                )
-                chosen_sha = info["patch_sha256"]
-                chosen_size = int(info.get("patch_size") or 0)
+            if is_windows():
+                if (
+                    is_frozen()
+                    and info.get("hotpatch_url")
+                    and info.get("hotpatch_sha256")
+                    and remote_core_fp
+                    and local_core_fp
+                    and remote_core_fp == local_core_fp
+                ):
+                    chosen_kind = "hotpatch"
+                    chosen_url = info["hotpatch_url"]
+                    chosen_name = (
+                        info.get("hotpatch_filename") or f"Aether-HotPatch-{latest_ver}.zip"
+                    )
+                    chosen_sha = info["hotpatch_sha256"]
+                    chosen_size = int(info.get("hotpatch_size") or 0)
+                elif (
+                    is_frozen()
+                    and info.get("patch_url")
+                    and info.get("patch_sha256")
+                    and remote_deps_fp
+                    and local_deps_fp
+                    and remote_deps_fp == local_deps_fp
+                ):
+                    chosen_kind = "patch"
+                    chosen_url = info["patch_url"]
+                    chosen_name = (
+                        info.get("patch_filename") or f"Aether-Patch-{latest_ver}.zip"
+                    )
+                    chosen_sha = info["patch_sha256"]
+                    chosen_size = int(info.get("patch_size") or 0)
+            else:
+                # macOS / Linux: prefer OS-independent pure Python+frontend HotPatch whenever compatible
+                if (
+                    has_app_code
+                    and info.get("hotpatch_url")
+                    and info.get("hotpatch_sha256")
+                    and parse_semver(APP_VERSION) >= parse_semver(hotpatch_min_ver)
+                ):
+                    chosen_kind = "hotpatch"
+                    chosen_url = info["hotpatch_url"]
+                    chosen_name = (
+                        info.get("hotpatch_filename") or f"Aether-HotPatch-{latest_ver}.zip"
+                    )
+                    chosen_sha = info["hotpatch_sha256"]
+                    chosen_size = int(info.get("hotpatch_size") or 0)
+                else:
+                    # Fallback to native OS package URL on GitHub Releases (never download Windows .exe!)
+                    os_name = get_os_name()
+                    arch = "arm64" if get_arch_name() == "arm64" else "x86_64"
+                    native_name = (
+                        f"Aether-{latest_ver}-macos-{arch}.dmg"
+                        if os_name == "macos"
+                        else f"Aether-{latest_ver}-linux-{arch}.tar.gz"
+                    )
+                    base_dl = str(info.get("download_url") or "")
+                    if "/" in base_dl:
+                        chosen_url = base_dl.rsplit("/", 1)[0] + "/" + native_name
+                    chosen_name = native_name
+                    chosen_sha = ""
+                    chosen_size = 0
 
             existing_file = self.updates_dir / Path(chosen_name).name
             already_ready = False
@@ -658,6 +752,7 @@ class AutoUpdater:
             "hotpatch_filename": str(data.get("hotpatch_filename") or "").strip(),
             "hotpatch_size": int(data.get("hotpatch_size") or 0),
             "hotpatch_sha256": _clean_sha("hotpatch_sha256"),
+            "hotpatch_min_version": str(data.get("hotpatch_min_version") or "2.0.0").strip(),
             "core_fingerprint": _clean_sha("core_fingerprint"),
         }
 
@@ -1165,16 +1260,9 @@ class AutoUpdater:
         await self._emit()
 
         install_dir = get_app_dir()
-        # IMPORTANT: Never combine DETACHED_PROCESS with CREATE_NO_WINDOW on Windows —
-        # Win32 CreateProcess rejects/breaks console apps like powershell.exe when both are set!
-        ps_flags = (
-            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-        )
-        gui_flags = (
-            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-        )
+        bundle_dir = get_bundle_dir()
+        log_file = self.updates_dir / "last_update.log"
+        should_exit_app = False
 
         if pkg.suffix.lower() == ".zip" and is_frozen():
             staging = self.updates_dir / f"staging_{int(time.time())}"
@@ -1192,69 +1280,117 @@ class AutoUpdater:
             cur_pid = os.getpid()
             allow_multi = "1" if os.environ.get("AETHER_ALLOW_MULTI") == "1" else ""
             if is_windows():
-                helper_ps1 = self.updates_dir / "apply_patch.ps1"
-                helper_ps1.write_text(
-                    f"""$ErrorActionPreference = 'SilentlyContinue'
-$pidToWait = {cur_pid}
-for ($i = 0; $i -lt 50; $i++) {{
-  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{ break }}
-  Start-Sleep -Milliseconds 120
-}}
-Start-Sleep -Milliseconds 250
-$src = '{str(staging).replace("'", "''")}'
-$dst = '{str(install_dir).replace("'", "''")}'
-$pycache = Join-Path $dst '_internal\\app_code\\backend\\__pycache__'
-if (Test-Path $pycache) {{ Remove-Item $pycache -Recurse -Force }}
-# Use robocopy for atomic, retry-safe directory merge without nested folder bugs
-& robocopy.exe "$src" "$dst" /E /IS /IT /R:6 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
-$reg = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{{8E92D6F4-A7B1-4C5E-9A2B-1F4D8C7E2026}}_is1'
-if ((Test-Path $reg) -and ('{allow_multi}' -ne '1')) {{
-  Set-ItemProperty -Path $reg -Name 'DisplayVersion' -Value '{new_ver}'
-}}
-if ('{allow_multi}' -eq '1') {{
-  $env:AETHER_ALLOW_MULTI = '1'
-}}
-Start-Process -FilePath (Join-Path $dst 'Aether.exe') -WorkingDirectory $dst
-Start-Sleep -Seconds 1
-Remove-Item -Path $src -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item -Path '{str(pkg).replace("'", "''")}' -Force -ErrorAction SilentlyContinue
-Remove-Item -Path $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
-""",
-                    encoding="utf-8-sig",
-                )
-                subprocess.Popen(
-                    [
-                        "powershell.exe",
-                        "-NoProfile",
-                        "-WindowStyle",
-                        "Hidden",
-                        "-ExecutionPolicy",
-                        "Bypass",
-                        "-File",
-                        str(helper_ps1),
-                    ],
-                    creationflags=ps_flags,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    close_fds=True,
-                )
+                # Use native cmd.exe + robocopy/xcopy (ZERO PowerShell ExecutionPolicy/GPO failure risk!)
+                need_elevate = not _dir_is_writable(install_dir)
+                helper_cmd = self.updates_dir / "apply_patch.cmd"
+                sys_bin = str(Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32")
+                reg_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E92D6F4-A7B1-4C5E-9A2B-1F4D8C7E2026}_is1"
+                cmd_lines = [
+                    "@echo off",
+                    "setlocal EnableExtensions",
+                    "chcp 65001 >nul 2>&1",
+                    f'set "LOG={log_file}"',
+                    f'set "PID={cur_pid}"',
+                    f'set "SRC={staging}"',
+                    f'set "DST={install_dir}"',
+                    f'set "PKG={pkg}"',
+                    f'set "SYS={sys_bin}"',
+                    'echo [%DATE% %TIME%] === Aether Zip Patch Start (PID=%PID%) === > "%LOG%"',
+                    # Wait robustly until parent Aether.exe genuinely exits (1s per tick; force-kill tree at 6s)
+                    "set WAIT_N=0",
+                    ":wait_loop",
+                    '"%SYS%\\tasklist.exe" /NH /FI "PID eq %PID%" 2>nul | "%SYS%\\findstr.exe" /R "\\<%PID%\\>" >nul',
+                    "if errorlevel 1 goto pid_gone",
+                    "set /a WAIT_N+=1",
+                    "if %WAIT_N% LSS 6 goto wait_sleep",
+                    'echo [%DATE% %TIME%] Forcing lingering process tree exit >> "%LOG%"',
+                    '"%SYS%\\taskkill.exe" /F /PID %PID% /T >> "%LOG%" 2>&1',
+                    "goto pid_gone",
+                    ":wait_sleep",
+                    '"%SYS%\\ping.exe" -n 2 127.0.0.1 >nul 2>&1',
+                    "goto wait_loop",
+                    ":pid_gone",
+                    # Extra 1s grace period for kernel mutex & WebView2 child handles to release cleanly
+                    '"%SYS%\\ping.exe" -n 2 127.0.0.1 >nul 2>&1',
+                    'if exist "%DST%\\_internal\\app_code\\backend\\__pycache__" rmdir /S /Q "%DST%\\_internal\\app_code\\backend\\__pycache__" >> "%LOG%" 2>&1',
+                    'echo [%DATE% %TIME%] Copying patch from "%SRC%" to "%DST%" >> "%LOG%"',
+                    '"%SYS%\\robocopy.exe" "%SRC%" "%DST%" /E /IS /IT /R:10 /W:1 /NFL /NDL /NJH /NJS /NP >> "%LOG%" 2>&1',
+                    "set RC=%ERRORLEVEL%",
+                    'echo [%DATE% %TIME%] robocopy exit=%RC% >> "%LOG%"',
+                    "if %RC% LSS 8 goto copy_ok",
+                    'echo [%DATE% %TIME%] robocopy failed, falling back to xcopy >> "%LOG%"',
+                    '"%SYS%\\xcopy.exe" "%SRC%\\*" "%DST%\\" /E /Y /I /H /R >> "%LOG%" 2>&1',
+                    "set RC=%ERRORLEVEL%",
+                    'echo [%DATE% %TIME%] xcopy exit=%RC% >> "%LOG%"',
+                    "if %RC% NEQ 0 goto relaunch_only",
+                    ":copy_ok",
+                    f'if not "{allow_multi}"=="1" "%SYS%\\reg.exe" add "{reg_key}" /v DisplayVersion /t REG_SZ /d "{new_ver}" /f >> "%LOG%" 2>&1',
+                    f'if "{allow_multi}"=="1" set "AETHER_ALLOW_MULTI=1"',
+                    'echo [%DATE% %TIME%] Patch applied OK, relaunching "%DST%\\Aether.exe" >> "%LOG%"',
+                    'start "" /D "%DST%" "%DST%\\Aether.exe"',
+                    '"%SYS%\\ping.exe" -n 2 127.0.0.1 >nul 2>&1',
+                    'rmdir /S /Q "%SRC%" >nul 2>&1',
+                    'del /F /Q "%PKG%" >nul 2>&1',
+                    'del /F /Q "%~f0" >nul 2>&1',
+                    "exit /b 0",
+                    ":relaunch_only",
+                    f'if "{allow_multi}"=="1" set "AETHER_ALLOW_MULTI=1"',
+                    'echo [%DATE% %TIME%] Patch copy FAILED (RC=%RC%), preserving staging & relaunching existing app >> "%LOG%"',
+                    'start "" /D "%DST%" "%DST%\\Aether.exe"',
+                    'del /F /Q "%~f0" >nul 2>&1',
+                    "exit /b %RC%",
+                ]
+                helper_cmd.write_text("\r\n".join(cmd_lines) + "\r\n", encoding="utf-8")
+                _spawn_windows_cmd_detached(helper_cmd, elevate=need_elevate)
+                should_exit_app = True
             else:
+                # macOS (.app/Contents/Frameworks) & Linux (<app_dir>/_internal)
                 helper_sh = self.updates_dir / "apply_patch.sh"
                 exe_relaunch = str(Path(sys.executable).resolve())
+                # Detect macOS .app bundle root if running inside Aether.app
+                mac_app_bundle = ""
+                if is_macos():
+                    for parent in Path(exe_relaunch).parents:
+                        if parent.suffix == ".app":
+                            mac_app_bundle = str(parent)
+                            break
+                relaunch_cmd = (
+                    f'open -n "{mac_app_bundle}"'
+                    if mac_app_bundle
+                    else f'nohup "{exe_relaunch}" >/dev/null 2>&1 &'
+                )
+                src_fe = staging / "_internal" / "frontend"
+                src_be = staging / "_internal" / "app_code" / "backend"
+                # Copy directly into bundle_dir (works identically on macOS Frameworks/ AND Linux _internal/!)
                 helper_sh.write_text(
                     f"""#!/bin/sh
+LOG="{log_file}"
 PID={cur_pid}
-for i in $(seq 1 50); do
+echo "[$(date)] === Aether POSIX Patch Start (PID=$PID) ===" > "$LOG"
+i=0
+while [ "$i" -lt 30 ]; do
   kill -0 "$PID" 2>/dev/null || break
-  sleep 0.12
+  sleep 1
+  i=$((i + 1))
 done
-sleep 0.25
-rm -rf "{install_dir}/_internal/app_code/backend/__pycache__"
-cp -Rf "{staging}/." "{install_dir}/"
-nohup "{exe_relaunch}" >/dev/null 2>&1 &
 sleep 1
-rm -rf "{staging}" "{pkg}" "$0"
+rm -rf "{bundle_dir}/app_code/backend/__pycache__"
+OK=1
+if [ -d "{src_fe}" ]; then
+  mkdir -p "{bundle_dir}/frontend"
+  cp -Rf "{src_fe}/." "{bundle_dir}/frontend/" >> "$LOG" 2>&1 || OK=0
+fi
+if [ -d "{src_be}" ]; then
+  mkdir -p "{bundle_dir}/app_code/backend"
+  cp -Rf "{src_be}/." "{bundle_dir}/app_code/backend/" >> "$LOG" 2>&1 || OK=0
+fi
+echo "[$(date)] Copy OK=$OK, relaunching..." >> "$LOG"
+{relaunch_cmd}
+if [ "$OK" = "1" ]; then
+  sleep 1
+  rm -rf "{staging}" "{pkg}"
+fi
+rm -f "$0"
 """,
                     encoding="utf-8",
                 )
@@ -1270,20 +1406,60 @@ rm -rf "{staging}" "{pkg}" "$0"
                     stderr=subprocess.DEVNULL,
                     close_fds=True,
                 )
-        elif is_frozen() and is_windows():
-            cmd = [
-                str(pkg),
-                "/VERYSILENT",
-                "/NORESTART",
-                "/SUPPRESSMSGBOXES",
-                f"/DIR={install_dir}",
-                "/AETHER_AUTOUPDATE=1",
+                should_exit_app = True
+        elif is_frozen() and is_windows() and pkg.suffix.lower() == ".exe":
+            # Wrap Tier 3 Inno Setup silent upgrade inside a detached .cmd supervisor so:
+            # 1) Old Aether.exe exits 100% cleanly BEFORE Setup starts (zero file/mutex lock race!)
+            # 2) Guarantees Aether.exe relaunches right after Setup completes!
+            cur_pid = os.getpid()
+            helper_setup = self.updates_dir / "apply_setup.cmd"
+            sys_bin = str(Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32")
+            cmd_lines = [
+                "@echo off",
+                "setlocal EnableExtensions",
+                "chcp 65001 >nul 2>&1",
+                f'set "LOG={log_file}"',
+                f'set "PID={cur_pid}"',
+                f'set "PKG={pkg}"',
+                f'set "DST={install_dir}"',
+                f'set "SYS={sys_bin}"',
+                'echo [%DATE% %TIME%] === Aether Full Setup Update Start (PID=%PID%) === > "%LOG%"',
+                "set WAIT_N=0",
+                ":wait_loop",
+                '"%SYS%\\tasklist.exe" /NH /FI "PID eq %PID%" 2>nul | "%SYS%\\findstr.exe" /R "\\<%PID%\\>" >nul',
+                "if errorlevel 1 goto pid_gone",
+                "set /a WAIT_N+=1",
+                "if %WAIT_N% LSS 6 goto wait_sleep",
+                '"%SYS%\\taskkill.exe" /F /PID %PID% /T >> "%LOG%" 2>&1',
+                "goto pid_gone",
+                ":wait_sleep",
+                '"%SYS%\\ping.exe" -n 2 127.0.0.1 >nul 2>&1',
+                "goto wait_loop",
+                ":pid_gone",
+                '"%SYS%\\ping.exe" -n 2 127.0.0.1 >nul 2>&1',
+                'echo [%DATE% %TIME%] Running Inno Setup silently >> "%LOG%"',
+                '"%PKG%" /VERYSILENT /NORESTART /SUPPRESSMSGBOXES /DIR="%DST%" /AETHER_AUTOUPDATE=1',
+                "set SRC_RC=%ERRORLEVEL%",
+                'echo [%DATE% %TIME%] Inno Setup exit=%SRC_RC% >> "%LOG%"',
+                '"%SYS%\\ping.exe" -n 2 127.0.0.1 >nul 2>&1',
+                # Safety net: if Setup did not relaunch Aether.exe (or failed), ensure app restarts cleanly!
+                '"%SYS%\\tasklist.exe" /NH /FI "IMAGENAME eq Aether.exe" 2>nul | "%SYS%\\findstr.exe" /I "Aether.exe" >nul',
+                'if errorlevel 1 start "" /D "%DST%" "%DST%\\Aether.exe"',
+                'del /F /Q "%~f0" >nul 2>&1',
             ]
-            subprocess.Popen(cmd, creationflags=gui_flags, close_fds=True)
+            helper_setup.write_text("\r\n".join(cmd_lines) + "\r\n", encoding="utf-8")
+            _spawn_windows_cmd_detached(helper_setup, elevate=False)
+            should_exit_app = True
         else:
-            open_path_default(str(pkg))
+            # Source mode or macOS .dmg / Linux .tar.gz full installer: open/reveal without abruptly killing app
+            if pkg.suffix.lower() in (".dmg", ".pkg"):
+                open_path_default(str(pkg))
+            else:
+                reveal_path(str(pkg))
+            self._state.update({"status": "ready", "error": ""})
+            await self._emit()
 
-        if is_frozen():
+        if should_exit_app:
             loop = asyncio.get_running_loop()
 
             def _exit_soon() -> None:
@@ -1294,6 +1470,6 @@ rm -rf "{staging}" "{pkg}" "$0"
                         pass
                 os._exit(0)
 
-            loop.call_later(0.5, _exit_soon)
+            loop.call_later(0.45, _exit_soon)
 
-        return {"ok": True, "restarting": is_frozen(), "installer": str(pkg)}
+        return {"ok": True, "restarting": should_exit_app, "installer": str(pkg)}

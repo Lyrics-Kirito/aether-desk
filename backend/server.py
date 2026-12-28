@@ -1492,11 +1492,15 @@ def api_remote_download_android() -> FileResponse:
     apk_path = FRONTEND_DIR / "Aether-Android.apk"
     if not apk_path.is_file():
         raise HTTPException(404, "当前版本未内嵌安卓客户端安装包，请更新至最新版或从 GitHub Releases 下载")
+    ver_name = f"Aether-Android-v{APP_VERSION}.apk"
     return FileResponse(
         path=str(apk_path),
         media_type="application/vnd.android.package-archive",
-        filename="Aether-Android.apk",
-        headers={"Cache-Control": "no-store"},
+        filename=ver_name,
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+        },
     )
 
 

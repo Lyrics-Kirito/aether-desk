@@ -5492,6 +5492,10 @@ function renderMobileAppBanner() {
   const isAndroid = /Android/i.test(ua);
   const apkReady = Boolean(state.remoteStatus?.android_apk_available);
 
+  const verTag = escapeHtml(state.platform?.version || "latest");
+  const apkUrl = `/api/remote/download/android?v=${encodeURIComponent(verTag)}&t=${Date.now()}`;
+  const apkFile = `Aether-Android-v${verTag}.apk`;
+
   if (isAndroid && apkReady) {
     el.classList.remove("hidden");
     el.innerHTML = `
@@ -5500,7 +5504,7 @@ function renderMobileAppBanner() {
         <span class="mobile-app-banner-txt">星屿安卓独立 App · 全屏免浏览器</span>
       </div>
       <div class="mobile-app-banner-acts">
-        <a class="mini-btn" href="/api/remote/download/android" download="Aether-Android.apk" style="text-decoration:none;display:inline-flex;align-items:center">下载安装</a>
+        <a class="mini-btn" href="${apkUrl}" download="${apkFile}" style="text-decoration:none;display:inline-flex;align-items:center">下载安装</a>
         <a class="mini-btn ghost" id="btn-banner-open-app" href="${escapeHtml(getAndroidDeepLinkUrl())}" style="text-decoration:none;display:inline-flex;align-items:center">打开 App</a>
         <button type="button" class="mobile-app-banner-close" id="btn-banner-close" title="暂不提示">×</button>
       </div>
@@ -5554,8 +5558,8 @@ function openAddToHomeScreenGuide() {
           像 ChatGPT / Gemini 手机 App 一样独立全屏运行，彻底告别浏览器地址栏与底部广告栏，且界面自动随电脑端热更！
         </div>
         ${apkReady
-          ? `<a href="/api/remote/download/android" download="Aether-Android.apk" class="mini-btn" style="width:100%;height:40px;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;font-size:13.5px">⬇️ 第 1 步：下载并安装「星屿」安卓 App</a>`
-          : `<div class="muted-text">当前电脑尚未内置 APK，请将电脑端星屿更新至 v2.0.2+</div>`}
+          ? `<a href="/api/remote/download/android?v=${encodeURIComponent(state.platform?.version || "latest")}&t=${Date.now()}" download="Aether-Android-v${escapeHtml(state.platform?.version || "latest")}.apk" class="mini-btn" style="width:100%;height:40px;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;font-size:13.5px">⬇️ 第 1 步：下载并安装「星屿」安卓 App (v${escapeHtml(state.platform?.version || "latest")})</a>`
+          : `<div class="muted-text">当前电脑尚未内置 APK，请将电脑端星屿更新至最新版</div>`}
         <a href="${escapeHtml(deepLink)}" id="btn-guide-open-native" class="mini-btn ghost" style="width:100%;height:38px;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;font-size:13px">🚀 第 2 步：已装好，一键唤起星屿 App 自动绑定</a>
         <button type="button" id="btn-guide-copy-pair" class="mini-btn ghost" style="width:100%;height:34px;font-size:12px">📋 复制配对链接（打开 App 时会自动识别剪贴板）</button>
       </div>
@@ -6354,7 +6358,7 @@ async function openRemoteAccessModal(silentRefresh = false) {
       showToast("已复制带加密令牌的配对链接");
     };
   }
-  $("btn-remote-hosts")?.addEventListener("click", () => openMultiHostModal());
+  $("btn-remote-hosts")?.addEventListener("click", () => openMultiHostModal(true));
 }
 
 // ---------- v2.1.0: Task Inbox, Checkpoints, aether.yaml, Git/PR/CI Loop, /Slash Skills & Multi-Host ----------
@@ -6770,7 +6774,7 @@ async function openSkillsManagerModal() {
   });
 }
 
-async function openMultiHostModal() {
+async function openMultiHostModal(fromRemote = false) {
   const res = await api("/api/hosts").catch(() => ({ hosts: [] }));
   const hosts = res.hosts || [];
   const listHtml = hosts.length
@@ -6799,7 +6803,9 @@ async function openMultiHostModal() {
         <button type="button" id="btn-host-add" class="mini-btn">保存主机</button>
       </div>
     </div>
+    ${fromRemote ? `<div class="modal-footer" style="justify-content:flex-start"><button type="button" id="btn-host-back-remote" class="mini-btn ghost">← 返回远程与手机连入</button></div>` : ""}
   `);
+  $("btn-host-back-remote")?.addEventListener("click", () => openRemoteAccessModal(true));
   document.querySelectorAll("[data-probe-host]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const hid = btn.dataset.probeHost;
@@ -6834,7 +6840,7 @@ async function openMultiHostModal() {
   document.querySelectorAll("[data-del-host]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       await api(`/api/hosts/${encodeURIComponent(btn.dataset.delHost)}`, { method: "DELETE" });
-      openMultiHostModal();
+      openMultiHostModal(fromRemote);
     });
   });
   $("btn-host-add")?.addEventListener("click", async () => {
@@ -6846,7 +6852,7 @@ async function openMultiHostModal() {
         body: JSON.stringify({ name: $("host-name").value, url: $("host-url").value }),
       });
       showToast("✅ 主机已加入通讯录");
-      openMultiHostModal();
+      openMultiHostModal(fromRemote);
     } catch (err) {
       showToast(err.message || "保存失败");
     } finally {
