@@ -327,6 +327,16 @@ class Coordinator:
         t = self._engine_tasks.get(room_id, {}).get(engine)
         return bool(t and not t.done())
 
+    def is_engine_busy_anywhere(self, engine: str) -> bool:
+        for room_tasks in self._engine_tasks.values():
+            t = room_tasks.get(engine)
+            if t and not t.done():
+                return True
+        for active_set in self._active_engines.values():
+            if engine in active_set:
+                return True
+        return False
+
     async def _broadcast_busy_state(self, room_id: str) -> None:
         await self.broadcast(
             {

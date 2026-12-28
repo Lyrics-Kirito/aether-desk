@@ -50,10 +50,10 @@ _LHR_RE = re.compile(r"https://[a-z0-9.-]+\.lhr\.life", re.I)
 _SERVEO_RE = re.compile(r"https://[a-z0-9.-]+\.(?:serveo\.net|serveousercontent\.com)", re.I)
 
 PROVIDER_LABELS = {
-    "auto": "智能自动多线路（推荐）",
-    "localhost_run": "localhost.run（免下载 · 国内 5G 直连）",
+    "auto": "智能自动多线路（优先 Serveo 高速直连）",
+    "serveo": "Serveo（免下载 · 国内 4G/5G 极速直连）",
     "cloudflare": "Cloudflare Quick Tunnel",
-    "serveo": "Serveo（免下载备用）",
+    "localhost_run": "localhost.run（备用）",
 }
 
 
@@ -590,7 +590,7 @@ class PublicTunnelManager:
             self._preferred_provider = req_provider
 
         plan = (
-            ["localhost_run", "cloudflare", "serveo"]
+            ["serveo", "cloudflare", "localhost_run"]
             if req_provider == "auto"
             else [req_provider]
         )

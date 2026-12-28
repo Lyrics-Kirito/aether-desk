@@ -6,6 +6,7 @@ import asyncio
 import gzip
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -135,7 +136,6 @@ class PureGZipMiddleware:
 
 
 app = FastAPI(title="Dual-Agent Desktop Workspace")
-app.add_middleware(PureGZipMiddleware, minimum_size=500, compresslevel=6)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -225,15 +225,58 @@ _REMOTE_PAIR_HTML = """<!doctype html>
 </html>"""
 
 
-def _render_index_html(boot_sid: str = "") -> str:
+def _build_inline_bootstrap() -> dict[str, Any]:
+    """Build an instant, zero-I/O-blocking initial state snapshot embedded right into index.html
+    so mobile/remote clients open with the EXACT live desktop state in 0 extra API round-trips."""
+    rooms = store.list_rooms()
+    active_room = rooms[0] if rooms else None
+    active_room_id = active_room["id"] if active_room else ""
+    all_msgs = store.list_messages(active_room_id, limit=250) if active_room_id else []
+    active_messages = all_msgs[-50:]
+    ws_dir = active_room.get("workspace_dir", "") if active_room else ""
+    cached_engines = _get_cached_engines_snapshot()
+    return {
+        "platform": {
+            "os": get_os_name(),
+            "arch": get_arch_name(),
+            "platform_tag": get_platform_tag(),
+            "supports_wsl": is_windows(),
+            "version": APP_VERSION,
+        },
+        "rooms": rooms,
+        "active_room_id": active_room_id,
+        "active_room": active_room,
+        "active_messages": active_messages,
+        "active_busy_engines": coordinator.get_room_busy(active_room_id) if active_room_id else [],
+        "active_queued_engines": coordinator.get_room_queued(active_room_id) if active_room_id else {},
+        "active_queue_items": coordinator.get_room_queue_items(active_room_id) if active_room_id else [],
+        "engines": cached_engines,
+        "remote_status": remote_access.get_status(include_qr=False),
+        "inbox": inbox_mgr.list_inbox(),
+        "skills": skills_mgr.list_skills(ws_dir),
+    }
+
+
+def _render_index_html(boot_sid: str = "", *, include_bootstrap: bool = True) -> str:
     html = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
     html = html.replace("/static/styles.css", f"/static/styles.css?v={APP_VERSION}")
     html = html.replace("/static/app.js", f"/static/app.js?v={APP_VERSION}")
     html = html.replace("/static/favicon.svg", f"/static/favicon.svg?v={APP_VERSION}")
     html = html.replace("/static/icon-192.png", f"/static/icon-192.png?v={APP_VERSION}")
+    scripts: list[str] = []
     if boot_sid:
         safe_sid = json.dumps(boot_sid)
-        inject = f"<script>window.__AETHER_BOOT_SID={safe_sid};try{{localStorage.setItem('aether_remote_sid',{safe_sid});}}catch(e){{}}</script></head>"
+        scripts.append(
+            f"window.__AETHER_BOOT_SID={safe_sid};try{{localStorage.setItem('aether_remote_sid',{safe_sid});}}catch(e){{}}"
+        )
+    if include_bootstrap:
+        try:
+            boot_json = json.dumps(_build_inline_bootstrap(), ensure_ascii=False).replace("</", "<\\/")
+            scripts.append(f"window.__AETHER_BOOTSTRAP={boot_json};")
+        except Exception:
+            pass
+    if scripts:
+        inject = f"<script>{''.join(scripts)}</script></head>"
         html = html.replace("</head>", inject, 1)
     return html
 
@@ -382,6 +425,8 @@ class ConnectionHub:
         return len(targets)
 
     async def broadcast(self, event: dict[str, Any]) -> None:
+        if event.get("type") in ("engine_auth_updated", "account_switched"):
+            _invalidate_engines_status_cache()
         raw = json.dumps(event, ensure_ascii=False)
         async with self._lock:
             targets = list(self._sockets)
@@ -422,7 +467,37 @@ coordinator = Coordinator(
     checkpoint_mgr=checkpoint_mgr,
     inbox_mgr=inbox_mgr,
 )
+account_pool.set_engine_busy_checker(coordinator.is_engine_busy_anywhere)
 updater = AutoUpdater(store, hub.broadcast)
+
+_engines_status_cache: dict[str, Any] | None = None
+_engines_status_cache_ts: float = 0.0
+_ENGINES_CACHE_TTL = 90.0
+
+
+def _invalidate_engines_status_cache() -> None:
+    global _engines_status_cache, _engines_status_cache_ts
+    _engines_status_cache = None
+    _engines_status_cache_ts = 0.0
+
+
+def _get_cached_engines_snapshot() -> dict[str, Any] | None:
+    if _engines_status_cache is None:
+        return None
+    if (time.monotonic() - _engines_status_cache_ts) > _ENGINES_CACHE_TTL:
+        return None
+    snap = dict(_engines_status_cache)
+    snap["account_pools"] = account_pool.get_all_pools_view()
+    snap["cli_installers"] = cli_installer.get_all_states()
+    snap["pending_approvals"] = coordinator.list_pending_approvals()
+    return snap
+
+
+async def _warm_engines_status_cache() -> None:
+    try:
+        await engines_status(refresh=False)
+    except Exception:
+        pass
 
 
 async def _before_cli_replace(engine: str) -> None:
@@ -531,6 +606,7 @@ async def _warmup_agy() -> None:
                 await hub.broadcast({"type": "engine_auth_updated", "engine": "antigravity", "force": False})
             except Exception:
                 pass
+        await _warm_engines_status_cache()
 
 
 async def _warmup_rest() -> None:
@@ -543,6 +619,7 @@ async def _warmup_rest() -> None:
         *(account_pool.refresh_all_profiles(eng) for eng in other_engines),
         return_exceptions=True,
     )
+    await _warm_engines_status_cache()
 
 
 def _trigger_bg_pool_refresh() -> asyncio.Task[None]:
@@ -615,6 +692,12 @@ async def ws_endpoint(ws: WebSocket) -> None:
 
 @app.get("/api/engines/status")
 async def engines_status(refresh: bool = False) -> dict[str, Any]:
+    global _engines_status_cache, _engines_status_cache_ts
+    if not refresh:
+        cached = _get_cached_engines_snapshot()
+        if cached is not None and not (cached.get("antigravity") or {}).get("starting"):
+            return cached
+
     async def _get_agy() -> dict[str, Any]:
         # During cold startup (especially WSL 2 cold boot), wait briefly so warm starts resolve in 1 shot,
         # and if WSL 2 is still waking up, report `starting: True` so the UI keeps pulsing `…` instead of flashing `离线`!
@@ -652,7 +735,7 @@ async def engines_status(refresh: bool = False) -> dict[str, Any]:
             await asyncio.wait_for(asyncio.shield(pool_task), timeout=4.0)
         except Exception:
             pass
-    return {
+    payload = {
         "codex": c_stat,
         "antigravity": a_stat,
         **extras,
@@ -660,6 +743,10 @@ async def engines_status(refresh: bool = False) -> dict[str, Any]:
         "cli_installers": cli_installer.get_all_states(),
         "pending_approvals": coordinator.list_pending_approvals(),
     }
+    if not (a_stat or {}).get("starting"):
+        _engines_status_cache = dict(payload)
+        _engines_status_cache_ts = time.monotonic()
+    return payload
 
 
 class CodexAuthRequest(BaseModel):
@@ -2315,3 +2402,8 @@ def serve_index() -> HTMLResponse:
             "Pragma": "no-cache",
         },
     )
+
+
+# Register PureGZipMiddleware LAST so in Starlette's LIFO stack it runs OUTERMOST,
+# compressing 100% of responses including `/?pair=`, `/`, `/static/*`, and `/api/*`!
+app.add_middleware(PureGZipMiddleware, minimum_size=500, compresslevel=6)

@@ -127,10 +127,27 @@ class AccountPoolManager:
         self._bg_refresh_ts: dict[str, float] = {}
         self._last_switch_info: dict[str, dict[str, Any]] = {}
         self._login_watchers: dict[str, asyncio.Task[None]] = {}
+        self._is_engine_busy: Callable[[str], bool] | None = None
+        self._on_auto_switch_cb: Callable[[str, dict[str, Any]], Any] | None = None
         self._state: dict[str, dict[str, Any]] = self._load_state()
         # Apply persisted active profiles to all adapters right away before startup warmup
         for eng in SUPPORTED_ENGINES:
             self._sync_adapter_profile_config(eng)
+
+    def set_engine_busy_checker(self, fn: Callable[[str], bool] | None) -> None:
+        self._is_engine_busy = fn
+
+    def set_auto_switch_callback(self, cb: Callable[[str, dict[str, Any]], Any] | None) -> None:
+        self._on_auto_switch_cb = cb
+
+    def _is_busy(self, engine: str) -> bool:
+        fn = self._is_engine_busy
+        if fn is None:
+            return False
+        try:
+            return bool(fn(engine))
+        except Exception:
+            return False
 
     # ---------- Persistence & Profile Paths ----------
 
@@ -619,6 +636,11 @@ class AccountPoolManager:
             st["api_balance_threshold"] = round(max(0.0, min(10000.0, float(api_balance_threshold))), 2)
         self._save_state()
         await self._broadcast_pool(engine)
+        if st.get("auto_switch", True):
+            try:
+                await self.reconcile_auto_switch(engine)
+            except Exception:
+                pass
         return self.get_pool_view(engine)
 
     async def set_primary_profile(self, engine: str, profile_id: str) -> dict[str, Any]:
@@ -633,6 +655,11 @@ class AccountPoolManager:
         st["profiles"] = [p] + [x for x in st["profiles"] if x["id"] != profile_id]
         self._save_state()
         await self._broadcast_pool(engine)
+        if st.get("auto_switch", True):
+            try:
+                await self.reconcile_auto_switch(engine)
+            except Exception:
+                pass
         return self.get_pool_view(engine)
 
     async def add_profile(self, engine: str, label: str = "") -> dict[str, Any]:
@@ -1536,6 +1563,10 @@ class AccountPoolManager:
         )
         self._save_state()
         await self._broadcast_pool(engine)
+        try:
+            await self.reconcile_auto_switch(engine)
+        except Exception:
+            pass
         return self.get_pool_view(engine)
 
     # ---------- Official Login / Logout per Profile ----------
@@ -2503,6 +2534,7 @@ class AccountPoolManager:
                 )
                 self._save_state()
                 await self._broadcast_pool(engine)
+                await self.reconcile_auto_switch(engine)
             except Exception:
                 pass
 
@@ -2655,12 +2687,101 @@ class AccountPoolManager:
             "to_summary": best_h["summary"],
         }
 
+    async def reconcile_auto_switch(self, engine: str, model_id: str = "") -> dict[str, Any] | None:
+        """Proactively switch accounts whenever the engine is IDLE and either:
+        1) active account breached 5h / weekly / API balance threshold (e.g. 2% <= 10%), OR
+        2) currently on a backup while the designated ★ Primary account is healthy with score >= active.
+        Never interrupts an active in-flight turn."""
+        if engine not in SUPPORTED_ENGINES:
+            return None
+        st = self._state[engine]
+        if not st.get("auto_switch", True) or len(st["profiles"]) < 2:
+            return None
+        if self._is_busy(engine):
+            return None
+
+        active_id = st["active_id"]
+        primary_id = st.get("primary_id") or "default"
+        active = self._find_profile(engine, active_id)
+        if not active:
+            return None
+        now = time.time()
+        if float(active.get("last_checked_at") or 0.0) <= 0.0 and float(active.get("cooldown_until") or 0.0) <= now:
+            return None
+
+        active_h = self._evaluate_profile_health(engine, active, model_id, strict_thresholds=True)
+        sw_result: dict[str, Any] | None = None
+
+        if not active_h["healthy"]:
+            active_em = str(active.get("last_email") or "").strip().lower()
+            best, best_h = await self._pick_best_backup(
+                engine,
+                model_id,
+                exclude_ids={active_id},
+                exclude_emails={active_em} if active_em else None,
+                strict_thresholds=True,
+            )
+            if best and best_h and not self._is_busy(engine):
+                from_label = active["label"]
+                res = await self.switch_profile(engine, best["id"], reason="threshold")
+                sw_result = {
+                    "switched": True,
+                    "reason": "threshold",
+                    "detail": active_h["breach_reason"],
+                    "from_id": active_id,
+                    "from_label": from_label,
+                    "from_pct": active_h["effective_pct"],
+                    "to_id": best["id"],
+                    "to_label": best["label"],
+                    "to_pct": best_h["effective_pct"] if best_h["effective_pct"] is not None else res.get("to_min_pct"),
+                    "to_summary": best_h["summary"],
+                }
+        elif active_id != primary_id:
+            prim = self._find_profile(engine, primary_id)
+            if prim and float(prim.get("last_checked_at") or 0.0) > 0.0 and float(prim.get("cooldown_until") or 0.0) <= now:
+                prim_h = self._evaluate_profile_health(engine, prim, model_id, strict_thresholds=True)
+                if prim_h["healthy"] and prim_h["score"] >= active_h["score"] and not self._is_busy(engine):
+                    from_label = active["label"]
+                    res = await self.switch_profile(engine, prim["id"], reason="primary_prefer")
+                    sw_result = {
+                        "switched": True,
+                        "reason": "primary_prefer",
+                        "detail": f"主账号额度充足（{prim_h['summary']} ≥ 当前辅号 {active_h['summary']}）",
+                        "from_id": active_id,
+                        "from_label": from_label,
+                        "from_pct": active_h["effective_pct"],
+                        "to_id": prim["id"],
+                        "to_label": prim["label"],
+                        "to_pct": prim_h["effective_pct"] if prim_h["effective_pct"] is not None else res.get("to_min_pct"),
+                        "to_summary": prim_h["summary"],
+                    }
+
+        if sw_result and sw_result.get("switched"):
+            # Clear saved engine session IDs across all rooms so the next turn hands off full context cleanly
+            try:
+                for rm in self.store.list_rooms():
+                    if engine == "antigravity" and rm.get("agy_session_id"):
+                        self.store.update_room(rm["id"], agy_session_id=None, agy_last_seen_seq=0)
+                    elif engine == "codex" and rm.get("codex_thread_id"):
+                        self.store.update_room(rm["id"], codex_thread_id=None, codex_last_seen_seq=0)
+            except Exception:
+                pass
+            cb = self._on_auto_switch_cb
+            if cb is not None:
+                try:
+                    maybe_coro = cb(engine, sw_result)
+                    if asyncio.iscoroutine(maybe_coro):
+                        await maybe_coro
+                except Exception:
+                    pass
+        return sw_result
+
     def schedule_post_turn_refresh(self, engine: str) -> None:
-        """Quietly refresh active account (and primary when on backup) after a turn so UI & next-turn threshold stay accurate."""
+        """Quietly refresh active account (and primary when on backup) after a turn so UI & auto-switch fire immediately."""
         if engine not in SUPPORTED_ENGINES:
             return
         now = time.time()
-        if (now - self._post_refresh_ts.get(engine, 0.0)) < 15.0:
+        if (now - self._post_refresh_ts.get(engine, 0.0)) < 12.0:
             return
         self._post_refresh_ts[engine] = now
 
@@ -2676,6 +2797,7 @@ class AccountPoolManager:
                 )
                 self._save_state()
                 await self._broadcast_pool(engine)
+                await self.reconcile_auto_switch(engine)
             except Exception:
                 pass
 

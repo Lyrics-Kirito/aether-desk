@@ -816,6 +816,60 @@ function markAllEnginePillsDetecting() {
   }
 }
 
+function applyEnginesPayload(data, vcfg = null, opts = {}) {
+  const manual = !!opts.manual;
+  if (!data) return;
+  state.enginesInitialized = true;
+  state.engines.codex = data.codex;
+  state.engines.antigravity = data.antigravity;
+  state.engines.claude = data.claude || null;
+  state.engines.muse = data.muse || null;
+  state.engines.deepseek = data.deepseek || null;
+  state.engines.doubao = data.doubao || null;
+  if (data.account_pools) {
+    for (const id of ["antigravity", "codex", "claude", "muse", "deepseek", "doubao"]) {
+      if (data.account_pools[id]) state.accountPools[id] = data.account_pools[id];
+    }
+  }
+  if (data.cli_installers) {
+    for (const id of ["antigravity", "codex", "claude", "muse"]) {
+      const inc = data.cli_installers[id];
+      const cur = state.cliInstallers[id];
+      if (inc && (!cur || (inc.seq || 0) >= (cur.seq || 0))) {
+        state.cliInstallers[id] = inc;
+      }
+    }
+  }
+  state.pendingApprovals = data.pending_approvals || [];
+  if (vcfg) {
+    state.voiceConfig = vcfg;
+    populateLiveVoiceSelectors();
+  }
+  if (manual) state.enginesRefreshing = false;
+  renderEngineCards();
+  if (state.engineModalOpen && ["antigravity", "codex", "claude", "muse"].includes(state.engineModalOpen)) {
+    const ist = state.cliInstallers[state.engineModalOpen];
+    const running = ist && ["resolving", "downloading", "verifying", "installing"].includes(ist.stage);
+    if (!running) renderCliInstallerBanner(state.engineModalOpen);
+  }
+  populateControlOptions();
+  syncBottomControls();
+  renderPluginsPane();
+  renderApprovals();
+  if (manual) {
+    const onlineCnt = ["codex", "antigravity", "claude", "muse", "deepseek", "doubao"]
+      .filter((id) => state.engines[id]?.ready).length;
+    setEnginesRefreshUi("done", "已更新");
+    showToast(`已刷新全部伙伴状态（在线 ${onlineCnt} / 6）`, 2400);
+  } else if (!state.enginesRefreshing) {
+    if (state.engines.antigravity?.starting) {
+      setEnginesRefreshUi("loading", "连接中…");
+    } else {
+      setEnginesRefreshUi("idle");
+    }
+  }
+}
+
 async function loadEngines(force = false, opts = {}) {
   const manual = !!opts.manual;
   if (manual && state.enginesRefreshing) {
@@ -830,59 +884,12 @@ async function loadEngines(force = false, opts = {}) {
     setEnginesRefreshUi("loading", "检测中…");
   }
   try {
-    const [data, vcfg] = await Promise.all([
-      api(force ? "/api/engines/status?refresh=true" : "/api/engines/status"),
-      api("/api/voice/config").catch(() => null),
-    ]);
-    state.enginesInitialized = true;
-    state.engines.codex = data.codex;
-    state.engines.antigravity = data.antigravity;
-    state.engines.claude = data.claude || null;
-    state.engines.muse = data.muse || null;
-    state.engines.deepseek = data.deepseek || null;
-    state.engines.doubao = data.doubao || null;
-    if (data.account_pools) {
-      for (const id of ["antigravity", "codex", "claude", "muse", "deepseek", "doubao"]) {
-        if (data.account_pools[id]) state.accountPools[id] = data.account_pools[id];
-      }
+    const reqs = [api(force ? "/api/engines/status?refresh=true" : "/api/engines/status")];
+    if (!isRemoteWebClient() || !state.voiceConfig) {
+      reqs.push(api("/api/voice/config").catch(() => null));
     }
-    if (data.cli_installers) {
-      for (const id of ["antigravity", "codex", "claude", "muse"]) {
-        const inc = data.cli_installers[id];
-        const cur = state.cliInstallers[id];
-        if (inc && (!cur || (inc.seq || 0) >= (cur.seq || 0))) {
-          state.cliInstallers[id] = inc;
-        }
-      }
-    }
-    state.pendingApprovals = data.pending_approvals || [];
-    if (vcfg) {
-      state.voiceConfig = vcfg;
-      populateLiveVoiceSelectors();
-    }
-    if (manual) state.enginesRefreshing = false;
-    renderEngineCards();
-    if (state.engineModalOpen && ["antigravity", "codex", "claude", "muse"].includes(state.engineModalOpen)) {
-      const ist = state.cliInstallers[state.engineModalOpen];
-      const running = ist && ["resolving", "downloading", "verifying", "installing"].includes(ist.stage);
-      if (!running) renderCliInstallerBanner(state.engineModalOpen);
-    }
-    populateControlOptions();
-    syncBottomControls();
-    renderPluginsPane();
-    renderApprovals();
-    if (manual) {
-      const onlineCnt = ["codex", "antigravity", "claude", "muse", "deepseek", "doubao"]
-        .filter((id) => state.engines[id]?.ready).length;
-      setEnginesRefreshUi("done", "已更新");
-      showToast(`已刷新全部伙伴状态（在线 ${onlineCnt} / 6）`, 2400);
-    } else if (!state.enginesRefreshing) {
-      if (state.engines.antigravity?.starting) {
-        setEnginesRefreshUi("loading", "连接中…");
-      } else {
-        setEnginesRefreshUi("idle");
-      }
-    }
+    const [data, vcfg] = await Promise.all(reqs);
+    applyEnginesPayload(data, vcfg || null, { manual });
   } catch (e) {
     console.error("loadEngines failed:", e);
     if (manual) {
@@ -1253,9 +1260,13 @@ async function selectRoom(roomId, fromHistory = false) {
   renderBusyBar();
   syncBottomControls();
   renderAllMessages();
-  refreshRoomWorktrees().then(() => refreshGitDiff());
-  loadTerminalHistory();
-  loadWorkspaceMemory();
+  // Skip heavy right-panel fetches (worktree, git diff, terminal, memory) when right panel is hidden on mobile!
+  const rightOpen = !$("app")?.classList.contains("right-collapsed") && !isMobileViewport();
+  if (rightOpen) {
+    refreshRoomWorktrees().then(() => refreshGitDiff());
+    loadTerminalHistory();
+    loadWorkspaceMemory();
+  }
 }
 
 const CIRCLED_NUMS = ["①", "②", "③", "④", "⑤", "⑥"];
@@ -5698,20 +5709,21 @@ function openAddToHomeScreenGuide() {
   if (isNativeMobileApp() || isStandalone) {
     bodyHtml = `<div class="pwa-step-card"><span class="pwa-step-badge">已安装独立版</span><br/>您当前已经在「星屿 · Aether」全屏独立应用中运行！</div>`;
   } else if (isAndroid || (!isIOS && apkReady)) {
+    const verTxt = escapeHtml(state.platform?.version || "latest");
     bodyHtml = `
       <div class="pwa-step-card" style="display:flex;flex-direction:column;gap:10px">
         <div>
           <span class="pwa-step-badge">推荐 · 真原生安卓独立 App（约 ${apkKb} KB）</span><br/>
-          像 ChatGPT / Gemini 手机 App 一样独立全屏运行，彻底告别浏览器地址栏与底部广告栏，且界面自动随电脑端热更！
+          像 ChatGPT / Gemini 手机 App 一样独立全屏运行，彻底告别浏览器地址栏与底部广告栏，内置原生扫码直连，且界面自动随电脑端热更！
         </div>
         ${apkReady
-          ? `<a href="/api/remote/download/android?v=${encodeURIComponent(state.platform?.version || "latest")}&t=${Date.now()}" download="Aether-Android-v${escapeHtml(state.platform?.version || "latest")}.apk" class="mini-btn" style="width:100%;height:40px;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;font-size:13.5px">⬇️ 第 1 步：下载并安装「星屿」安卓 App (v${escapeHtml(state.platform?.version || "latest")})</a>`
+          ? `<a href="/api/remote/download/android?v=${encodeURIComponent(state.platform?.version || "latest")}&t=${Date.now()}" download="Aether-Android-v${verTxt}.apk" class="pwa-action-btn primary"><span>⬇️ 第 1 步：下载并安装「星屿」安卓 App (v${verTxt})</span><span class="pwa-action-arrow">›</span></a>`
           : `<div class="muted-text">当前电脑尚未内置 APK，请将电脑端星屿更新至最新版</div>`}
-        <a href="${escapeHtml(deepLink)}" id="btn-guide-open-native" class="mini-btn ghost" style="width:100%;height:38px;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;font-size:13px">🚀 第 2 步：已装好，一键唤起星屿 App 自动绑定</a>
-        <button type="button" id="btn-guide-copy-pair" class="mini-btn ghost" style="width:100%;height:34px;font-size:12px">📋 复制配对链接（打开 App 时会自动识别剪贴板）</button>
+        <a href="${escapeHtml(deepLink)}" id="btn-guide-open-native" class="pwa-action-btn accent"><span>🚀 第 2 步：已装好，一键唤起星屿 App 自动绑定</span><span class="pwa-action-arrow">›</span></a>
+        <button type="button" id="btn-guide-copy-pair" class="pwa-action-btn outline"><span>📋 复制配对链接（打开 App 时会自动识别剪贴板）</span><span class="pwa-action-arrow">›</span></button>
       </div>
       <div class="muted-text" style="margin-top:8px;line-height:1.55">
-        小贴士：安卓下载完成后直接点「安装」；若系统提示「未知来源应用」，允许本次安装即可。装完后点上面「第 2 步」按钮，以后每次直接点桌面「星屿」图标秒进工作台！
+        小贴士：安卓下载完成后直接点「安装」；若系统提示「未知来源应用」，允许本次安装即可。装完后点上面「第 2 步」按钮（或直接在 App 内点「📷 扫码直连」），以后每次点桌面「星屿」图标秒进工作台！
       </div>
     `;
   } else if (isIOS) {
@@ -5721,7 +5733,7 @@ function openAddToHomeScreenGuide() {
           <span class="pwa-step-badge">推荐 · iPhone / iPad 一键全屏桌面 App</span><br/>
           通过苹果官方 Web Clip 描述文件生成独立桌面图标，打开无 Safari 地址栏与底部栏，并自动携带配对凭证直连您的电脑主机。
         </div>
-        <a href="/api/remote/download/ios.mobileconfig" class="mini-btn" style="width:100%;height:40px;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;font-size:13.5px">🍎 一键下载「星屿」iOS 桌面应用配置</a>
+        <a href="/api/remote/download/ios.mobileconfig" class="pwa-action-btn primary"><span>🍎 一键下载「星屿」iOS 桌面应用配置</span><span class="pwa-action-arrow">›</span></a>
         <div style="font-size:12px;color:var(--text-secondary);line-height:1.55">
           <strong>安装步骤（10 秒）：</strong><br/>
           1. 点击上方按钮并点「允许」下载描述文件；<br/>
@@ -6524,8 +6536,8 @@ async function openRemoteAccessModal(silentRefresh = false) {
             <div>
               <strong>🌍 一键公网随身穿透（免注册免费 HTTPS · 多线路自动容灾）</strong><br/>
               <span class="muted-text">
-                无需注册账号、无需买服务器、无需改路由器！优先使用免下载的 <strong>localhost.run（国内 4G/5G 免梯子直连，约 3~5 秒秒连）</strong>，并内置 Cloudflare / Serveo 多线路自动切换容灾。<br/>
-                关闭开关或退出软件即刻断开公网入口，数据与账号 100% 留在本机。
+                无需注册账号、无需买服务器、无需改路由器！优先使用免下载高速直连的 <strong>Serveo（国内 4G/5G 秒连，约 3 秒出码）</strong>，并内置 Cloudflare / localhost.run 自动容灾切换。<br/>
+                若希望外网也达到近似局域网的极速体验，推荐在电脑和手机安装免费 <strong>Tailscale / ZeroTier</strong> 并在「🔗 组网 / 自定义」一键生码。
               </span>
             </div>
             ${tunnel.error ? `<div style="color:var(--err-dot);font-size:12px;padding:8px 10px;border-radius:8px;background:rgba(214,76,76,0.10)">⚠️ ${escapeHtml(tunnel.error)}</div>` : ""}
@@ -6533,10 +6545,10 @@ async function openRemoteAccessModal(silentRefresh = false) {
               <div style="display:flex;align-items:center;gap:6px">
                 <span class="muted-text" style="font-size:12px">穿透线路</span>
                 <select id="remote-tunnel-provider" class="ghost-select" style="font-size:12px">
-                  <option value="auto" ${selProv === "auto" ? "selected" : ""}>智能自动多线路（推荐 · 免下载直连）</option>
-                  <option value="localhost_run" ${selProv === "localhost_run" ? "selected" : ""}>localhost.run（国内 5G 直连）</option>
+                  <option value="auto" ${selProv === "auto" ? "selected" : ""}>智能自动多线路（优先 Serveo 高速直连）</option>
+                  <option value="serveo" ${selProv === "serveo" ? "selected" : ""}>Serveo（国内 4G/5G 高速直连）</option>
                   <option value="cloudflare" ${selProv === "cloudflare" ? "selected" : ""}>Cloudflare Quick Tunnel</option>
-                  <option value="serveo" ${selProv === "serveo" ? "selected" : ""}>Serveo（备用）</option>
+                  <option value="localhost_run" ${selProv === "localhost_run" ? "selected" : ""}>localhost.run（备用）</option>
                 </select>
               </div>
               <button type="button" id="btn-tunnel-start" class="mini-btn">🌍 一键开启公网随身穿透</button>
@@ -7857,9 +7869,68 @@ async function init() {
   if ("Notification" in window && Notification.permission === "default") {
     Notification.requestPermission().catch(() => {});
   }
-  // Load critical UI path FIRST so remote/mobile clients become interactive immediately,
-  // then load secondary metadata (and skip heavy QR SVGs until the user opens the remote modal!)
+
+  // Zero-round-trip instant bootstrap hydration! (Renders rooms, messages & PC's live engine statuses on Frame 1!)
+  const boot = window.__AETHER_BOOTSTRAP || null;
+  if (boot) {
+    if (boot.platform) state.platform = boot.platform;
+    if (boot.remote_status) {
+      state.remoteStatus = boot.remote_status;
+      renderRemoteButton();
+      renderMobileAppBanner();
+    }
+    if (boot.inbox) {
+      state.inbox = boot.inbox;
+      if (boot.inbox.room_statuses) state.roomStatuses = boot.inbox.room_statuses;
+      renderInboxBadge();
+    }
+    if (Array.isArray(boot.skills)) state.skills = boot.skills;
+    if (Array.isArray(boot.rooms)) {
+      state.rooms = boot.rooms;
+      if (boot.active_room_id && boot.active_room) {
+        state.activeRoomId = boot.active_room_id;
+        state.activeRoom = boot.active_room;
+        state.messages = boot.active_messages || [];
+        state.busyEngines = boot.active_busy_engines || [];
+        state.queuedEngines = boot.active_queued_engines || {};
+        state.queueItems = boot.active_queue_items || [];
+        state.navHistory = [boot.active_room_id];
+        state.navIndex = 0;
+        updateNavButtons();
+        renderRoomList();
+        renderRoomHeader();
+        renderBusyBar();
+        syncBottomControls();
+        renderAllMessages();
+      } else {
+        renderRoomList();
+      }
+    }
+    if (boot.engines) {
+      applyEnginesPayload(boot.engines, null, { manual: false });
+    }
+    // Tell Android Native shell the UI is rendered immediately (eliminates black screen!)
+    try { window.AetherNative?.notifyAppReady?.(); } catch {}
+
+    // Quietly fill any uncached items in background without showing "加载中" flicker
+    setTimeout(() => {
+      const bg = [];
+      if (!boot.engines || boot.engines.antigravity?.starting) bg.push(loadEngines());
+      if (!isRemoteWebClient()) bg.push(loadUpdateState());
+      const rightOpen = !$("app")?.classList.contains("right-collapsed") && !isMobileViewport();
+      if (rightOpen && state.activeRoomId) {
+        bg.push(refreshRoomWorktrees().then(() => refreshGitDiff()));
+        bg.push(loadTerminalHistory());
+        bg.push(loadWorkspaceMemory());
+      }
+      Promise.all(bg).catch(() => {});
+    }, isRemoteWebClient() ? 180 : 30);
+    return;
+  }
+
+  // Fallback path (when bootstrap wasn't injected)
   await Promise.all([loadRooms(), loadEngines(), loadPlatformInfo()]);
+  try { window.AetherNative?.notifyAppReady?.(); } catch {}
   setTimeout(() => {
     Promise.all([loadRemoteStatus(true), loadInbox(), loadSkills(), loadUpdateState()]).catch(() => {});
   }, isRemoteWebClient() ? 220 : 40);
