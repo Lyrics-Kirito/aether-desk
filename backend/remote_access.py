@@ -1,0 +1,521 @@
+"""Secure Local-First Remote Access & Mobile QR Pairing for 星屿 · Aether.
+
+Architecture (inspired by Orca's local-first Host + thin-client model):
+- Zero cloud sync server: all code, rooms, and credentials stay strictly on your host machine.
+- On desktop mode, remote LAN access starts OFF (zero open LAN ports). Toggling it ON spins
+  up an on-demand `0.0.0.0:<port>` Uvicorn listener sharing the live FastAPI app + WebSocket hub.
+- On headless mode (`launch.pyw --serve`), binds directly and prints the pairing URL + ASCII QR.
+- Non-loopback HTTP & WebSocket clients MUST authenticate via one-time QR pairing link
+  (`?pair=<token>` -> HttpOnly cookie) or `Authorization: Bearer <token>`.
+- Includes a zero-dependency, pure-Python ISO/IEC 18004 QR Code encoder (Versions 1–10, ECC-L)
+  so pairing QR SVGs are generated 100% locally without ever leaking tokens to external services.
+"""
+
+from __future__ import annotations
+
+import hmac
+import secrets
+import socket
+import threading
+import time
+from typing import Any
+
+from .platform_compat import get_lan_ipv4_addresses
+from .store import Store
+
+REMOTE_SETTINGS_KEY = "remote_access_config"
+REMOTE_COOKIE_NAME = "aether_remote_session"
+
+# ---------- Pure-Python QR Code Encoder (ISO/IEC 18004, Byte mode, ECC Level L, V1-V10) ----------
+
+_GF_EXP = [0] * 512
+_GF_LOG = [0] * 256
+_x = 1
+for _i in range(255):
+    _GF_EXP[_i] = _x
+    _GF_LOG[_x] = _i
+    _x <<= 1
+    if _x & 0x100:
+        _x ^= 0x11D
+for _i in range(255, 512):
+    _GF_EXP[_i] = _GF_EXP[_i - 255]
+
+# (version, total_codewords, ec_codewords_per_block, num_blocks_g1, data_cw_g1, num_blocks_g2, data_cw_g2, align_centers)
+_QR_VERSIONS_L: list[tuple[int, int, int, int, int, int, int, tuple[int, ...]]] = [
+    (1, 26, 7, 1, 19, 0, 0, ()),
+    (2, 44, 10, 1, 34, 0, 0, (6, 18)),
+    (3, 70, 15, 1, 55, 0, 0, (6, 22)),
+    (4, 100, 20, 1, 80, 0, 0, (6, 26)),
+    (5, 134, 26, 1, 108, 0, 0, (6, 30)),
+    (6, 172, 18, 2, 68, 0, 0, (6, 34)),
+    (7, 196, 20, 2, 78, 0, 0, (6, 22, 38)),
+    (8, 242, 24, 2, 97, 0, 0, (6, 24, 42)),
+    (9, 292, 30, 2, 116, 0, 0, (6, 26, 46)),
+    (10, 346, 18, 2, 68, 2, 69, (6, 28, 50)),
+]
+
+# Precomputed 15-bit format strings for ECC Level L (01) and masks 0..7 (with BCH + XOR 0x5412)
+_FORMAT_STRINGS_L = [
+    0x77C4, 0x72F3, 0x7DAA, 0x789D, 0x662F, 0x6318, 0x6C41, 0x6976,
+]
+
+# Precomputed 18-bit version info strings for Versions 7..10
+_VERSION_INFO = {
+    7: 0x07C94,
+    8: 0x085BC,
+    9: 0x09A99,
+    10: 0x0A4D3,
+}
+
+
+def _gf_mul(a: int, b: int) -> int:
+    if a == 0 or b == 0:
+        return 0
+    return _GF_EXP[_GF_LOG[a] + _GF_LOG[b]]
+
+
+def _rs_generator(degree: int) -> list[int]:
+    poly = [1]
+    for i in range(degree):
+        nxt = [0] * (len(poly) + 1)
+        factor = _GF_EXP[i]
+        for j, coeff in enumerate(poly):
+            nxt[j] ^= coeff
+            nxt[j + 1] ^= _gf_mul(coeff, factor)
+        poly = nxt
+    return poly
+
+
+def _rs_encode(data: list[int], ec_count: int) -> list[int]:
+    gen = _rs_generator(ec_count)
+    rem = list(data) + [0] * ec_count
+    for i in range(len(data)):
+        coef = rem[i]
+        if coef != 0:
+            for j in range(1, len(gen)):
+                rem[i + j] ^= _gf_mul(gen[j], coef)
+    return rem[len(data) :]
+
+
+def encode_qr_matrix(text: str) -> list[list[bool]]:
+    """Encode arbitrary UTF-8 string (up to ~270 bytes) into a standard QR matrix."""
+    payload = text.encode("utf-8")
+    spec = None
+    for cand in _QR_VERSIONS_L:
+        ver, _tot, _ec, g1_n, g1_d, g2_n, g2_d, _al = cand
+        cap_bytes = g1_n * g1_d + g2_n * g2_d
+        hdr_bits = 4 + (8 if ver <= 9 else 16)
+        if (hdr_bits + len(payload) * 8 + 4) <= cap_bytes * 8:
+            spec = cand
+            break
+    if spec is None:
+        raise ValueError("QR payload too long")
+
+    ver, _tot, ec_per, g1_n, g1_d, g2_n, g2_d, align = spec
+    data_cap = g1_n * g1_d + g2_n * g2_d
+
+    bits: list[int] = []
+
+    def _push(val: int, width: int) -> None:
+        for shift in range(width - 1, -1, -1):
+            bits.append((val >> shift) & 1)
+
+    _push(0b0100, 4)  # Byte mode
+    _push(len(payload), 8 if ver <= 9 else 16)
+    for b in payload:
+        _push(b, 8)
+    term = min(4, data_cap * 8 - len(bits))
+    _push(0, term)
+    while len(bits) % 8 != 0:
+        bits.append(0)
+    data_bytes = [
+        sum(bits[i + k] << (7 - k) for k in range(8)) for i in range(0, len(bits), 8)
+    ]
+    pad_cycle = (0xEC, 0x11)
+    pi = 0
+    while len(data_bytes) < data_cap:
+        data_bytes.append(pad_cycle[pi & 1])
+        pi += 1
+
+    # Split into blocks and compute Reed-Solomon ECC
+    blocks: list[tuple[list[int], list[int]]] = []
+    off = 0
+    for count, size in ((g1_n, g1_d), (g2_n, g2_d)):
+        for _ in range(count):
+            blk = data_bytes[off : off + size]
+            off += size
+            blocks.append((blk, _rs_encode(blk, ec_per)))
+
+    interleaved: list[int] = []
+    max_d = max(len(b[0]) for b in blocks)
+    for i in range(max_d):
+        for blk, _ in blocks:
+            if i < len(blk):
+                interleaved.append(blk[i])
+    for i in range(ec_per):
+        for _, ec in blocks:
+            interleaved.append(ec[i])
+
+    # Build matrix & reserve function patterns
+    size = 17 + 4 * ver
+    mat: list[list[bool | None]] = [[None] * size for _ in range(size)]
+    is_func: list[list[bool]] = [[False] * size for _ in range(size)]
+
+    def _set_func(r: int, c: int, val: bool) -> None:
+        if 0 <= r < size and 0 <= c < size:
+            mat[r][c] = val
+            is_func[r][c] = True
+
+    def _draw_finder(r0: int, c0: int) -> None:
+        for dr in range(-1, 8):
+            for dc in range(-1, 8):
+                r, c = r0 + dr, c0 + dc
+                if 0 <= r < size and 0 <= c < size:
+                    in_outer = 0 <= dr <= 6 and 0 <= dc <= 6
+                    on_border = dr in (0, 6) or dc in (0, 6)
+                    in_core = 2 <= dr <= 4 and 2 <= dc <= 4
+                    _set_func(r, c, in_outer and (on_border or in_core))
+
+    _draw_finder(0, 0)
+    _draw_finder(0, size - 7)
+    _draw_finder(size - 7, 0)
+
+    for i in range(8, size - 8):
+        val = (i % 2) == 0
+        if not is_func[6][i]:
+            _set_func(6, i, val)
+        if not is_func[i][6]:
+            _set_func(i, 6, val)
+
+    for ar in align:
+        for ac in align:
+            if is_func[ar][ac]:
+                continue
+            for dr in range(-2, 3):
+                for dc in range(-2, 3):
+                    _set_func(ar + dr, ac + dc, max(abs(dr), abs(dc)) != 1)
+
+    _set_func(size - 8, 8, True)  # Dark module
+
+    # Reserve format info cells
+    for i in range(9):
+        if i != 6:
+            _set_func(8, i, False)
+            _set_func(i, 8, False)
+    for i in range(8):
+        _set_func(8, size - 1 - i, False)
+        _set_func(size - 1 - i, 8, False)
+
+    # Version info for V7+
+    if ver in _VERSION_INFO:
+        vbits = _VERSION_INFO[ver]
+        for i in range(18):
+            bit = bool((vbits >> i) & 1)
+            a, b = i // 3, size - 11 + (i % 3)
+            _set_func(a, b, bit)
+            _set_func(b, a, bit)
+
+    # Place data bits in zigzag columns
+    stream_bits: list[bool] = []
+    for byte in interleaved:
+        for s in range(7, -1, -1):
+            stream_bits.append(bool((byte >> s) & 1))
+
+    bi = 0
+    upward = True
+    col = size - 1
+    while col > 0:
+        if col == 6:
+            col -= 1
+        rows = range(size - 1, -1, -1) if upward else range(size)
+        for r in rows:
+            for dc in (0, -1):
+                c = col + dc
+                if not is_func[r][c]:
+                    mat[r][c] = stream_bits[bi] if bi < len(stream_bits) else False
+                    bi += 1
+        upward = not upward
+        col -= 2
+
+    # Apply mask 0: (r + c) % 2 == 0 (clean & fast, good contrast for URLs)
+    mask_id = 0
+    final: list[list[bool]] = [[False] * size for _ in range(size)]
+    for r in range(size):
+        for c in range(size):
+            v = bool(mat[r][c])
+            if not is_func[r][c] and ((r + c) % 2 == 0):
+                v = not v
+            final[r][c] = v
+
+    # Write format bits for mask_id
+    fmt = _FORMAT_STRINGS_L[mask_id]
+    coords1 = [(8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 7), (8, 8), (7, 8), (5, 8), (4, 8), (3, 8), (2, 8), (1, 8), (0, 8)]
+    coords2 = [(size - 1, 8), (size - 2, 8), (size - 3, 8), (size - 4, 8), (size - 5, 8), (size - 6, 8), (size - 7, 8), (8, size - 8), (8, size - 7), (8, size - 6), (8, size - 5), (8, size - 4), (8, size - 3), (8, size - 2), (8, size - 1)]
+    for i in range(15):
+        b = bool((fmt >> (14 - i)) & 1)
+        r1, c1 = coords1[i]
+        r2, c2 = coords2[i]
+        final[r1][c1] = b
+        final[r2][c2] = b
+
+    return final
+
+
+def render_qr_svg(text: str, *, quiet: int = 3, module_px: int = 6) -> str:
+    """Render a crisp, offline SVG QR code for `text`."""
+    mat = encode_qr_matrix(text)
+    n = len(mat)
+    full = (n + quiet * 2) * module_px
+    paths: list[str] = []
+    for r, row in enumerate(mat):
+        y = (r + quiet) * module_px
+        for c, dark in enumerate(row):
+            if dark:
+                x = (c + quiet) * module_px
+                paths.append(f"M{x},{y}h{module_px}v{module_px}h-{module_px}z")
+    d = "".join(paths)
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {full} {full}" '
+        f'width="{full}" height="{full}" shape-rendering="crispEdges">'
+        f'<rect width="100%" height="100%" fill="#ffffff"/>'
+        f'<path d="{d}" fill="#111111"/>'
+        f"</svg>"
+    )
+
+
+def render_qr_ascii(text: str) -> str:
+    """Render compact UTF-8 half-block QR code for headless terminal display (`aether serve`)."""
+    mat = encode_qr_matrix(text)
+    n = len(mat)
+    pad = [[False] * (n + 4) for _ in range(2)]
+    bordered = pad + [[False, False, *row, False, False] for row in mat] + pad
+    lines: list[str] = []
+    for r in range(0, len(bordered), 2):
+        top = bordered[r]
+        bot = bordered[r + 1] if r + 1 < len(bordered) else [False] * len(top)
+        chars = []
+        for t, b in zip(top, bot):
+            if t and b:
+                chars.append("█")
+            elif t and not b:
+                chars.append("▀")
+            elif not t and b:
+                chars.append("▄")
+            else:
+                chars.append(" ")
+        lines.append("".join(chars))
+    return "\n".join(lines)
+
+
+def _find_free_lan_port(preferred: int = 18766) -> int:
+    for p in range(preferred, preferred + 50):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("0.0.0.0", p))
+                return p
+            except OSError:
+                continue
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("0.0.0.0", 0))
+        return int(s.getsockname()[1])
+
+
+def is_loopback_host(host: str | None) -> bool:
+    h = (host or "").strip().lower()
+    return h in ("127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1", "testclient")
+
+
+class RemoteAccessManager:
+    """Manages secure pairing tokens, sessions, and on-demand LAN uvicorn listener."""
+
+    def __init__(self, store: Store) -> None:
+        self.store = store
+        self._lock = threading.RLock()
+        self._enabled: bool = False
+        self._headless_mode: bool = False
+        self._lan_port: int = 18766
+        self._lan_server: Any = None
+        self._lan_thread: threading.Thread | None = None
+        self._app_ref: Any = None
+        self._paired_sessions: dict[str, dict[str, Any]] = {}
+
+        saved = self.store.get_setting(REMOTE_SETTINGS_KEY, {}) or {}
+        tok = str(saved.get("token") or "").strip()
+        if len(tok) < 20:
+            tok = secrets.token_urlsafe(24)
+            self.store.set_setting(
+                REMOTE_SETTINGS_KEY,
+                {"token": tok, "preferred_port": int(saved.get("preferred_port") or 18766)},
+            )
+        self._token: str = tok
+        self._preferred_port: int = int(saved.get("preferred_port") or 18766)
+
+    def attach_app(self, app: Any) -> None:
+        self._app_ref = app
+
+    def configure_headless(self, *, host: str, port: int) -> None:
+        """Mark server as running in headless `aether serve` mode on `(host, port)`."""
+        with self._lock:
+            self._headless_mode = True
+            self._enabled = not is_loopback_host(host) or host == "0.0.0.0"
+            self._lan_port = int(port)
+
+    @property
+    def is_enabled(self) -> bool:
+        return self._enabled
+
+    @property
+    def token(self) -> str:
+        return self._token
+
+    def verify_token(self, candidate: str | None) -> bool:
+        cand = (candidate or "").strip()
+        if not cand:
+            return False
+        with self._lock:
+            return hmac.compare_digest(cand, self._token)
+
+    def create_session(self, client_ip: str = "", user_agent: str = "") -> str:
+        sid = secrets.token_urlsafe(24)
+        with self._lock:
+            self._paired_sessions[sid] = {
+                "ip": client_ip,
+                "ua": (user_agent or "")[:120],
+                "paired_at": time.time(),
+                "last_seen": time.time(),
+            }
+            if len(self._paired_sessions) > 32:
+                oldest = sorted(
+                    self._paired_sessions.items(), key=lambda kv: kv[1]["last_seen"]
+                )[0][0]
+                self._paired_sessions.pop(oldest, None)
+        return sid
+
+    def verify_session(self, sid: str | None) -> bool:
+        if not sid:
+            return False
+        with self._lock:
+            rec = self._paired_sessions.get(sid)
+            if not rec:
+                return False
+            rec["last_seen"] = time.time()
+            return True
+
+    def is_request_authorized(
+        self,
+        *,
+        client_host: str | None,
+        cookie_sid: str | None = None,
+        auth_header: str | None = None,
+        query_token: str | None = None,
+    ) -> bool:
+        if is_loopback_host(client_host):
+            return True
+        if not self._enabled:
+            return False
+        if self.verify_session(cookie_sid):
+            return True
+        if auth_header and auth_header.lower().startswith("bearer "):
+            if self.verify_token(auth_header[7:].strip()):
+                return True
+        if self.verify_token(query_token):
+            return True
+        return False
+
+    def rotate_token(self) -> str:
+        with self._lock:
+            self._token = secrets.token_urlsafe(24)
+            self._paired_sessions.clear()
+            self.store.set_setting(
+                REMOTE_SETTINGS_KEY,
+                {"token": self._token, "preferred_port": self._preferred_port},
+            )
+            return self._token
+
+    def enable_lan_access(self, port: int | None = None) -> dict[str, Any]:
+        with self._lock:
+            if self._headless_mode:
+                self._enabled = True
+                return self.get_status()
+            if self._enabled and self._lan_server is not None:
+                return self.get_status()
+            if self._app_ref is None:
+                raise RuntimeError("FastAPI app not attached")
+
+            import uvicorn
+
+            bind_port = _find_free_lan_port(port or self._preferred_port)
+            self._lan_port = bind_port
+            self._preferred_port = bind_port
+            self.store.set_setting(
+                REMOTE_SETTINGS_KEY,
+                {"token": self._token, "preferred_port": bind_port},
+            )
+            cfg = uvicorn.Config(
+                self._app_ref,
+                host="0.0.0.0",
+                port=bind_port,
+                log_level="warning",
+                loop="asyncio",
+            )
+            srv = uvicorn.Server(cfg)
+            self._lan_server = srv
+            self._enabled = True
+
+            def _run() -> None:
+                try:
+                    srv.run()
+                except Exception:
+                    pass
+
+            th = threading.Thread(target=_run, name="aether-lan-server", daemon=True)
+            self._lan_thread = th
+            th.start()
+
+            # Wait briefly until port is bound
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    if s.connect_ex(("127.0.0.1", bind_port)) == 0:
+                        break
+                time.sleep(0.05)
+
+            return self.get_status()
+
+    def disable_lan_access(self) -> dict[str, Any]:
+        with self._lock:
+            if self._headless_mode:
+                return self.get_status()
+            self._enabled = False
+            self._paired_sessions.clear()
+            srv = self._lan_server
+            self._lan_server = None
+            if srv is not None:
+                try:
+                    srv.should_exit = True
+                except Exception:
+                    pass
+            return self.get_status()
+
+    def shutdown(self) -> None:
+        self.disable_lan_access()
+
+    def get_status(self) -> dict[str, Any]:
+        with self._lock:
+            ips = get_lan_ipv4_addresses()
+            primary_ip = ips[0] if ips else "127.0.0.1"
+            base_url = f"http://{primary_ip}:{self._lan_port}"
+            pair_url = f"{base_url}/?pair={self._token}"
+            qr_svg = render_qr_svg(pair_url) if self._enabled else ""
+            return {
+                "enabled": self._enabled,
+                "headless": self._headless_mode,
+                "port": self._lan_port,
+                "lan_ips": ips,
+                "primary_ip": primary_ip,
+                "base_url": base_url,
+                "pair_url": pair_url,
+                "token_preview": self._token[:6] + "…" + self._token[-4:],
+                "active_devices": len(self._paired_sessions),
+                "qr_svg": qr_svg,
+            }

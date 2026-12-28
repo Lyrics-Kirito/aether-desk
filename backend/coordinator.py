@@ -16,6 +16,7 @@ from .agy_adapter import AntigravityAdapter
 from .codex_adapter import CodexAdapter
 from .extra_engines import EXTRA_SPECS, ExtraEngineManager
 from .store import Store, normalize_collab_mode, normalize_relay_order, normalize_thought_share
+from .worktree_mgr import GitWorktreeManager, WorkspaceMemoryManager
 
 CIRCLED_NUMS = ("①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧")
 
@@ -52,12 +53,16 @@ class Coordinator:
         broadcast: BroadcastFn,
         extra: ExtraEngineManager | None = None,
         account_pool: AccountPoolManager | None = None,
+        worktree_mgr: GitWorktreeManager | None = None,
+        memory_mgr: WorkspaceMemoryManager | None = None,
     ) -> None:
         self.store = store
         self.codex = codex
         self.agy = agy
         self.extra = extra
         self.account_pool = account_pool
+        self.worktree_mgr = worktree_mgr
+        self.memory_mgr = memory_mgr
         self.broadcast = broadcast
         self._room_tasks: dict[str, asyncio.Task[None]] = {}
         self._engine_tasks: dict[str, dict[str, asyncio.Task[None]]] = {}
@@ -909,6 +914,10 @@ class Coordinator:
         )
 
         lines: list[str] = []
+        if self.memory_mgr and need_full_intro:
+            mem_blk = self.memory_mgr.get_prompt_block(room["workspace_dir"])
+            if mem_blk:
+                lines.append(mem_blk)
         if (not is_single) and (need_full_intro or just_became_group):
             lines.append(
                 f"你现在身处多智能体协作群聊「{room['title']}」，你的身份是 **{my_name}**，"
@@ -1145,6 +1154,28 @@ class Coordinator:
 
         # Before assembling prompt for Antigravity after an app restart, try resuming its saved disk session first!
         # If `session/load` succeeds, Antigravity already holds all prior turns -> send ONLY genuinely new messages (0 duplicate replay!).
+        # Resolve effective working directory (isolated per-agent git worktree when worktree_mode is ON)
+        effective_cwd = room["workspace_dir"]
+        active_wt_branch = ""
+        if (
+            room.get("worktree_mode")
+            and self.worktree_mgr is not None
+            and not override_readonly
+        ):
+            wt_info = self.worktree_mgr.ensure_engine_worktree(
+                room_id, room["workspace_dir"], engine
+            )
+            if wt_info.get("ok") and wt_info.get("path"):
+                effective_cwd = str(wt_info["path"])
+                active_wt_branch = str(wt_info.get("branch") or "")
+                wt_note = (
+                    f"【Git Worktree 独立分支隔离已启用】你当前工作在独立分支 `{active_wt_branch}`（目录：`{effective_cwd}`），"
+                    f"与同席其他伙伴完全物理隔离，可放心修改代码与运行测试，无需担心互相覆盖文件。"
+                )
+                role_directive = f"{wt_note}\n{role_directive}".strip() if role_directive else wt_note
+                if wt_info.get("created"):
+                    await self.broadcast({"type": "worktrees_updated", "room_id": room_id})
+
         if (
             engine == "antigravity"
             and room.get("agy_session_id")
@@ -1152,7 +1183,7 @@ class Coordinator:
             and not self.agy.is_session_loaded(room.get("agy_session_id"))
             and hasattr(self.agy, "try_resume_session")
         ):
-            resumed = await self.agy.try_resume_session(room.get("agy_session_id"), room["workspace_dir"])
+            resumed = await self.agy.try_resume_session(room.get("agy_session_id"), effective_cwd)
             if not resumed:
                 self.store.update_room(room_id, agy_session_id=None, agy_last_seen_seq=0)
                 room = self.store.get_room(room_id) or room
@@ -1354,7 +1385,7 @@ class Coordinator:
                         res = await self.codex.send_turn(
                             room_id=room_id,
                             thread_id=room.get("codex_thread_id"),
-                            cwd=room["workspace_dir"],
+                            cwd=effective_cwd,
                             prompt_text=prompt_text,
                             attachments=attachments,
                             model=room["codex_model"],
@@ -1384,7 +1415,7 @@ class Coordinator:
                         res = await self.agy.send_turn(
                             room_id=room_id,
                             session_id=room.get("agy_session_id"),
-                            cwd=room["workspace_dir"],
+                            cwd=effective_cwd,
                             prompt_text=prompt_text,
                             attachments=attachments,
                             model=room["agy_model"],
@@ -1415,7 +1446,7 @@ class Coordinator:
                         eff_val = ("minimal" if engine == "muse" else "low") if fast_live else (ecfg.get("effort") or "medium")
                         res = await self.extra.send_turn(
                             engine=engine,
-                            cwd=room["workspace_dir"],
+                            cwd=effective_cwd,
                             prompt_text=prompt_text,
                             attachments=attachments,
                             effort=eff_val,

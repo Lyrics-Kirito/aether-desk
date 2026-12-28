@@ -2,8 +2,11 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#f6f6f4" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
   <title>星屿 · Aether</title>
+  <link rel="manifest" href="/static/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
@@ -111,12 +114,16 @@
           <svg id="icon-bell-off" class="svg-15 hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5"/><path d="M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.7"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/><path d="m2 2 20 20"/></svg>
         </button>
 
+        <button id="btn-remote" class="icon-btn" title="远程与手机连入（扫码配对 · 同局域网 / VPN 随身掌控）">
+          <svg class="svg-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2" width="10" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
+        </button>
+
         <button id="btn-update" class="update-btn" title="版本与在线更新">
           <svg class="svg-14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0-4-4m4 4 4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
           <span id="btn-update-label" class="update-btn-label hidden"></span>
         </button>
 
-        <button id="btn-toggle-right" class="icon-btn" title="展开 / 收起右侧工作台（浏览器 · Diff · 插件）">
+        <button id="btn-toggle-right" class="icon-btn" title="展开 / 收起右侧工作台（视窗 · 变更 · 终端 · 记忆 · 配额）">
           <svg class="svg-16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/></svg>
         </button>
 
@@ -138,6 +145,7 @@
 
     <!-- Main 3-Pane Body (Symmetric Left & Right Collapsible Sidebars) -->
     <div id="app" class="app-shell right-collapsed">
+      <div id="mobile-sidebar-backdrop" class="mobile-sidebar-backdrop hidden"></div>
       <!-- Left Sidebar -->
       <aside class="sidebar">
         <div class="sidebar-create">
@@ -243,6 +251,10 @@
             <span id="active-workspace" class="workspace-path" title="点击在资源管理器中打开"></span>
             <button id="btn-pick-workspace" class="crumb-action" title="切换工作区目录">切换目录</button>
             <button id="btn-open-workspace" class="crumb-action" title="在资源管理器中打开">打开</button>
+            <button id="btn-worktree-toggle" class="crumb-action wt-toggle-btn" title="开启 Git Worktree 分支隔离：同席伙伴各自在独立分支目录并行改代码，彻底杜绝互相覆盖文件">
+              <svg class="svg-12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>
+              <span id="wt-toggle-label">分支隔离</span>
+            </button>
           </div>
         </div>
 
@@ -303,6 +315,7 @@
             <div id="composer-card" class="composer-card">
               <div id="cross-review-bar" class="cross-review-bar hidden"></div>
               <div id="quote-reply-bar" class="quote-reply-bar hidden"></div>
+              <div id="design-picks-bar" class="design-picks-bar hidden"></div>
               <div id="pending-attachments" class="pending-attachments hidden"></div>
               <textarea
                 id="composer-input"
@@ -369,27 +382,70 @@
       <!-- Right Collapsible Inspector Panel -->
       <aside class="right-panel" id="right-panel">
         <div class="right-tabs">
-          <button class="rtab active" data-tab="browser">共享视窗</button>
-          <button class="rtab" data-tab="diff">工作区变更</button>
-          <button class="rtab" data-tab="plugins">插件与配额</button>
+          <button class="rtab active" data-tab="browser">视窗</button>
+          <button class="rtab" data-tab="diff">变更</button>
+          <button class="rtab" data-tab="terminal">终端</button>
+          <button class="rtab" data-tab="memory">记忆</button>
+          <button class="rtab" data-tab="plugins">配额</button>
         </div>
 
         <div id="tab-browser" class="rtab-body active">
           <div class="browser-bar">
-            <input id="browser-url" type="text" placeholder="输入网址预览，或点弹出独立交互窗口" />
+            <input id="browser-url" type="text" placeholder="输入网址（如 localhost:3000）预览" />
             <button id="btn-browser-go" class="mini-btn">访问</button>
-            <button id="btn-browser-popout" class="mini-btn ghost" title="打开独立 Chromium 交互窗口">弹出</button>
+            <button id="btn-design-mode" class="mini-btn ghost" title="开启 Design Mode 元素拾取：在预览页面中点击任意元素，直接把 CSS 选择器、样式与 HTML 片段送入输入框">🎯 拾取</button>
+            <button id="btn-browser-popout" class="mini-btn ghost" title="打开独立浏览器窗口">弹出</button>
+          </div>
+          <div id="design-mode-banner" class="design-mode-banner hidden">
+            <span>🎯 元素拾取已开启：点击下方页面任意元素即可直接捕获选择器与样式到输入框</span>
+            <button id="btn-design-off" type="button" class="crumb-action">关闭</button>
           </div>
           <iframe id="browser-frame" class="browser-frame" src="about:blank"></iframe>
         </div>
 
         <div id="tab-diff" class="rtab-body">
+          <div id="wt-switcher-bar" class="wt-switcher-bar hidden"></div>
           <div class="diff-toolbar">
             <span id="diff-status-summary" class="muted-text">等待检查工作区…</span>
-            <button id="btn-refresh-diff" class="mini-btn ghost">刷新</button>
+            <div class="diff-toolbar-acts">
+              <button id="btn-wt-merge" class="mini-btn hidden" title="将当前隔离分支的改动安全合并回主分支">合并回主分支</button>
+              <button id="btn-wt-discard" class="mini-btn ghost hidden" title="删除该伙伴的隔离工作树与分支">丢弃分支</button>
+              <button id="btn-refresh-diff" class="mini-btn ghost">刷新</button>
+            </div>
           </div>
+          <div id="diff-notes-bar" class="diff-notes-bar hidden"></div>
           <pre id="git-status-box" class="code-box small"></pre>
-          <pre id="git-diff-box" class="code-box"></pre>
+          <div id="diff-review-host" class="diff-review-host"></div>
+          <pre id="git-diff-box" class="code-box hidden"></pre>
+        </div>
+
+        <div id="tab-terminal" class="rtab-body">
+          <div class="diff-toolbar">
+            <select id="term-target-sel" class="ghost-select" title="选择命令执行目录（主工作区或伙伴隔离分支）">
+              <option value="main">主工作区</option>
+            </select>
+            <div class="diff-toolbar-acts">
+              <button id="btn-term-send-chat" class="mini-btn ghost" title="把最近终端输出发送到输入框，让伙伴诊断">发给伙伴</button>
+              <button id="btn-term-stop" class="mini-btn danger hidden">中止</button>
+              <button id="btn-term-clear" class="mini-btn ghost">清空</button>
+            </div>
+          </div>
+          <pre id="term-output" class="term-output">（在此可直接运行 git / pytest / npm / python 等工作区命令，实时流式输出）</pre>
+          <div class="term-input-row">
+            <input id="term-input" class="auth-input" type="text" placeholder="输入命令按 Enter 执行（↑/↓ 切换历史）…" />
+            <button id="btn-term-run" class="mini-btn">运行</button>
+          </div>
+        </div>
+
+        <div id="tab-memory" class="rtab-body">
+          <div class="diff-toolbar">
+            <span id="mem-path" class="muted-text" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">项目长期记忆 (MEMORY.md)</span>
+            <button id="btn-mem-save" class="mini-btn">保存记忆</button>
+          </div>
+          <div class="muted-text" style="font-size:11.5px;line-height:1.45">
+            写入当前项目的架构约定、构建命令、代码规范或避坑事项后，所有新对话与同席伙伴将自动读取（留空时零额外 Token 开销）。
+          </div>
+          <textarea id="mem-editor" class="mem-editor" placeholder="例如：&#10;- 本项目使用 Python 3.12 + FastAPI&#10;- 运行测试命令：pytest -q&#10;- 禁止直接修改生产配置目录…"></textarea>
         </div>
 
         <div id="tab-plugins" class="rtab-body">

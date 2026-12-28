@@ -10,7 +10,7 @@ from typing import Any
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -22,6 +22,7 @@ from .attachments import (
     reveal_in_explorer,
     save_uploaded_bytes,
 )
+from .browser_proxy import fetch_design_proxy_page
 from .cli_installer import INSTALLABLE_CLI_ENGINES, CliInstallerManager
 from .codex_adapter import CodexAdapter
 from .coordinator import Coordinator
@@ -32,10 +33,13 @@ from .live_realtime import (
     save_realtime_config,
 )
 from .paths import get_frontend_dir
+from .platform_compat import get_arch_name, get_os_name, get_platform_tag, is_windows
+from .remote_access import REMOTE_COOKIE_NAME, RemoteAccessManager
 from .store import Store
 from .updater import AutoUpdater
 from .version import APP_VERSION
 from .voice import DEFAULT_VOICE_BY_ENGINE, NEURAL_VOICES, synthesize_speech, transcribe_audio
+from .worktree_mgr import GitWorktreeManager, WorkspaceMemoryManager, WorkspaceTerminalManager
 
 FRONTEND_DIR = get_frontend_dir()
 
@@ -48,10 +52,109 @@ app.add_middleware(
 )
 
 
+_REMOTE_PAIR_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+<title>星屿 · Aether 远程安全配对</title>
+<style>
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+         background:#f6f6f4; color:#1c1c1a; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei UI",sans-serif; padding:16px; }
+  .card { width:100%; max-width:380px; background:#fff; border:1px solid #e5e5e0; border-radius:16px;
+          padding:24px; box-shadow:0 12px 32px rgba(0,0,0,.08); }
+  h1 { margin:0 0 6px; font-size:18px; }
+  p { margin:0 0 16px; font-size:13px; color:#6b6b66; line-height:1.5; }
+  input { width:100%; box-sizing:border-box; height:40px; border:1px solid #d4d4ce; border-radius:10px;
+          padding:0 12px; font-size:14px; outline:none; margin-bottom:12px; }
+  input:focus { border-color:#5b8def; }
+  button { width:100%; height:40px; border:none; border-radius:10px; background:#1b1d24; color:#fff;
+           font-size:14px; font-weight:600; cursor:pointer; }
+  .err { color:#dc2626; font-size:12px; margin-bottom:10px; min-height:16px; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>星屿 · Aether 远程安全配对</h1>
+    <p>请输入宿主机桌面端「📱 远程连入」弹窗显示的配对令牌，或直接用手机扫描二维码免密接入。</p>
+    <div id="err" class="err"></div>
+    <input id="tok" type="password" placeholder="粘贴配对令牌…" autocomplete="off" />
+    <button id="go" type="button">验证并进入工作台</button>
+  </div>
+  <script>
+    const btn = document.getElementById("go");
+    const inp = document.getElementById("tok");
+    const err = document.getElementById("err");
+    async function submit() {
+      err.textContent = "";
+      const token = inp.value.trim();
+      if (!token) { err.textContent = "请输入配对令牌"; return; }
+      btn.disabled = true; btn.textContent = "验证中…";
+      try {
+        const r = await fetch("/api/remote/pair", {
+          method: "POST", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({ token })
+        });
+        if (!r.ok) {
+          const j = await r.json().catch(() => ({}));
+          err.textContent = j.detail || "令牌无效或远程访问未开启";
+          btn.disabled = false; btn.textContent = "验证并进入工作台";
+          return;
+        }
+        location.href = "/";
+      } catch (e) {
+        err.textContent = "网络请求失败：" + e;
+        btn.disabled = false; btn.textContent = "验证并进入工作台";
+      }
+    }
+    btn.onclick = submit;
+    inp.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
+  </script>
+</body>
+</html>"""
+
+
 @app.middleware("http")
-async def disable_static_cache(request: Request, call_next):
-    resp = await call_next(request)
+async def remote_auth_and_cache_middleware(request: Request, call_next):
     p = request.url.path
+    client_host = request.client.host if request.client else "127.0.0.1"
+
+    # Handle one-click QR pairing URL `/?pair=<token>`
+    pair_tok = request.query_params.get("pair")
+    if p == "/" and pair_tok:
+        if remote_access.is_enabled and remote_access.verify_token(pair_tok):
+            sid = remote_access.create_session(
+                client_ip=client_host,
+                user_agent=request.headers.get("user-agent", ""),
+            )
+            redir = RedirectResponse(url="/", status_code=302)
+            redir.set_cookie(
+                REMOTE_COOKIE_NAME,
+                sid,
+                httponly=True,
+                samesite="lax",
+                max_age=7 * 24 * 3600,
+            )
+            return redir
+        return HTMLResponse(_REMOTE_PAIR_HTML, status_code=401)
+
+    # Allow pairing endpoint and PWA manifest/icons without auth
+    if p not in ("/api/remote/pair", "/static/manifest.json", "/static/favicon.svg"):
+        authed = remote_access.is_request_authorized(
+            client_host=client_host,
+            cookie_sid=request.cookies.get(REMOTE_COOKIE_NAME),
+            auth_header=request.headers.get("authorization"),
+            query_token=request.query_params.get("token"),
+        )
+        if not authed:
+            if p.startswith("/api/"):
+                return JSONResponse(
+                    {"detail": "远程访问未授权，请先扫描桌面端二维码或输入配对令牌"},
+                    status_code=401,
+                )
+            return HTMLResponse(_REMOTE_PAIR_HTML, status_code=401)
+
+    resp = await call_next(request)
     if p == "/" or p.startswith("/static/"):
         resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
         resp.headers["Pragma"] = "no-cache"
@@ -96,8 +199,20 @@ class ConnectionHub:
 hub = ConnectionHub()
 extra_engines.set_event_broadcast(hub.broadcast)
 account_pool = AccountPoolManager(store, agy, codex, hub.broadcast, extra=extra_engines)
+worktree_mgr = GitWorktreeManager()
+memory_mgr = WorkspaceMemoryManager()
+terminal_mgr = WorkspaceTerminalManager(hub.broadcast)
+remote_access = RemoteAccessManager(store)
+remote_access.attach_app(app)
 coordinator = Coordinator(
-    store, codex, agy, hub.broadcast, extra=extra_engines, account_pool=account_pool
+    store,
+    codex,
+    agy,
+    hub.broadcast,
+    extra=extra_engines,
+    account_pool=account_pool,
+    worktree_mgr=worktree_mgr,
+    memory_mgr=memory_mgr,
 )
 updater = AutoUpdater(store, hub.broadcast)
 
@@ -239,6 +354,7 @@ def _trigger_bg_pool_refresh() -> asyncio.Task[None]:
 
 @app.on_event("shutdown")
 async def on_shutdown() -> None:
+    remote_access.shutdown()
     await asyncio.gather(
         codex.stop(),
         agy.stop(),
@@ -251,6 +367,15 @@ async def on_shutdown() -> None:
 
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket) -> None:
+    client_host = ws.client.host if ws.client else "127.0.0.1"
+    if not remote_access.is_request_authorized(
+        client_host=client_host,
+        cookie_sid=ws.cookies.get(REMOTE_COOKIE_NAME),
+        auth_header=ws.headers.get("authorization"),
+        query_token=ws.query_params.get("token"),
+    ):
+        await ws.close(code=4401)
+        return
     await hub.connect(ws)
     try:
         while True:
@@ -709,6 +834,7 @@ class CreateRoomRequest(BaseModel):
     workspace_dir: str = ""
     collab_mode: str = "natural"
     thought_share: str = "facts"
+    worktree_mode: bool = False
 
 
 @app.get("/api/rooms")
@@ -729,14 +855,21 @@ async def api_create_room(req: CreateRoomRequest) -> dict[str, Any]:
     kind = req.kind
     if valid_members:
         kind = "group" if len(valid_members) > 1 else valid_members[0]
+    ws_clean = req.workspace_dir.strip()
+    wt_enabled = bool(req.worktree_mode)
+    if wt_enabled:
+        repo_root = worktree_mgr.get_git_root(ws_clean or str(store._default_ws_dir() if hasattr(store, "_default_ws_dir") else ""))
+        if not repo_root or not worktree_mgr.has_head_commit(repo_root):
+            wt_enabled = False
     room = store.create_room(
         title=req.title.strip() or "新对话",
         kind=kind,
         members=valid_members,
         relay_order=req.relay_order,
-        workspace_dir=req.workspace_dir.strip(),
+        workspace_dir=ws_clean,
         collab_mode=req.collab_mode,
         thought_share=req.thought_share,
+        worktree_mode=wt_enabled,
     )
     await hub.broadcast({"type": "rooms_updated"})
     return {"room": room}
@@ -744,7 +877,11 @@ async def api_create_room(req: CreateRoomRequest) -> dict[str, Any]:
 
 @app.delete("/api/rooms/{room_id}")
 async def api_delete_room(room_id: str) -> dict[str, Any]:
+    room = store.get_room(room_id)
     await coordinator.stop_room(room_id)
+    await terminal_mgr.stop_command(room_id)
+    if room:
+        worktree_mgr.cleanup_room_worktrees(room_id, room["workspace_dir"])
     store.delete_room(room_id)
     await hub.broadcast({"type": "rooms_updated"})
     return {"ok": True}
@@ -758,6 +895,7 @@ class UpdateRoomRequest(BaseModel):
     workspace_dir: str | None = None
     collab_mode: str | None = None
     thought_share: str | None = None
+    worktree_mode: bool | None = None
     blind_proposal: bool | None = None
     codex_model: str | None = None
     codex_effort: str | None = None
@@ -780,6 +918,19 @@ async def api_update_room(room_id: str, req: UpdateRoomRequest) -> dict[str, Any
         for k, v in req.model_dump(exclude={"emit_divider"}).items()
         if v is not None
     }
+    if "worktree_mode" in updates and updates["worktree_mode"]:
+        ws_dir = updates.get("workspace_dir") or before["workspace_dir"]
+        repo_root = worktree_mgr.get_git_root(ws_dir)
+        if not repo_root:
+            raise HTTPException(400, "当前工作区目录不是 Git 仓库，无法开启 Worktree 分支隔离")
+        if not worktree_mgr.has_head_commit(repo_root):
+            raise HTTPException(400, "当前 Git 仓库尚未有任何提交（HEAD 为空），请先 commit 一次后再开启分支隔离")
+        if not before.get("worktree_mode"):
+            updates["codex_thread_id"] = None
+            updates["agy_session_id"] = None
+    elif "worktree_mode" in updates and not updates["worktree_mode"] and before.get("worktree_mode"):
+        updates["codex_thread_id"] = None
+        updates["agy_session_id"] = None
     if "members" in updates:
         allowed_ids = {"codex", "antigravity", "claude", "muse", "deepseek", "doubao"}
         deduped: list[str] = []
@@ -851,6 +1002,21 @@ async def api_update_room(room_id: str, req: UpdateRoomRequest) -> dict[str, Any
                     "",
                 )
             )
+        if "worktree_mode" in updates and bool(updates["worktree_mode"]) != bool(before.get("worktree_mode", False)):
+            if updates["worktree_mode"]:
+                notices.append(
+                    (
+                        "已开启「Git Worktree 分支隔离」：同席伙伴将在各自独立分支目录中并行修改代码，互不覆盖文件。",
+                        "可在右侧「工作区变更」面板按伙伴切换审阅各分支 Diff、添加行级批注或一键合并回主分支。",
+                    )
+                )
+            else:
+                notices.append(
+                    (
+                        "已切回「共享工作区模式」：所有伙伴直接在当前主工作区目录中协作。",
+                        "",
+                    )
+                )
         if "members" in updates and set(updates["members"]) != set(before["members"]):
             member_labels = {
                 "codex": "Codex",
@@ -1087,11 +1253,216 @@ def api_fs_preview(path: str) -> FileResponse:
 
 
 @app.get("/api/rooms/{room_id}/git")
-def api_room_git(room_id: str) -> dict[str, Any]:
+def api_room_git(room_id: str, target: str = "main") -> dict[str, Any]:
     room = store.get_room(room_id)
     if not room:
         raise HTTPException(404, "Room not found")
-    return coordinator.get_workspace_git_diff(room["workspace_dir"])
+    return worktree_mgr.get_diff_for_target(room_id, room["workspace_dir"], target=target)
+
+
+@app.get("/api/rooms/{room_id}/worktrees")
+def api_room_worktrees(room_id: str) -> dict[str, Any]:
+    room = store.get_room(room_id)
+    if not room:
+        raise HTTPException(404, "Room not found")
+    info = worktree_mgr.list_room_worktrees(room_id, room["workspace_dir"], room.get("members"))
+    info["worktree_mode"] = bool(room.get("worktree_mode", False))
+    return info
+
+
+class WorktreeMergeRequest(BaseModel):
+    cleanup_after: bool = False
+
+
+@app.post("/api/rooms/{room_id}/worktrees/{engine}/merge")
+async def api_merge_worktree(
+    room_id: str, engine: str, req: WorktreeMergeRequest | None = None
+) -> dict[str, Any]:
+    room = store.get_room(room_id)
+    if not room:
+        raise HTTPException(404, "Room not found")
+    res = await asyncio.to_thread(
+        worktree_mgr.merge_worktree,
+        room_id,
+        room["workspace_dir"],
+        engine,
+        cleanup_after=bool(req.cleanup_after) if req else False,
+    )
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error") or "合并失败")
+    if res.get("merged"):
+        div = store.add_message(
+            room_id=room_id,
+            sender="system",
+            kind="divider",
+            content=res.get("message") or f"已合并 {engine} 分支到主工作区",
+        )
+        await hub.broadcast({"type": "message_created", "message": div})
+    await hub.broadcast({"type": "worktrees_updated", "room_id": room_id})
+    return res
+
+
+@app.delete("/api/rooms/{room_id}/worktrees/{engine}")
+async def api_delete_worktree(room_id: str, engine: str) -> dict[str, Any]:
+    room = store.get_room(room_id)
+    if not room:
+        raise HTTPException(404, "Room not found")
+    res = await asyncio.to_thread(
+        worktree_mgr.remove_worktree, room_id, room["workspace_dir"], engine, delete_branch=True
+    )
+    await hub.broadcast({"type": "worktrees_updated", "room_id": room_id})
+    return res
+
+
+# ---------- Workspace Memory (MEMORY.md) ----------
+
+class MemorySaveRequest(BaseModel):
+    content: str = ""
+
+
+@app.get("/api/rooms/{room_id}/memory")
+def api_get_memory(room_id: str) -> dict[str, Any]:
+    room = store.get_room(room_id)
+    if not room:
+        raise HTTPException(404, "Room not found")
+    return memory_mgr.read_memory(room["workspace_dir"])
+
+
+@app.put("/api/rooms/{room_id}/memory")
+def api_save_memory(room_id: str, req: MemorySaveRequest) -> dict[str, Any]:
+    room = store.get_room(room_id)
+    if not room:
+        raise HTTPException(404, "Room not found")
+    return memory_mgr.write_memory(room["workspace_dir"], req.content)
+
+
+# ---------- Workspace Interactive Terminal ----------
+
+class TerminalRunRequest(BaseModel):
+    command: str
+    target: str = "main"
+
+
+@app.get("/api/rooms/{room_id}/terminal")
+def api_terminal_history(room_id: str) -> dict[str, Any]:
+    return terminal_mgr.get_history(room_id)
+
+
+@app.post("/api/rooms/{room_id}/terminal/run")
+async def api_terminal_run(room_id: str, req: TerminalRunRequest) -> dict[str, Any]:
+    room = store.get_room(room_id)
+    if not room:
+        raise HTTPException(404, "Room not found")
+    cwd = room["workspace_dir"]
+    target_label = "主工作区"
+    t = (req.target or "main").strip()
+    if t and t != "main":
+        wt_dir = worktree_mgr.worktree_dir_for(room_id, t)
+        if wt_dir.is_dir():
+            cwd = str(wt_dir)
+            target_label = f"{t} 分支"
+    try:
+        return await terminal_mgr.run_command(room_id, cwd, req.command, target_label=target_label)
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/rooms/{room_id}/terminal/stop")
+async def api_terminal_stop(room_id: str) -> dict[str, Any]:
+    stopped = await terminal_mgr.stop_command(room_id)
+    return {"ok": True, "stopped": stopped}
+
+
+@app.delete("/api/rooms/{room_id}/terminal")
+def api_terminal_clear(room_id: str) -> dict[str, Any]:
+    terminal_mgr.clear_history(room_id)
+    return {"ok": True}
+
+
+# ---------- Built-in Browser Design Mode Proxy ----------
+
+@app.get("/api/browser/proxy")
+async def api_browser_proxy(url: str, design: bool = True) -> Response:
+    try:
+        body, ctype, status = await fetch_design_proxy_page(url, design_enabled=design)
+        return Response(content=body, media_type=ctype, status_code=status)
+    except Exception as exc:
+        err_html = (
+            f"<html><body style='font-family:sans-serif;padding:24px;color:#333'>"
+            f"<h3>无法加载预览页</h3><p>{str(exc)}</p>"
+            f"<p style='color:#666;font-size:12px'>提示：可尝试点击右上角「弹出」在独立窗口中打开该网址。</p></body></html>"
+        )
+        return HTMLResponse(err_html, status_code=502)
+
+
+# ---------- Platform Info & Secure Remote / Mobile QR Pairing ----------
+
+@app.get("/api/system/platform")
+def api_system_platform() -> dict[str, Any]:
+    return {
+        "os": get_os_name(),
+        "arch": get_arch_name(),
+        "platform_tag": get_platform_tag(),
+        "supports_wsl": is_windows(),
+        "version": APP_VERSION,
+    }
+
+
+@app.get("/api/remote/status")
+def api_remote_status() -> dict[str, Any]:
+    return remote_access.get_status()
+
+
+class RemoteToggleRequest(BaseModel):
+    enabled: bool
+    port: int | None = None
+
+
+@app.post("/api/remote/toggle")
+async def api_remote_toggle(req: RemoteToggleRequest) -> dict[str, Any]:
+    try:
+        if req.enabled:
+            st = await asyncio.to_thread(remote_access.enable_lan_access, req.port)
+        else:
+            st = await asyncio.to_thread(remote_access.disable_lan_access)
+        await hub.broadcast({"type": "remote_status_updated", "status": st})
+        return st
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/remote/rotate")
+async def api_remote_rotate() -> dict[str, Any]:
+    remote_access.rotate_token()
+    st = remote_access.get_status()
+    await hub.broadcast({"type": "remote_status_updated", "status": st})
+    return st
+
+
+class RemotePairRequest(BaseModel):
+    token: str
+
+
+@app.post("/api/remote/pair")
+def api_remote_pair(request: Request, req: RemotePairRequest) -> JSONResponse:
+    if not remote_access.is_enabled:
+        raise HTTPException(403, "宿主机尚未开启远程访问")
+    if not remote_access.verify_token(req.token):
+        raise HTTPException(401, "配对令牌无效")
+    client_host = request.client.host if request.client else ""
+    sid = remote_access.create_session(
+        client_ip=client_host,
+        user_agent=request.headers.get("user-agent", ""),
+    )
+    resp = JSONResponse({"ok": True})
+    resp.set_cookie(
+        REMOTE_COOKIE_NAME,
+        sid,
+        httponly=True,
+        samesite="lax",
+        max_age=7 * 24 * 3600,
+    )
+    return resp
 
 
 @app.get("/api/fs/suggest")
@@ -1181,6 +1552,15 @@ async def api_voice_tts(req: TtsRequest) -> Response:
 
 @app.websocket("/ws/live")
 async def ws_native_live(ws: WebSocket) -> None:
+    client_host = ws.client.host if ws.client else "127.0.0.1"
+    if not remote_access.is_request_authorized(
+        client_host=client_host,
+        cookie_sid=ws.cookies.get(REMOTE_COOKIE_NAME),
+        auth_header=ws.headers.get("authorization"),
+        query_token=ws.query_params.get("token"),
+    ):
+        await ws.close(code=4401)
+        return
     await ws.accept()
     try:
         init_raw = await ws.receive_text()

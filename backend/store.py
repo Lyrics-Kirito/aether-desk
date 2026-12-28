@@ -73,6 +73,7 @@ class Store:
                     workspace_dir TEXT NOT NULL DEFAULT '',
                     collab_mode TEXT NOT NULL DEFAULT 'natural', -- 'natural' | 'relay'
                     thought_share TEXT NOT NULL DEFAULT 'facts', -- 'facts' | 'digest' | 'off'
+                    worktree_mode INTEGER NOT NULL DEFAULT 0, -- 0=shared workspace, 1=isolated per-agent git worktrees
                     blind_proposal INTEGER NOT NULL DEFAULT 0,
                     codex_thread_id TEXT DEFAULT NULL,
                     agy_session_id TEXT DEFAULT NULL,
@@ -137,6 +138,11 @@ class Store:
             if "thought_share" not in cols:
                 cur.execute(
                     "ALTER TABLE rooms ADD COLUMN thought_share TEXT NOT NULL DEFAULT 'facts'"
+                )
+                self._conn.commit()
+            if "worktree_mode" not in cols:
+                cur.execute(
+                    "ALTER TABLE rooms ADD COLUMN worktree_mode INTEGER NOT NULL DEFAULT 0"
                 )
                 self._conn.commit()
 
@@ -207,6 +213,7 @@ class Store:
         d["relay_order"] = normalize_relay_order(members, raw_relay)
         d["collab_mode"] = normalize_collab_mode(d.get("collab_mode"))
         d["thought_share"] = normalize_thought_share(d.get("thought_share"))
+        d["worktree_mode"] = bool(d.get("worktree_mode", 0))
         d["blind_proposal"] = bool(d.get("blind_proposal", 0))
         return d
 
@@ -242,6 +249,7 @@ class Store:
         workspace_dir: str = "",
         collab_mode: str = "natural",
         thought_share: str = "facts",
+        worktree_mode: bool = False,
         codex_model: str = "gpt-6.3-astra-fast",
         codex_effort: str = "medium",
         codex_approval: str = "never",
@@ -269,9 +277,9 @@ class Store:
                 """
                 INSERT INTO rooms (
                     id, title, kind, members_json, relay_order_json, workspace_dir, collab_mode,
-                    thought_share, codex_model, codex_effort, codex_approval, codex_sandbox,
+                    thought_share, worktree_mode, codex_model, codex_effort, codex_approval, codex_sandbox,
                     agy_model, agy_effort, agy_mode, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     rid,
@@ -282,6 +290,7 @@ class Store:
                     workspace_dir,
                     norm_mode,
                     norm_share,
+                    1 if worktree_mode else 0,
                     codex_model,
                     codex_effort,
                     codex_approval,
@@ -305,6 +314,7 @@ class Store:
             "workspace_dir",
             "collab_mode",
             "thought_share",
+            "worktree_mode",
             "blind_proposal",
             "codex_thread_id",
             "agy_session_id",
@@ -352,6 +362,9 @@ class Store:
                 elif k == "thought_share":
                     sets.append("thought_share = ?")
                     vals.append(normalize_thought_share(v))
+                elif k == "worktree_mode":
+                    sets.append("worktree_mode = ?")
+                    vals.append(1 if v else 0)
                 elif k == "blind_proposal":
                     sets.append("blind_proposal = ?")
                     vals.append(1 if v else 0)

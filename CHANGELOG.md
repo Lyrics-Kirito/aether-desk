@@ -2,6 +2,22 @@
 
 记录「星屿 · Aether」从初始版本到当前版本的完整迭代历程。
 
+## v2.0.0 (2026-12-28)
+- **里程碑一 · 工程化多智能体并行开发工作台（零冲突协作 + 行级审查 + 终端 + 记忆 + 视觉拾取）**：
+  - **可选 Git Worktree 隔离分支并行模式（`🌿 Worktree 隔离`）**：按群自由开关，开启后每位智能体自动分配独立的 `git worktree` 与隔离分支（`aether/<room>/<engine>`，存放于 `<data_dir>/worktrees` 绝不污染主仓库目录），Codex / Antigravity / Claude Code / Muse 可同时修改同一仓库而零文件冲突；右侧 Diff 面板支持按成员切换查看各分支完整改动（含新增未追踪文件），并提供安全 **「一键合并回主分支」**（冲突自动 `merge --abort` 保主分支干净）与 **「清理分支」**；
+  - **交互式行级 Diff 代码审查与批注**：代码改动卡片带真实行号、增删统计与悬停 `+` 行内评审批注框，支持收集多条 `file:line` 批注后一键定向 `@某伙伴` 或发给全员自动按批注逐条修订；
+  - **右侧集成工作区终端（`终端`）**：支持在主工作区或任意智能体 Worktree 分支中实时执行 `git` / `pytest` / `npm` / `python` 等命令，WebSocket 实时 UTF-8 流式输出、一键中止、历史命令上下键回溯与一键将终端输出回传给伙伴排错；
+  - **项目长期记忆（`记忆 · MEMORY.md`）**：按工作区持久化存储项目架构规范、常用命令与避坑指南，内容非空时自动注入新对话上下文（留空则 0 额外 token 消耗）；
+  - **内置浏览器 Design Mode 视觉元素拾取**：开启 Design Mode 后通过本地轻量代理注入可视化元素高亮层，在预览页悬停并点击任意组件即可捕获精准 CSS 选择器、尺寸、核心计算样式与精简 HTML，以胶囊附着至输入框一键让伙伴精准修改 UI。
+- **里程碑二 · 本地优先远程控制、手机扫码随身掌控（PWA）与 24h 无头服务端模式**：
+  - **桌面端按需局域网远程连入（顶栏 📱 图标）**：默认关闭零端口暴露；开启后按需启动独立 `0.0.0.0` 安全端口并使用纯 Python 零外部依赖离线生成的加密配对二维码（ISO/IEC 18004），手机 / 平板 / 其他电脑扫码即通过 `HttpOnly` 会话 Cookie 连入工作台，支持随时 **「重置配对码」** 一键秒踢所有旧设备；
+  - **移动端自适应 PWA 体验**：新增 `manifest.json`（支持添加到 iOS / Android 主屏幕作为独立应用）、`≤820px` 窄屏自动切换为抽屉式侧边栏，且在浏览器 / macOS / Linux / 手机访问时自动隐藏 Windows 专属窗控按钮；
+  - **无头服务端模式（`Aether --serve` / `Aether serve`）**：支持在云服务器或家中常开主机运行 24 小时无头服务，终端直接输出配对链接与离线 ASCII 二维码，所有数据与凭据 100% 保留在您自己的设备（零第三方云中转）。
+- **里程碑三 · Windows / macOS / Linux 三端原生跨平台架构与自动化 3-OS CI 发布**：
+  - 全新 `backend/platform_compat.py` 跨平台兼容层：统一适配三端系统代理探测（Windows 注册表 / macOS `scutil --proxy` / Linux `gsettings`）、文件管理器定位与默认打开（`explorer` / `open -R` / `xdg-open`）、三端原生 Shell 与数据目录、POSIX 单实例文件锁与 POSIX 微补丁热更脚本（`apply_patch.sh`）；
+  - 四大官方 CLI 一键安装器升级支持 Windows / macOS（arm64 & x64）/ Linux 自动匹配对应架构二进制包并自动解压赋权；
+  - 新增跨平台独立打包脚本与 GitHub Actions 3-OS 流水线模板（`scripts/build_unix.py` + `packaging/github-release-workflow.yml`），支持产出 Windows（`.exe` + 热更包）、macOS Apple Silicon（`.dmg` + `.zip`）与 Linux x86_64（`.tar.gz`）三端完整发行版。
+
 ## v1.6.5 (2026-12-17)
 - **四大官方 CLI 弹窗内一键下载提速升级（16 线程 HTTP Range 并行加速 + 竞速聚合）**：
   - 升级 `CliInstallerManager` 下载内核：对 Antigravity (`agy.exe`)、Codex (`codex.exe`)、Claude Code (`claude.exe`)、Muse (`muse`) 等 ≥ 2 MB 官方二进制先执行 128 KB 轻量测速探活，自动启用 **16 并发 HTTP Range 切片并行下载**（512 KB 分片动态抢占调度），大幅压榨带宽上限；

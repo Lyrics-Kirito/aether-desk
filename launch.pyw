@@ -1,7 +1,14 @@
-"""Standalone Frameless Windows Desktop Launcher for 星屿 · Aether (FastAPI + Edge WebView2)."""
+"""Standalone Cross-Platform Desktop & Headless Server Launcher for 星屿 · Aether.
+
+- Windows: Frameless Win32 DWM animated window + Edge WebView2 (HiDPI Per-Monitor V2)
+- macOS: Native Cocoa WKWebView desktop window
+- Linux: Native WebKitGTK window (with automatic browser fallback if GUI unavailable)
+- All OSes Headless Server: `Aether --serve [--host 0.0.0.0] [--port 18765]` with QR pairing
+"""
 
 from __future__ import annotations
 
+import argparse
 import ctypes
 import json
 import os
@@ -10,8 +17,13 @@ import subprocess
 import sys
 import threading
 import time
+import webbrowser
 from pathlib import Path
 from typing import Any
+
+IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
+_POSIX_LOCK_FD: Any = None
 
 APP_TITLE = "星屿 · Aether"
 APP_USER_MODEL_ID = "Aether.StarIsle.Desktop.1"
@@ -37,6 +49,8 @@ _WNDPROC_CB: Any = None
 
 def _enable_dpi_awareness() -> None:
     """Use Per-Monitor V2 DPI awareness so Win32 rects & work-area coords are exact physical pixels."""
+    if not IS_WIN:
+        return
     try:
         u32 = ctypes.windll.user32
         u32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
@@ -222,8 +236,46 @@ def _acquire_single_instance() -> bool:
         return True
 
 
-if __name__ == "__main__" and not _acquire_single_instance():
-    sys.exit(0)
+def _parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
+    args = list(sys.argv[1:] if argv is None else argv)
+    # Allow both `Aether serve` and `Aether --serve`
+    if args and args[0].lower() == "serve":
+        args[0] = "--serve"
+    p = argparse.ArgumentParser(add_help=True, prog="aether")
+    p.add_argument("--serve", action="store_true", help="Run as headless HTTP/WebSocket server (for VPS / remote / mobile)")
+    p.add_argument("--host", default="0.0.0.0", help="Bind host in --serve mode (default: 0.0.0.0)")
+    p.add_argument("--port", type=int, default=18765, help="Bind port in --serve mode (default: 18765)")
+    p.add_argument("--open-browser", action="store_true", help="Open local browser automatically in --serve mode")
+    ns, _unknown = p.parse_known_args(args)
+    return ns
+
+
+_CLI_ARGS = _parse_cli_args() if __name__ == "__main__" else argparse.Namespace(serve=False, host="0.0.0.0", port=18765, open_browser=False)
+
+
+def _acquire_posix_single_instance() -> bool:
+    global _POSIX_LOCK_FD
+    if os.environ.get("AETHER_ALLOW_MULTI") == "1":
+        return True
+    try:
+        import fcntl
+        lock_path = Path.home() / ".aether_single_instance.lock"
+        fh = open(lock_path, "w")
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fh.write(str(os.getpid()))
+        fh.flush()
+        _POSIX_LOCK_FD = fh
+        return True
+    except BlockingIOError:
+        return False
+    except Exception:
+        return True
+
+
+if __name__ == "__main__" and not _CLI_ARGS.serve:
+    ok_single = _acquire_single_instance() if IS_WIN else _acquire_posix_single_instance()
+    if not ok_single:
+        sys.exit(0)
 
 
 def _install_hotpatch_loader() -> None:
@@ -944,7 +996,131 @@ class DesktopBridge:
             return False
 
 
+def _run_headless_server(host: str, port: int, open_browser: bool = False) -> None:
+    """Run 星屿 · Aether as a 24/7 headless server (e.g. `aether serve`) with QR pairing."""
+    import uvicorn
+    from backend.remote_access import render_qr_ascii
+    from backend.server import app, remote_access
+
+    remote_access.configure_headless(host=host, port=port)
+    st = remote_access.get_status()
+    local_url = f"http://127.0.0.1:{port}/"
+    print("=" * 64)
+    print(f"  {APP_TITLE} — Headless Server Mode (aether serve)")
+    print(f"  Local URL   : {local_url}")
+    if st.get("enabled"):
+        print(f"  LAN / Mobile: {st['pair_url']}")
+        print(f"  Pair Token  : {remote_access.token}")
+        print("\n  Scan with phone / tablet browser (same LAN or VPN):")
+        try:
+            print(render_qr_ascii(st["pair_url"]))
+        except Exception:
+            pass
+    print("=" * 64, flush=True)
+    if open_browser:
+        threading.Timer(1.2, lambda: webbrowser.open(local_url)).start()
+    uvicorn.run(app, host=host, port=port, log_level="info", loop="asyncio")
+
+
+def _run_posix_desktop() -> None:
+    """Native macOS (WKWebView) / Linux (WebKitGTK) desktop mode with browser fallback."""
+    get_default_workspace_dir().mkdir(parents=True, exist_ok=True)
+    port = _find_free_port(18765)
+    backend_state: dict[str, Any] = {"server": None, "updater": None, "error": None}
+    backend_ready = threading.Event()
+
+    def _boot_backend() -> None:
+        try:
+            import uvicorn
+            from backend.server import app, updater
+
+            backend_state["updater"] = updater
+            config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", loop="asyncio")
+            server = uvicorn.Server(config)
+            backend_state["server"] = server
+            threading.Thread(target=server.run, daemon=True).start()
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    if s.connect_ex(("127.0.0.1", port)) == 0:
+                        break
+                time.sleep(0.02)
+        except Exception as exc:
+            backend_state["error"] = exc
+        finally:
+            backend_ready.set()
+
+    threading.Thread(target=_boot_backend, daemon=True).start()
+    backend_ready.wait(timeout=15.0)
+    if backend_state.get("error") is not None:
+        raise backend_state["error"]
+
+    url = f"http://127.0.0.1:{port}/"
+    try:
+        import webview
+
+        class _PosixBridge:
+            def __init__(self) -> None:
+                self._main_window: Any = None
+
+            def pick_files(self) -> list[str]:
+                if not self._main_window:
+                    return []
+                res = self._main_window.create_file_dialog(webview.OPEN_DIALOG, allow_multiple=True)
+                return list(res) if res else []
+
+            def pick_folder(self) -> str:
+                if not self._main_window:
+                    return ""
+                res = self._main_window.create_file_dialog(webview.FOLDER_DIALOG)
+                return res[0] if res else ""
+
+            def open_browser_window(self, target_url: str) -> bool:
+                webbrowser.open(target_url)
+                return True
+
+        bridge = _PosixBridge()
+        win = webview.create_window(
+            APP_TITLE,
+            url=url,
+            js_api=bridge,
+            width=DEFAULT_LOGICAL_W,
+            height=DEFAULT_LOGICAL_H,
+            min_size=(MIN_WIN_W, MIN_WIN_H),
+            resizable=True,
+        )
+        bridge._main_window = win
+        upd = backend_state.get("updater")
+        if upd is not None:
+            upd.set_shutdown_callback(lambda: win.destroy())
+        webview.start(debug=False)
+    except Exception:
+        # Graceful fallback on Linux desktops without WebKitGTK installed
+        print(f"{APP_TITLE} running at {url} (opening system browser…)", flush=True)
+        webbrowser.open(url)
+        try:
+            while True:
+                time.sleep(1.0)
+        except KeyboardInterrupt:
+            pass
+    finally:
+        srv = backend_state.get("server")
+        if srv is not None:
+            try:
+                srv.should_exit = True
+            except Exception:
+                pass
+        os._exit(0)
+
+
 def main() -> None:
+    if _CLI_ARGS.serve:
+        _run_headless_server(_CLI_ARGS.host, _CLI_ARGS.port, _CLI_ARGS.open_browser)
+        return
+    if not IS_WIN:
+        _run_posix_desktop()
+        return
+
     global _OWN_HWND, _WINDOW_POSITIONED, _LAST_NORMAL_BOUNDS
 
     _set_app_user_model_id()

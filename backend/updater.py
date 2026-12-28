@@ -22,6 +22,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import zipfile
 from pathlib import Path
@@ -31,6 +32,7 @@ from urllib.parse import urlparse
 import httpx
 
 from .paths import get_app_dir, get_data_dir, is_frozen
+from .platform_compat import get_system_proxy_url, is_windows, open_path_default
 from .store import Store
 from .version import (
     APP_VERSION,
@@ -69,34 +71,8 @@ def is_newer_version(remote: str, current: str = APP_VERSION) -> bool:
 
 
 def _get_windows_system_proxy() -> str | None:
-    """Read active Windows system proxy (e.g. Clash 127.0.0.1:7890) from HKCU Registry or env."""
-    for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
-        v = (os.environ.get(k) or "").strip()
-        if v:
-            return v if re.match(r"^https?://", v, re.I) else f"http://{v}"
-    if os.name == "nt":
-        try:
-            import winreg
-
-            with winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-            ) as key:
-                enabled, _ = winreg.QueryValueEx(key, "ProxyEnable")
-                if int(enabled) == 1:
-                    server, _ = winreg.QueryValueEx(key, "ProxyServer")
-                    s = str(server or "").strip()
-                    if s:
-                        if "=" in s:
-                            parts = dict(
-                                p.split("=", 1) for p in s.split(";") if "=" in p
-                            )
-                            s = parts.get("https") or parts.get("http") or ""
-                        if s:
-                            return s if re.match(r"^https?://", s, re.I) else f"http://{s}"
-        except Exception:
-            pass
-    return None
+    """Read active system proxy on Windows (HKCU Registry), macOS (scutil), or Linux (env/gsettings)."""
+    return get_system_proxy_url()
 
 
 def _normalize_source(raw: str) -> tuple[str, str]:
@@ -1213,11 +1189,12 @@ class AutoUpdater:
                 zf.extractall(staging)
 
             new_ver = self._state.get("latest_version") or APP_VERSION
-            helper_ps1 = self.updates_dir / "apply_patch.ps1"
             cur_pid = os.getpid()
             allow_multi = "1" if os.environ.get("AETHER_ALLOW_MULTI") == "1" else ""
-            helper_ps1.write_text(
-                f"""$ErrorActionPreference = 'SilentlyContinue'
+            if is_windows():
+                helper_ps1 = self.updates_dir / "apply_patch.ps1"
+                helper_ps1.write_text(
+                    f"""$ErrorActionPreference = 'SilentlyContinue'
 $pidToWait = {cur_pid}
 for ($i = 0; $i -lt 50; $i++) {{
   if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{ break }}
@@ -1243,26 +1220,57 @@ Remove-Item -Path $src -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item -Path '{str(pkg).replace("'", "''")}' -Force -ErrorAction SilentlyContinue
 Remove-Item -Path $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
 """,
-                encoding="utf-8-sig",
-            )
-            subprocess.Popen(
-                [
-                    "powershell.exe",
-                    "-NoProfile",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-File",
-                    str(helper_ps1),
-                ],
-                creationflags=ps_flags,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                close_fds=True,
-            )
-        elif is_frozen():
+                    encoding="utf-8-sig",
+                )
+                subprocess.Popen(
+                    [
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                        str(helper_ps1),
+                    ],
+                    creationflags=ps_flags,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                )
+            else:
+                helper_sh = self.updates_dir / "apply_patch.sh"
+                exe_relaunch = str(Path(sys.executable).resolve())
+                helper_sh.write_text(
+                    f"""#!/bin/sh
+PID={cur_pid}
+for i in $(seq 1 50); do
+  kill -0 "$PID" 2>/dev/null || break
+  sleep 0.12
+done
+sleep 0.25
+rm -rf "{install_dir}/_internal/app_code/backend/__pycache__"
+cp -Rf "{staging}/." "{install_dir}/"
+nohup "{exe_relaunch}" >/dev/null 2>&1 &
+sleep 1
+rm -rf "{staging}" "{pkg}" "$0"
+""",
+                    encoding="utf-8",
+                )
+                try:
+                    os.chmod(helper_sh, 0o755)
+                except OSError:
+                    pass
+                subprocess.Popen(
+                    ["/bin/sh", str(helper_sh)],
+                    start_new_session=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                )
+        elif is_frozen() and is_windows():
             cmd = [
                 str(pkg),
                 "/VERYSILENT",
@@ -1273,7 +1281,7 @@ Remove-Item -Path $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyConti
             ]
             subprocess.Popen(cmd, creationflags=gui_flags, close_fds=True)
         else:
-            subprocess.Popen([str(pkg)], creationflags=gui_flags, close_fds=True)
+            open_path_default(str(pkg))
 
         if is_frozen():
             loop = asyncio.get_running_loop()

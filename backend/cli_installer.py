@@ -21,6 +21,7 @@ import platform
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import threading
 import time
@@ -31,7 +32,14 @@ from urllib.parse import urlparse
 
 import httpx
 
-from .codex_adapter import _get_windows_proxy_env
+from .platform_compat import (
+    get_arch_name,
+    get_os_name,
+    get_subprocess_kwargs,
+    get_system_proxy_env,
+    get_system_proxy_url,
+    is_windows,
+)
 from .version import FAST_MIRROR_PREFIXES
 
 CLI_SWARM_CONNS = 16
@@ -77,14 +85,7 @@ def _is_arm64() -> bool:
 
 
 def _get_proxy_url() -> str | None:
-    env = _get_windows_proxy_env()
-    return (
-        env.get("HTTPS_PROXY")
-        or env.get("https_proxy")
-        or env.get("HTTP_PROXY")
-        or env.get("http_proxy")
-        or None
-    )
+    return get_system_proxy_url()
 
 
 def _add_dir_to_user_path(dir_path: Path) -> None:
@@ -720,9 +721,12 @@ class CliInstallerManager:
     # ---------- Per-Engine Official Installers ----------
 
     async def _install_antigravity(self, client: httpx.AsyncClient) -> tuple[str, str, bool]:
-        plat = "windows_arm64" if _is_arm64() else "windows_amd64"
+        os_name = get_os_name()
+        arch = "arm64" if _is_arm64() else "amd64"
+        plat_prefix = "windows" if os_name == "windows" else ("darwin" if os_name == "macos" else "linux")
+        plat = f"{plat_prefix}_{arch}"
         manifest_url = f"https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/{plat}.json"
-        r = await client.get(manifest_url, headers={"User-Agent": "Aether-Desk-Installer/1.6"})
+        r = await client.get(manifest_url, headers={"User-Agent": "Aether-Desk-Installer/2.0"})
         r.raise_for_status()
         meta = r.json()
         version = str(meta.get("version") or "").strip()
@@ -731,11 +735,16 @@ class CliInstallerManager:
         if not dl_url:
             raise RuntimeError("未能从 Antigravity 官方清单解析下载地址")
 
-        local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        bin_dir = Path(local_app) / "agy" / "bin"
+        if is_windows():
+            local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+            bin_dir = Path(local_app) / "agy" / "bin"
+            bin_name = "agy.exe"
+        else:
+            bin_dir = Path.home() / ".local" / "bin"
+            bin_name = "agy"
         bin_dir.mkdir(parents=True, exist_ok=True)
-        staged = bin_dir / "agy.exe.new"
-        target = bin_dir / "agy.exe"
+        staged = bin_dir / f"{bin_name}.new"
+        target = bin_dir / bin_name
 
         sha_ok = await self._stream_download(
             client,
@@ -754,6 +763,8 @@ class CliInstallerManager:
         )
         if self._on_before_replace:
             await self._on_before_replace("antigravity")
+        if not is_windows():
+            os.chmod(staged, 0o755)
         os.replace(staged, target)
         _add_dir_to_user_path(bin_dir)
         return str(target), version, sha_ok
@@ -764,18 +775,26 @@ class CliInstallerManager:
             api_url,
             headers={
                 "Accept": "application/vnd.github+json",
-                "User-Agent": "Aether-Desk-Installer/1.6",
+                "User-Agent": "Aether-Desk-Installer/2.0",
             },
         )
         r.raise_for_status()
         rel = r.json()
         version = str(rel.get("tag_name") or "").lstrip("vrust-").strip() or str(rel.get("name") or "")
         assets = rel.get("assets") or []
-        arch_tag = "aarch64-pc-windows-msvc" if _is_arm64() else "x86_64-pc-windows-msvc"
-        preferred_names = [
-            f"codex-{arch_tag}.exe.zip",
-            f"codex-{arch_tag}.exe",
-        ]
+        os_name = get_os_name()
+        if os_name == "windows":
+            arch_tag = "aarch64-pc-windows-msvc" if _is_arm64() else "x86_64-pc-windows-msvc"
+            preferred_names = [f"codex-{arch_tag}.exe.zip", f"codex-{arch_tag}.exe"]
+        elif os_name == "macos":
+            arch_tag = "aarch64-apple-darwin" if _is_arm64() else "x86_64-apple-darwin"
+            preferred_names = [f"codex-{arch_tag}.tar.gz", f"codex-{arch_tag}"]
+        else:
+            arch_tag = "aarch64-unknown-linux-musl" if _is_arm64() else "x86_64-unknown-linux-musl"
+            preferred_names = [
+                f"codex-{arch_tag}.tar.gz",
+                f"codex-{'aarch64' if _is_arm64() else 'x86_64'}-unknown-linux-gnu.tar.gz",
+            ]
         chosen = None
         for pname in preferred_names:
             for a in assets:
@@ -785,22 +804,29 @@ class CliInstallerManager:
             if chosen:
                 break
         if not chosen:
+            os_kw = "windows" if os_name == "windows" else ("darwin" if os_name == "macos" else "linux")
+            arch_kw = "aarch64" if _is_arm64() else "x86_64"
             for a in assets:
                 nm = str(a.get("name") or "").lower()
-                if "windows" in nm and (nm.endswith(".exe.zip") or nm.endswith(".exe")) and "x86_64" in nm:
+                if os_kw in nm and arch_kw in nm and (nm.endswith(".zip") or nm.endswith(".tar.gz") or nm.endswith(".exe")):
                     chosen = a
                     break
         if not chosen or not chosen.get("browser_download_url"):
-            raise RuntimeError("未能从 GitHub openai/codex 最新版本找到 Windows 可执行文件")
+            raise RuntimeError(f"未能从 GitHub openai/codex 最新版本找到 {os_name} ({get_arch_name()}) 可执行文件")
 
         dl_url = str(chosen["browser_download_url"])
-        asset_name = str(chosen.get("name") or "codex.exe.zip")
+        asset_name = str(chosen.get("name") or "codex.bin")
         asset_size = int(chosen.get("size") or 0)
 
-        local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        bin_dir = Path(local_app) / "OpenAI" / "Codex" / "bin"
+        if is_windows():
+            local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+            bin_dir = Path(local_app) / "OpenAI" / "Codex" / "bin"
+            bin_name = "codex.exe"
+        else:
+            bin_dir = Path.home() / ".local" / "bin"
+            bin_name = "codex"
         bin_dir.mkdir(parents=True, exist_ok=True)
-        target = bin_dir / "codex.exe"
+        target = bin_dir / bin_name
 
         tmp_dir = Path(tempfile.mkdtemp(prefix="aether_codex_"))
         try:
@@ -819,21 +845,35 @@ class CliInstallerManager:
                 stage="installing",
                 message="正在解压并安装 Codex CLI…",
             )
-            staged = bin_dir / "codex.exe.new"
+            staged = bin_dir / f"{bin_name}.new"
             if asset_name.lower().endswith(".zip"):
                 with zipfile.ZipFile(dl_file, "r") as zf:
                     exe_member = next(
-                        (n for n in zf.namelist() if n.lower().endswith(".exe")),
+                        (n for n in zf.namelist() if n.lower().endswith(".exe") or "codex" in Path(n).name.lower()),
                         None,
                     )
                     if not exe_member:
-                        raise RuntimeError("Codex 官方压缩包中未找到 .exe 文件")
+                        raise RuntimeError("Codex 官方压缩包中未找到可执行文件")
                     with zf.open(exe_member) as src, staged.open("wb") as dst:
+                        shutil.copyfileobj(src, dst)
+            elif asset_name.lower().endswith(".tar.gz"):
+                with tarfile.open(dl_file, "r:gz") as tf:
+                    member = next(
+                        (m for m in tf.getmembers() if m.isfile() and "codex" in Path(m.name).name.lower()),
+                        None,
+                    )
+                    if not member:
+                        raise RuntimeError("Codex 官方归档中未找到可执行文件")
+                    src = tf.extractfile(member)
+                    assert src is not None
+                    with staged.open("wb") as dst:
                         shutil.copyfileobj(src, dst)
             else:
                 shutil.copy2(dl_file, staged)
             if self._on_before_replace:
                 await self._on_before_replace("codex")
+            if not is_windows():
+                os.chmod(staged, 0o755)
             os.replace(staged, target)
             _add_dir_to_user_path(bin_dir)
             return str(target), version, False
@@ -842,7 +882,7 @@ class CliInstallerManager:
 
     async def _install_claude(self, client: httpx.AsyncClient) -> tuple[str, str, bool]:
         base = "https://downloads.claude.ai/claude-code-releases"
-        ver_r = await client.get(f"{base}/latest", headers={"User-Agent": "Aether-Desk-Installer/1.6"})
+        ver_r = await client.get(f"{base}/latest", headers={"User-Agent": "Aether-Desk-Installer/2.0"})
         ver_r.raise_for_status()
         version = ver_r.text.strip()
         if not version:
@@ -850,19 +890,22 @@ class CliInstallerManager:
 
         man_r = await client.get(
             f"{base}/{version}/manifest.json",
-            headers={"User-Agent": "Aether-Desk-Installer/1.6"},
+            headers={"User-Agent": "Aether-Desk-Installer/2.0"},
         )
         man_r.raise_for_status()
         manifest = man_r.json()
-        plat = "win32-arm64" if _is_arm64() else "win32-x64"
+        os_name = get_os_name()
+        arch = "arm64" if _is_arm64() else "x64"
+        plat = f"{'win32' if os_name == 'windows' else ('darwin' if os_name == 'macos' else 'linux')}-{arch}"
         plat_info = (manifest.get("platforms") or {}).get(plat) or {}
         sha256 = str(plat_info.get("checksum") or "").strip()
         expected_size = int(plat_info.get("size") or 0)
-        dl_url = f"{base}/{version}/{plat}/claude.exe"
+        bin_name = "claude.exe" if is_windows() else "claude"
+        dl_url = f"{base}/{version}/{plat}/{bin_name}"
 
         tmp_dir = Path(tempfile.mkdtemp(prefix="aether_claude_"))
         try:
-            tmp_exe = tmp_dir / "claude.exe"
+            tmp_exe = tmp_dir / bin_name
             sha_ok = await self._stream_download(
                 client,
                 dl_url,
@@ -873,21 +916,22 @@ class CliInstallerManager:
                 expected_hash=sha256,
                 version=version,
             )
+            if not is_windows():
+                os.chmod(tmp_exe, 0o755)
             await self._emit(
                 "claude",
                 force=True,
                 stage="installing",
                 message="正在执行官方注册并配置 Claude Code CLI 环境…",
             )
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            env = _get_windows_proxy_env()
+            env = {**os.environ, **get_system_proxy_env()}
             proc = await asyncio.create_subprocess_exec(
                 str(tmp_exe),
                 "install",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
-                creationflags=creationflags,
+                **get_subprocess_kwargs(hidden=True),
             )
             try:
                 await asyncio.wait_for(proc.communicate(), timeout=90.0)
@@ -897,16 +941,20 @@ class CliInstallerManager:
                 except Exception:
                     pass
 
-            # Locate where `claude.exe install` placed the binary; fallback to LocalAppData if needed
             from .extra_engines import EXTRA_SPECS, _find_cli
 
             installed = _find_cli(EXTRA_SPECS["claude"]["cli_candidates"], "", engine="claude")
             if not installed:
-                local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-                fb_dir = Path(local_app) / "Programs" / "claude-code"
+                if is_windows():
+                    local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+                    fb_dir = Path(local_app) / "Programs" / "claude-code"
+                else:
+                    fb_dir = Path.home() / ".local" / "bin"
                 fb_dir.mkdir(parents=True, exist_ok=True)
-                fb_exe = fb_dir / "claude.exe"
+                fb_exe = fb_dir / bin_name
                 shutil.copy2(tmp_exe, fb_exe)
+                if not is_windows():
+                    os.chmod(fb_exe, 0o755)
                 _add_dir_to_user_path(fb_dir)
                 installed = str(fb_exe)
             return installed, version, sha_ok
@@ -916,7 +964,7 @@ class CliInstallerManager:
     async def _install_muse(self, client: httpx.AsyncClient) -> tuple[str, str, bool]:
         chan_r = await client.get(
             "https://api.meta.ai/muse-code/channels/muse-stable",
-            headers={"User-Agent": "Aether-Desk-Installer/1.6"},
+            headers={"User-Agent": "Aether-Desk-Installer/2.0"},
         )
         chan_r.raise_for_status()
         chan = chan_r.json()
@@ -925,16 +973,36 @@ class CliInstallerManager:
         if not version or not manifest_url:
             raise RuntimeError("未能解析 Meta Muse 官方发布频道信息")
 
-        man_r = await client.get(manifest_url, headers={"User-Agent": "Aether-Desk-Installer/1.6"})
+        man_r = await client.get(manifest_url, headers={"User-Agent": "Aether-Desk-Installer/2.0"})
         man_r.raise_for_status()
         manifest = man_r.json()
-        arch_key = "aarch64_windows" if _is_arm64() else "x86_windows"
+        os_name = get_os_name()
+        os_sfx = "windows" if os_name == "windows" else ("darwin" if os_name == "macos" else "linux")
+        arch_key = f"{'aarch64' if _is_arm64() else 'x86'}_{os_sfx}"
         art = (manifest.get("artifacts") or {}).get(arch_key) or {}
         dl_url = str(art.get("url") or "").strip()
         sha256 = str(art.get("checksum") or "").strip()
         expected_size = int(art.get("size") or 0)
         if not dl_url:
             raise RuntimeError(f"未能从 Muse 清单获取 {arch_key} 下载地址")
+
+        if not is_windows():
+            bin_dir = Path.home() / ".local" / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            target_bin = bin_dir / "muse"
+            sha_ok = await self._stream_download(
+                client,
+                dl_url,
+                target_bin,
+                "muse",
+                expected_total=expected_size,
+                hash_algo="sha256" if sha256 else "",
+                expected_hash=sha256,
+                version=version,
+            )
+            os.chmod(target_bin, 0o755)
+            _add_dir_to_user_path(bin_dir)
+            return str(target_bin), version, sha_ok
 
         local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
         install_dir = Path(local_app) / "Programs" / "muse"

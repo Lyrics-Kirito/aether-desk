@@ -54,32 +54,12 @@ def find_codex_exe() -> str | None:
 
 
 def _get_windows_proxy_env() -> dict[str, str]:
+    from .platform_compat import get_system_proxy_env
+
     env = dict(os.environ)
     if env.get("HTTP_PROXY") or env.get("HTTPS_PROXY"):
         return env
-    try:
-        import winreg
-
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-        ) as key:
-            enabled, _ = winreg.QueryValueEx(key, "ProxyEnable")
-            server, _ = winreg.QueryValueEx(key, "ProxyServer")
-            if enabled and server:
-                proxy = str(server).strip()
-                if "=" in proxy:
-                    parts = dict(
-                        p.split("=", 1) for p in proxy.split(";") if "=" in p
-                    )
-                    proxy = parts.get("https") or parts.get("http") or ""
-                if proxy and not proxy.startswith("http"):
-                    proxy = "http://" + proxy
-                if proxy:
-                    env["HTTP_PROXY"] = proxy
-                    env["HTTPS_PROXY"] = proxy
-    except Exception:
-        pass
+    env.update(get_system_proxy_env())
     return env
 
 

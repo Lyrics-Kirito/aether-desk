@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .paths import get_data_dir
+from .platform_compat import open_path_default, reveal_path
 
 UPLOAD_DIR = get_data_dir() / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -135,22 +136,8 @@ def read_image_base64(path: str) -> tuple[str, str] | None:
 
 
 def reveal_in_explorer(raw_path: str) -> bool:
-    p = Path(raw_path).expanduser().resolve()
-    if not p.exists():
-        if p.parent.exists():
-            subprocess.Popen(["explorer.exe", str(p.parent)])
-            return True
-        return False
-    if p.is_dir():
-        subprocess.Popen(["explorer.exe", str(p)])
-    else:
-        subprocess.Popen(["explorer.exe", f"/select,{p}"])
-    return True
+    return reveal_path(raw_path)
 
 
 def open_with_default_app(raw_path: str) -> bool:
-    p = Path(raw_path).expanduser().resolve()
-    if not p.exists():
-        return False
-    os.startfile(str(p))  # type: ignore[attr-defined]
-    return True
+    return open_path_default(raw_path)

@@ -1,10 +1,19 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for building standalone native Aether.exe (星屿 · Aether)."""
+"""Cross-platform PyInstaller spec for building standalone 星屿 · Aether (Windows / macOS / Linux)."""
 
+import re
+import sys
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
 
+IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
+
 ROOT = Path(SPECPATH).resolve().parent
+
+_ver_text = (ROOT / "backend" / "version.py").read_text(encoding="utf-8-sig")
+_ver_m = re.search(r'APP_VERSION\s*=\s*"([^"]+)"', _ver_text)
+APP_VERSION = _ver_m.group(1) if _ver_m else "2.0.0"
 
 datas = [
     (str(ROOT / "frontend"), "frontend"),
@@ -34,13 +43,16 @@ hiddenimports = [
     "httpx",
     "websockets",
     "aiohttp",
-    "winreg",
     "backend",
     "backend.server",
     "backend.store",
     "backend.paths",
     "backend.version",
     "backend.updater",
+    "backend.platform_compat",
+    "backend.worktree_mgr",
+    "backend.remote_access",
+    "backend.browser_proxy",
     "backend.account_pool",
     "backend.wsl_agy",
     "backend.cli_installer",
@@ -53,11 +65,23 @@ hiddenimports = [
     "backend.live_realtime",
 ]
 
-for pkg in ("webview", "pythonnet", "clr_loader"):
-    d, b, h = collect_all(pkg)
-    datas += d
-    binaries += b
-    hiddenimports += h
+if IS_WIN:
+    hiddenimports.append("winreg")
+    _collect_pkgs = ("webview", "pythonnet", "clr_loader")
+elif IS_MAC:
+    hiddenimports += ["objc", "Foundation", "AppKit", "Cocoa", "WebKit"]
+    _collect_pkgs = ("webview",)
+else:
+    _collect_pkgs = ("webview",)
+
+for pkg in _collect_pkgs:
+    try:
+        d, b, h = collect_all(pkg)
+        datas += d
+        binaries += b
+        hiddenimports += h
+    except Exception:
+        pass
 
 datas += collect_data_files("certifi")
 hiddenimports += collect_submodules("uvicorn")
@@ -77,6 +101,11 @@ a = Analysis(
 
 pyz = PYZ(a.pure)
 
+_icon = str(ROOT / "frontend" / "aether.ico") if IS_WIN and (ROOT / "frontend" / "aether.ico").exists() else None
+_icns = ROOT / "frontend" / "aether.icns"
+if IS_MAC and _icns.exists():
+    _icon = str(_icns)
+
 exe = EXE(
     pyz,
     a.scripts,
@@ -87,9 +116,9 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    console=False,
+    console=(not IS_WIN and not IS_MAC),
     disable_windowed_traceback=False,
-    icon=str(ROOT / "frontend" / "aether.ico"),
+    icon=_icon,
 )
 
 coll = COLLECT(
@@ -100,3 +129,19 @@ coll = COLLECT(
     upx=False,
     name="Aether",
 )
+
+if IS_MAC:
+    app = BUNDLE(
+        coll,
+        name="Aether.app",
+        icon=_icon,
+        bundle_identifier="io.aetherdesk.aether",
+        info_plist={
+            "CFBundleDisplayName": "星屿 · Aether",
+            "CFBundleName": "Aether",
+            "CFBundleShortVersionString": APP_VERSION,
+            "CFBundleVersion": APP_VERSION,
+            "NSHighResolutionCapable": True,
+            "LSMinimumSystemVersion": "12.0",
+        },
+    )

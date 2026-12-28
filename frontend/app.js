@@ -160,6 +160,19 @@ const state = {
   updateState: null,
   updateModalOpen: false,
   updateNotifiedVersion: "",
+  platform: { os: "windows", arch: "x64", supports_wsl: true },
+  worktreesInfo: { is_git: false, has_head: false, worktrees: [], worktree_mode: false },
+  activeWorktreeTarget: "main",
+  diffNotes: [],
+  openDiffNoteKey: null,
+  designMode: false,
+  designPicks: [],
+  remoteStatus: null,
+  remoteModalOpen: false,
+  termCmdHistory: [],
+  termCmdIdx: -1,
+  termRunning: false,
+  termRawText: "",
   paneWidths: {
     left: Math.max(260, Number(localStorage.getItem("aether_left_w")) || 260),
     right: Math.max(260, Number(localStorage.getItem("aether_right_w")) || 360),
@@ -537,7 +550,24 @@ function handleWsEvent(evt) {
     }
     case "workspace_diff":
       if (evt.room_id === state.activeRoomId) {
-        $("git-diff-box").textContent = evt.diff || "";
+        refreshGitDiff();
+      }
+      break;
+    case "worktrees_updated":
+      if (evt.room_id === state.activeRoomId) {
+        refreshRoomWorktrees().then(() => refreshGitDiff());
+      }
+      break;
+    case "terminal_event":
+      if (evt.room_id === state.activeRoomId) {
+        handleTerminalEvent(evt);
+      }
+      break;
+    case "remote_status_updated":
+      if (evt.status) {
+        state.remoteStatus = evt.status;
+        renderRemoteButton();
+        if (state.remoteModalOpen) openRemoteAccessModal(true);
       }
       break;
   }
@@ -1021,14 +1051,20 @@ async function selectRoom(roomId, fromHistory = false) {
   closeHeaderMenus();
   hideSelectionToolbar();
   state.pendingReply = null;
+  state.activeWorktreeTarget = "main";
+  state.diffNotes = [];
+  state.openDiffNoteKey = null;
   setCrossReviewMode(false, { focus: false });
+  closeMobileDrawer();
   renderPendingReply();
   renderRoomList();
   renderRoomHeader();
   renderBusyBar();
   syncBottomControls();
   renderAllMessages();
-  refreshGitDiff();
+  refreshRoomWorktrees().then(() => refreshGitDiff());
+  loadTerminalHistory();
+  loadWorkspaceMemory();
 }
 
 const CIRCLED_NUMS = ["①", "②", "③", "④", "⑤", "⑥"];
@@ -2666,6 +2702,7 @@ function openModal(title, html) {
 function closeModal() {
   state.updateModalOpen = false;
   state.engineModalOpen = null;
+  state.remoteModalOpen = false;
   $("modal-backdrop").classList.add("hidden");
 }
 
@@ -4439,12 +4476,13 @@ async function openEngineModal(engine) {
   const extraHead = isCodex ? ` · Provider <code>${escapeHtml(info.provider || "-")}</code>` : (info.default_model && !isBuiltin ? ` · 当前模型 <code>${escapeHtml(info.default_model)}</code>` : "");
   const summaryLine = `运行状态：<strong>${statusStr}</strong>${extraHead} · 共 ${modelCount} 个模型<div class="muted-text" style="margin-top:4px;line-height:1.5">${meta.isolationSummary}</div>`;
 
+  const showWsl = Boolean(meta.hasWsl && state.platform?.supports_wsl !== false);
   openModal(meta.title, `
     <div class="auth-panel">
       <div>${summaryLine}</div>
     </div>
     ${meta.hasCli ? `<div id="acc-cli-slot" class="acc-cli-card"></div>` : ""}
-    ${meta.hasWsl ? `<div id="acc-wsl-slot" class="acc-wsl-card"></div>` : ""}
+    ${showWsl ? `<div id="acc-wsl-slot" class="acc-wsl-card"></div>` : ""}
     <div id="acc-policy-slot" class="acc-policy-card"></div>
     <div id="acc-pool-slot" class="acc-pool-list"></div>
     <div class="acc-add-bar">
@@ -4466,7 +4504,7 @@ async function openEngineModal(engine) {
   if (meta.hasCli) {
     renderCliInstallerBanner(engine);
   }
-  if (meta.hasWsl) {
+  if (showWsl) {
     renderWslSandboxBanner();
     api("/api/wsl/status")
       .then((st) => {
@@ -5082,7 +5120,9 @@ function autoGrowInput() {
 
 async function sendCurrentMessage() {
   const input = $("composer-input");
-  const content = input.value.trim();
+  const rawContent = input.value.trim();
+  const designPrefix = buildDesignPicksPrefix();
+  const content = designPrefix ? (rawContent ? `${designPrefix}\n\n${rawContent}` : designPrefix) : rawContent;
   if (!state.activeRoomId) return;
   if (state.crossReviewMode) {
     if (!content && !state.pendingAttachments.length && !state.pendingReply) {
@@ -5111,6 +5151,8 @@ async function sendCurrentMessage() {
     input.value = "";
     autoGrowInput();
     state.pendingAttachments = [];
+    state.designPicks = [];
+    renderDesignPicksBar();
     state.extraQueuedTargets.clear();
     renderPendingAttachments();
     clearPendingReply();
@@ -5159,6 +5201,8 @@ async function sendCurrentMessage() {
   input.value = "";
   autoGrowInput();
   state.pendingAttachments = [];
+  state.designPicks = [];
+  renderDesignPicksBar();
   state.extraQueuedTargets.clear();
   renderPendingAttachments();
   clearPendingReply();
@@ -5235,6 +5279,338 @@ async function handleMentionAutocomplete() {
 
 function hideMentionPopup() { $("mention-popup").classList.add("hidden"); }
 
+// ---------- v2.0.0: Worktree Isolation, Interactive Line Diff Review, Terminal, Memory, Design Mode, Remote QR & Mobile ----------
+
+function syncShellChromeMode() {
+  const hasNativeWinChrome = Boolean(window.pywebview?.api?.win_close);
+  document.body.classList.toggle("web-shell", !hasNativeWinChrome);
+}
+
+function isMobileViewport() {
+  return window.innerWidth <= 820;
+}
+
+function closeMobileDrawer() {
+  $("app")?.classList.remove("mobile-drawer-open");
+  $("mobile-sidebar-backdrop")?.classList.add("hidden");
+}
+
+function syncWorktreeToggleBtn() {
+  const btn = $("btn-worktree-toggle");
+  const lbl = $("wt-toggle-label");
+  if (!btn || !lbl) return;
+  const info = state.worktreesInfo || {};
+  const enabled = Boolean(state.activeRoom?.worktree_mode);
+  const canUse = Boolean(info.is_git && info.has_head);
+  btn.classList.toggle("active", enabled);
+  btn.classList.toggle("unavailable", !canUse && !enabled);
+  lbl.textContent = enabled ? "分支隔离已开" : "分支隔离";
+  if (!info.is_git) {
+    btn.title = "当前目录不是 Git 仓库，切换到 Git 仓库后即可开启多伙伴分支隔离 (Worktree)";
+  } else if (!info.has_head) {
+    btn.title = "当前 Git 仓库暂无初始 commit，提交一次后即可开启多伙伴分支隔离";
+  } else if (enabled) {
+    btn.title = "已开启 Git Worktree 隔离：同席伙伴各自在独立分支并行改代码（点击可切回共享工作区）";
+  } else {
+    btn.title = "点击开启 Git Worktree 分支隔离：同席伙伴各自在独立分支目录并行改代码，绝不互相覆盖";
+  }
+}
+
+async function toggleWorktreeMode() {
+  const r = state.activeRoom;
+  if (!r) return;
+  const btn = $("btn-worktree-toggle");
+  const next = !Boolean(r.worktree_mode);
+  const restore = setBtnLoading(btn, next ? "开启中…" : "关闭中…");
+  try {
+    const res = await api(`/api/rooms/${r.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ worktree_mode: next, emit_divider: true }),
+    });
+    if (res.room) state.activeRoom = res.room;
+    await refreshRoomWorktrees();
+    showToast(next ? "🌿 已开启 Git Worktree 分支隔离：各伙伴将在独立分支目录并行修改" : "已切回共享工作区模式", 3200);
+  } catch (err) {
+    showToast(err.message || "切换分支隔离失败", 4000);
+  } finally {
+    restore();
+    syncWorktreeToggleBtn();
+  }
+}
+
+async function refreshRoomWorktrees() {
+  if (!state.activeRoomId) return;
+  try {
+    const info = await api(`/api/rooms/${state.activeRoomId}/worktrees`);
+    state.worktreesInfo = info;
+    if (state.activeRoom) state.activeRoom.worktree_mode = Boolean(info.worktree_mode);
+    const ids = (info.worktrees || []).map((w) => w.id);
+    if (!ids.includes(state.activeWorktreeTarget)) {
+      state.activeWorktreeTarget = "main";
+    }
+    syncWorktreeToggleBtn();
+    renderWorktreeSwitcher();
+    syncTerminalTargets();
+  } catch {}
+}
+
+function renderWorktreeSwitcher() {
+  const bar = $("wt-switcher-bar");
+  const mergeBtn = $("btn-wt-merge");
+  const discBtn = $("btn-wt-discard");
+  if (!bar) return;
+  const wts = state.worktreesInfo?.worktrees || [];
+  if (wts.length <= 1) {
+    bar.classList.add("hidden");
+    bar.innerHTML = "";
+    mergeBtn?.classList.add("hidden");
+    discBtn?.classList.add("hidden");
+    return;
+  }
+  bar.classList.remove("hidden");
+  bar.innerHTML = wts.map((w) => {
+    const active = w.id === state.activeWorktreeTarget;
+    const cnt = Number(w.dirty_count || 0) + Number(w.ahead_count || 0);
+    const badge = cnt > 0 ? `<span class="wt-badge">${cnt}</span>` : "";
+    return `<button type="button" class="wt-pill ${active ? "active" : ""}" data-wt-target="${escapeHtml(w.id)}" title="分支：${escapeHtml(w.branch)} · 目录：${escapeHtml(w.path)}"><span>${escapeHtml(w.label)}</span>${badge}</button>`;
+  }).join("");
+  bar.querySelectorAll("[data-wt-target]").forEach((btn) => {
+    btn.onclick = () => {
+      state.activeWorktreeTarget = btn.dataset.wtTarget || "main";
+      state.openDiffNoteKey = null;
+      renderWorktreeSwitcher();
+      refreshGitDiff();
+    };
+  });
+  const isAgentWt = state.activeWorktreeTarget !== "main";
+  mergeBtn?.classList.toggle("hidden", !isAgentWt);
+  discBtn?.classList.toggle("hidden", !isAgentWt);
+}
+
+async function mergeActiveWorktree() {
+  if (!state.activeRoomId || state.activeWorktreeTarget === "main") return;
+  const eng = state.activeWorktreeTarget;
+  const btn = $("btn-wt-merge");
+  const restore = setBtnLoading(btn, "合并中…");
+  try {
+    const res = await api(`/api/rooms/${state.activeRoomId}/worktrees/${encodeURIComponent(eng)}/merge`, {
+      method: "POST",
+      body: JSON.stringify({ cleanup_after: false }),
+    });
+    showToast(res.message || "已安全合并回主分支！", 4000);
+    await refreshRoomWorktrees();
+    await refreshGitDiff();
+  } catch (err) {
+    showToast(`合并失败：${err.message || err}`, 5000);
+  } finally {
+    restore();
+  }
+}
+
+async function discardActiveWorktree() {
+  if (!state.activeRoomId || state.activeWorktreeTarget === "main") return;
+  const eng = state.activeWorktreeTarget;
+  const btn = $("btn-wt-discard");
+  const restore = setBtnLoading(btn, "清理中…");
+  try {
+    await api(`/api/rooms/${state.activeRoomId}/worktrees/${encodeURIComponent(eng)}`, { method: "DELETE" });
+    state.activeWorktreeTarget = "main";
+    showToast(`已清理 ${agentMeta(eng).name} 的隔离分支与目录`);
+    await refreshRoomWorktrees();
+    await refreshGitDiff();
+  } catch (err) {
+    showToast(`清理失败：${err.message || err}`, 4200);
+  } finally {
+    restore();
+  }
+}
+
+function parseUnifiedDiffBlocks(diffText) {
+  const files = [];
+  let cur = null;
+  let oldLn = 0;
+  let newLn = 0;
+  for (const raw of String(diffText || "").split("\n")) {
+    if (raw.startsWith("diff --git ")) {
+      const m = raw.match(/^diff --git a\/(.+?) b\/(.+)$/);
+      cur = { path: m ? m[2] : raw.slice(11).trim(), added: 0, removed: 0, lines: [] };
+      files.push(cur);
+      continue;
+    }
+    if (!cur) continue;
+    if (raw.startsWith("index ") || raw.startsWith("--- ") || raw.startsWith("+++ ") || raw.startsWith("new file mode") || raw.startsWith("deleted file mode")) {
+      continue;
+    }
+    if (raw.startsWith("@@ ")) {
+      const hm = raw.match(/@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+      oldLn = hm ? Number(hm[1]) : 1;
+      newLn = hm ? Number(hm[2]) : 1;
+      cur.lines.push({ kind: "hunk", text: raw, ln: "" });
+      continue;
+    }
+    if (raw.startsWith("+")) {
+      cur.added += 1;
+      cur.lines.push({ kind: "add", text: raw, ln: newLn });
+      newLn += 1;
+    } else if (raw.startsWith("-")) {
+      cur.removed += 1;
+      cur.lines.push({ kind: "del", text: raw, ln: oldLn });
+      oldLn += 1;
+    } else {
+      cur.lines.push({ kind: "ctx", text: raw, ln: newLn });
+      oldLn += 1;
+      newLn += 1;
+    }
+  }
+  return files;
+}
+
+function renderDiffNotesBar() {
+  const bar = $("diff-notes-bar");
+  if (!bar) return;
+  const notes = state.diffNotes || [];
+  if (!notes.length) {
+    bar.classList.add("hidden");
+    bar.innerHTML = "";
+    return;
+  }
+  const mems = state.activeRoom?.members || [];
+  const defaultTarget = state.activeWorktreeTarget !== "main" && mems.includes(state.activeWorktreeTarget)
+    ? state.activeWorktreeTarget
+    : "all";
+  const opts = [
+    ...(mems.length > 1 ? [`<option value="all" ${defaultTarget === "all" ? "selected" : ""}>发给全员</option>`] : []),
+    ...mems.map((id) => `<option value="${escapeHtml(id)}" ${defaultTarget === id ? "selected" : ""}>@${escapeHtml(agentMeta(id).name)}</option>`),
+  ].join("");
+
+  bar.classList.remove("hidden");
+  bar.innerHTML = `
+    <div class="diff-notes-head">
+      <strong>待发送行级批注（${notes.length} 条）</strong>
+      <div style="display:flex;align-items:center;gap:5px">
+        <select id="diff-notes-target" class="ghost-select">${opts}</select>
+        <button type="button" id="btn-diff-send-notes" class="mini-btn">一键发去修改</button>
+        <button type="button" id="btn-diff-clear-notes" class="mini-btn ghost">清空</button>
+      </div>
+    </div>
+    <div class="diff-notes-list">
+      ${notes.map((n, idx) => `
+        <div class="diff-note-pill">
+          <span class="diff-note-loc">${escapeHtml(n.file)}:${escapeHtml(n.line)}</span>
+          <span class="diff-note-body">${escapeHtml(n.comment)}</span>
+          <button type="button" class="diff-note-del" data-del-diff-note="${idx}" title="移除批注">×</button>
+        </div>`).join("")}
+    </div>
+  `;
+  bar.querySelectorAll("[data-del-diff-note]").forEach((b) => {
+    b.onclick = () => {
+      state.diffNotes.splice(Number(b.dataset.delDiffNote), 1);
+      renderDiffNotesBar();
+    };
+  });
+  $("btn-diff-clear-notes").onclick = () => {
+    state.diffNotes = [];
+    renderDiffNotesBar();
+  };
+  $("btn-diff-send-notes").onclick = () => sendDiffNotesToChat();
+}
+
+function sendDiffNotesToChat() {
+  const notes = state.diffNotes || [];
+  if (!notes.length) return;
+  const target = $("diff-notes-target")?.value || "all";
+  const mentionMap = { codex: "@Codex", antigravity: "@Antigravity", claude: "@Claude", muse: "@Muse", deepseek: "@DeepSeek", doubao: "@豆包" };
+  const prefix = target !== "all" && mentionMap[target] ? `${mentionMap[target]} ` : "";
+  const branchTag = state.activeWorktreeTarget !== "main" ? `（针对 ${agentMeta(state.activeWorktreeTarget).name} 分支 Diff）` : "";
+  const lines = [
+    `${prefix}请按以下行级代码评审批注逐条修改${branchTag}：`,
+    ...notes.map((n, i) => `${i + 1}. \`${n.file}:${n.line}\` — ${n.comment}${n.code ? `\n   > \`${n.code.trim().slice(0, 120)}\`` : ""}`),
+  ];
+  const inp = $("composer-input");
+  inp.value = lines.join("\n");
+  state.diffNotes = [];
+  renderDiffNotesBar();
+  autoGrowInput();
+  inp.focus();
+  showToast("已将行级批注填入输入框，确认后按 Enter 发送", 2800);
+}
+
+function renderInteractiveDiff(diffText) {
+  const host = $("diff-review-host");
+  const legacyPre = $("git-diff-box");
+  if (legacyPre) legacyPre.textContent = diffText || "（暂无 diff）";
+  if (!host) return;
+  const files = parseUnifiedDiffBlocks(diffText);
+  if (!files.length) {
+    host.innerHTML = `<div class="muted-text" style="padding:12px;text-align:center">${diffText ? escapeHtml(diffText.slice(0, 400)) : "（暂无代码 diff · 点击任意代码行左侧「+」即可添加行级批注）"}</div>`;
+    renderDiffNotesBar();
+    return;
+  }
+  const notedKeys = new Set((state.diffNotes || []).map((n) => `${n.file}:${n.line}`));
+  host.innerHTML = files.map((f, fi) => {
+    const bodyHtml = f.lines.slice(0, 400).map((ln, li) => {
+      if (ln.kind === "hunk") {
+        return `<div class="diff-line hunk">${escapeHtml(ln.text)}</div>`;
+      }
+      const key = `${f.path}:${ln.ln}`;
+      const hasNote = notedKeys.has(key);
+      const isOpen = state.openDiffNoteKey === `${fi}:${li}`;
+      const composerHtml = isOpen
+        ? `<div class="diff-inline-box">
+             <input type="text" id="diff-inline-input" placeholder="输入对该行 (${escapeHtml(key)}) 的修改意见，按 Enter 添加…" />
+             <button type="button" class="mini-btn" id="btn-diff-inline-ok">添加</button>
+             <button type="button" class="mini-btn ghost" id="btn-diff-inline-cancel">取消</button>
+           </div>`
+        : "";
+      return `
+        <div class="diff-line ${ln.kind} ${hasNote ? "has-note" : ""}">
+          <span class="diff-ln">${escapeHtml(ln.ln)}</span>
+          <button type="button" class="diff-add-btn" data-dfile="${escapeHtml(f.path)}" data-dln="${escapeHtml(ln.ln)}" data-dkey="${fi}:${li}" data-dcode="${escapeHtml(ln.text)}" title="对该行添加代码评审批注">+</button>
+          <span class="diff-code">${escapeHtml(ln.text)}</span>
+        </div>${composerHtml}`;
+    }).join("");
+    return `
+      <div class="diff-file-card">
+        <div class="diff-file-head">
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</span>
+          <span class="diff-file-stats"><span class="diff-stat-add">+${f.added}</span><span class="diff-stat-del">-${f.removed}</span></span>
+        </div>
+        <div class="diff-lines">${bodyHtml}</div>
+      </div>`;
+  }).join("");
+
+  host.querySelectorAll(".diff-add-btn").forEach((btn) => {
+    btn.onclick = () => {
+      const k = btn.dataset.dkey;
+      state.openDiffNoteKey = state.openDiffNoteKey === k ? null : k;
+      state._pendingDiffLine = { file: btn.dataset.dfile, line: btn.dataset.dln, code: btn.dataset.dcode || "" };
+      renderInteractiveDiff(diffText);
+      const inp = $("diff-inline-input");
+      if (inp) inp.focus();
+    };
+  });
+  const okBtn = $("btn-diff-inline-ok");
+  const cancelBtn = $("btn-diff-inline-cancel");
+  const inlineInp = $("diff-inline-input");
+  const commitInline = () => {
+    const comment = (inlineInp?.value || "").trim();
+    if (!comment || !state._pendingDiffLine) return;
+    state.diffNotes.push({ ...state._pendingDiffLine, comment });
+    state.openDiffNoteKey = null;
+    renderInteractiveDiff(diffText);
+    renderDiffNotesBar();
+  };
+  if (okBtn) okBtn.onclick = commitInline;
+  if (cancelBtn) cancelBtn.onclick = () => { state.openDiffNoteKey = null; renderInteractiveDiff(diffText); };
+  if (inlineInp) {
+    inlineInp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); commitInline(); }
+      else if (e.key === "Escape") { state.openDiffNoteKey = null; renderInteractiveDiff(diffText); }
+    });
+  }
+  renderDiffNotesBar();
+}
+
 async function refreshGitDiff() {
   if (!state.activeRoomId) return;
   const btn = $("btn-refresh-diff");
@@ -5244,10 +5620,14 @@ async function refreshGitDiff() {
     btn.disabled = true;
   }
   try {
-    const res = await api(`/api/rooms/${state.activeRoomId}/git`);
-    $("diff-status-summary").textContent = res.is_git ? "Git 仓库变更" : "当前目录非 Git 仓库";
+    const tgt = encodeURIComponent(state.activeWorktreeTarget || "main");
+    const res = await api(`/api/rooms/${state.activeRoomId}/git?target=${tgt}`);
+    const brLabel = res.branch ? `（${res.branch}）` : "";
+    $("diff-status-summary").textContent = res.is_git
+      ? `${res.target === "main" ? "主工作区" : `${agentMeta(res.target).name} 隔离分支`}${brLabel}`
+      : "当前目录非 Git 仓库";
     $("git-status-box").textContent = res.status || "（工作区干净）";
-    $("git-diff-box").textContent = res.diff || "（暂无 diff）";
+    renderInteractiveDiff(res.diff || "");
   } catch {
   } finally {
     const elapsed = Date.now() - startedAt;
@@ -5259,6 +5639,294 @@ async function refreshGitDiff() {
       btn.disabled = false;
     }
   }
+}
+
+// ---------- Right-Panel Workspace Terminal ----------
+
+function syncTerminalTargets() {
+  const sel = $("term-target-sel");
+  if (!sel) return;
+  const cur = sel.value || "main";
+  const wts = state.worktreesInfo?.worktrees || [];
+  if (wts.length <= 1) {
+    sel.innerHTML = `<option value="main">主工作区</option>`;
+    return;
+  }
+  sel.innerHTML = wts.map((w) => `<option value="${escapeHtml(w.id)}" ${w.id === cur ? "selected" : ""}>${escapeHtml(w.label)}</option>`).join("");
+}
+
+function renderTerminalOutput(text) {
+  const box = $("term-output");
+  if (!box) return;
+  state.termRawText = text;
+  box.textContent = text || "（在此可直接运行 git / pytest / npm / python 等工作区命令，实时流式输出）";
+  box.scrollTop = box.scrollHeight;
+}
+
+async function loadTerminalHistory() {
+  if (!state.activeRoomId) return;
+  try {
+    const res = await api(`/api/rooms/${state.activeRoomId}/terminal`);
+    state.termRunning = Boolean(res.running);
+    $("btn-term-stop")?.classList.toggle("hidden", !state.termRunning);
+    const parts = [];
+    for (const e of res.entries || []) {
+      if (e.type === "cmd") parts.push(`\n$ [${e.target || "主工作区"}] ${e.command}\n`);
+      else if (e.type === "out") parts.push(e.text || "");
+      else if (e.type === "exit") parts.push(`[退出码 ${e.exit_code}]\n`);
+    }
+    renderTerminalOutput(parts.join("").trimStart());
+  } catch {}
+}
+
+function handleTerminalEvent(ev) {
+  let next = state.termRawText || "";
+  if (ev.event === "start") {
+    state.termRunning = true;
+    $("btn-term-stop")?.classList.remove("hidden");
+    next += (next ? "\n" : "") + `$ [${ev.target || "主工作区"}] ${ev.command}\n`;
+  } else if (ev.event === "output") {
+    next += ev.text || "";
+  } else if (ev.event === "exit") {
+    state.termRunning = false;
+    $("btn-term-stop")?.classList.add("hidden");
+    next += `[退出码 ${ev.exit_code}]\n`;
+  }
+  if (next.length > 60000) next = next.slice(-50000);
+  renderTerminalOutput(next);
+}
+
+async function runTerminalCommand() {
+  const inp = $("term-input");
+  const cmd = (inp?.value || "").trim();
+  if (!cmd || !state.activeRoomId) return;
+  const target = $("term-target-sel")?.value || "main";
+  state.termCmdHistory.push(cmd);
+  state.termCmdIdx = state.termCmdHistory.length;
+  inp.value = "";
+  const restore = setBtnLoading($("btn-term-run"), "执行中…");
+  try {
+    await api(`/api/rooms/${state.activeRoomId}/terminal/run`, {
+      method: "POST",
+      body: JSON.stringify({ command: cmd, target }),
+    });
+  } catch (err) {
+    showToast(`命令启动失败：${err.message || err}`);
+  } finally {
+    restore();
+  }
+}
+
+// ---------- Right-Panel Project Memory (MEMORY.md) ----------
+
+async function loadWorkspaceMemory() {
+  if (!state.activeRoomId) return;
+  try {
+    const res = await api(`/api/rooms/${state.activeRoomId}/memory`);
+    const pathEl = $("mem-path");
+    const ed = $("mem-editor");
+    if (pathEl) {
+      pathEl.textContent = res.exists ? `项目记忆（${res.char_count} 字）` : "项目长期记忆（MEMORY.md · 尚未创建）";
+      pathEl.title = res.path || "";
+    }
+    if (ed) ed.value = res.content || "";
+  } catch {}
+}
+
+async function saveWorkspaceMemory() {
+  if (!state.activeRoomId) return;
+  const btn = $("btn-mem-save");
+  const content = $("mem-editor")?.value || "";
+  const restore = setBtnLoading(btn, "保存中…");
+  try {
+    const res = await api(`/api/rooms/${state.activeRoomId}/memory`, {
+      method: "PUT",
+      body: JSON.stringify({ content }),
+    });
+    const pathEl = $("mem-path");
+    if (pathEl) {
+      pathEl.textContent = res.exists ? `项目记忆（${res.char_count} 字）` : "项目长期记忆（已清空）";
+      pathEl.title = res.path || "";
+    }
+    showToast(res.exists ? "项目长期记忆已保存，同席伙伴将在新对话自动读取" : "项目记忆已清空");
+  } catch (err) {
+    showToast(`保存记忆失败：${err.message || err}`);
+  } finally {
+    restore();
+  }
+}
+
+// ---------- Built-in Browser Design Mode (Element Picker) ----------
+
+function loadBrowserPreviewUrl() {
+  let url = ($("browser-url")?.value || "").trim();
+  if (!url) {
+    $("browser-frame").src = "about:blank";
+    return;
+  }
+  if (!/^https?:\/\//i.test(url)) {
+    url = /^(?:localhost|127\.0\.0\.1|192\.168\.|10\.)/i.test(url) ? "http://" + url : "https://" + url;
+    $("browser-url").value = url;
+  }
+  if (state.designMode) {
+    $("browser-frame").src = `/api/browser/proxy?url=${encodeURIComponent(url)}&design=1`;
+  } else {
+    $("browser-frame").src = url;
+  }
+}
+
+function setDesignMode(enabled) {
+  state.designMode = Boolean(enabled);
+  $("btn-design-mode")?.classList.toggle("active", state.designMode);
+  $("design-mode-banner")?.classList.toggle("hidden", !state.designMode);
+  const frame = $("browser-frame");
+  const url = ($("browser-url")?.value || "").trim();
+  if (url) {
+    if (state.designMode && !String(frame.src || "").includes("/api/browser/proxy")) {
+      loadBrowserPreviewUrl();
+    } else {
+      try {
+        frame.contentWindow?.postMessage({ type: "aether_design_toggle", enabled: state.designMode }, "*");
+      } catch {}
+    }
+  }
+}
+
+function renderDesignPicksBar() {
+  const bar = $("design-picks-bar");
+  if (!bar) return;
+  if (!state.designPicks.length) {
+    bar.classList.add("hidden");
+    bar.innerHTML = "";
+    return;
+  }
+  bar.classList.remove("hidden");
+  bar.innerHTML = state.designPicks.map((p, idx) => `
+    <span class="design-pick-pill" title="${escapeHtml(p.html || p.selector)}">
+      <span>🎯 ${escapeHtml(p.selector)} (${escapeHtml(p.size || "")})</span>
+      <button type="button" data-rm-dpick="${idx}" title="移除该元素">×</button>
+    </span>`).join("");
+  bar.querySelectorAll("[data-rm-dpick]").forEach((b) => {
+    b.onclick = () => {
+      state.designPicks.splice(Number(b.dataset.rmDpick), 1);
+      renderDesignPicksBar();
+    };
+  });
+}
+
+function buildDesignPicksPrefix() {
+  if (!state.designPicks.length) return "";
+  return state.designPicks.map((p, i) => {
+    const st = p.styles || {};
+    const styleLine = [st.display, st.fontSize, st.color, st.backgroundColor, st.padding].filter(Boolean).join(" / ");
+    return `[页面拾取元素 #${i + 1}] 页面: ${p.url || ""} | 选择器: \`${p.selector}\` (${p.size || ""})\n样式: ${styleLine}\nHTML: \`${(p.html || "").slice(0, 360)}\``;
+  }).join("\n\n");
+}
+
+// ---------- Secure Remote & Mobile QR Pairing ----------
+
+async function loadRemoteStatus() {
+  try {
+    state.remoteStatus = await api("/api/remote/status");
+    renderRemoteButton();
+  } catch {}
+}
+
+function renderRemoteButton() {
+  const btn = $("btn-remote");
+  if (!btn) return;
+  const on = Boolean(state.remoteStatus?.enabled);
+  btn.classList.toggle("remote-on", on);
+  btn.title = on
+    ? `远程与手机连入已开启（端口 ${state.remoteStatus.port} · 已配对 ${state.remoteStatus.active_devices || 0} 台设备）`
+    : "远程与手机连入（扫码配对 · 同局域网 / VPN 随身掌控）";
+}
+
+async function openRemoteAccessModal(silentRefresh = false) {
+  if (!silentRefresh) await loadRemoteStatus();
+  const st = state.remoteStatus || { enabled: false, port: 18766, lan_ips: [], active_devices: 0 };
+  state.remoteModalOpen = true;
+  const qrBlock = st.enabled
+    ? `
+      <div class="remote-qr-box">
+        <div class="remote-qr-svg">${st.qr_svg || ""}</div>
+        <div class="muted-text" style="text-align:center;line-height:1.5">
+          用手机 / iPad / Mac 浏览器扫描上方二维码，即可免装 App 直接连入当前主机（支持添加到手机主屏幕作为 PWA 应用）。<br/>
+          数据与代码 100% 保留在本机，非本机连接必须经过加密令牌校验。
+        </div>
+        <div class="remote-url-box">
+          <input id="remote-pair-url" class="auth-input" type="text" readonly value="${escapeHtml(st.pair_url || "")}" />
+          <button type="button" id="btn-remote-copy" class="mini-btn ghost">复制链接</button>
+        </div>
+        <div class="muted-text">当前已配对设备：<strong>${st.active_devices || 0}</strong> 台 · 监听端口 <code>${st.port}</code>${(st.lan_ips || []).length > 1 ? ` · 可用局域网 IP：${escapeHtml(st.lan_ips.join(", "))}` : ""}</div>
+      </div>`
+    : `
+      <div class="auth-panel" style="line-height:1.6">
+        <strong>本地优先 · 零云端泄露风险</strong><br/>
+        开启后，本机将按需启动局域网安全接入端口并生成离线加密二维码，支持手机 / 平板 / 其他电脑通过局域网、Tailscale 或 VPN 实时查看思考进度、审批权限、插队引导与切号。<br/>
+        <span class="muted-text">（关闭时本机不开放任何局域网端口；若需 24 小时云服务器运行，可执行 <code>Aether --serve</code> 无头模式。）</span>
+      </div>`;
+
+  openModal("远程与手机随身连入", `
+    ${qrBlock}
+    <div class="modal-footer" style="justify-content:space-between">
+      <div style="display:flex;gap:6px">
+        ${st.enabled ? `<button type="button" id="btn-remote-rotate" class="mini-btn ghost">重置配对码</button>` : ""}
+      </div>
+      <div style="display:flex;gap:6px">
+        ${!st.headless ? `<button type="button" id="btn-remote-toggle" class="mini-btn ${st.enabled ? "danger" : ""}">${st.enabled ? "关闭远程接入" : "开启远程与手机连入"}</button>` : `<span class="dot-pill ok">无头服务运行中</span>`}
+      </div>
+    </div>
+  `);
+
+  const btnToggle = $("btn-remote-toggle");
+  if (btnToggle) {
+    btnToggle.onclick = async () => {
+      const next = !st.enabled;
+      const restore = setBtnLoading(btnToggle, next ? "正在开启…" : "正在关闭…");
+      try {
+        state.remoteStatus = await api("/api/remote/toggle", {
+          method: "POST",
+          body: JSON.stringify({ enabled: next }),
+        });
+        renderRemoteButton();
+        openRemoteAccessModal(true);
+        showToast(next ? "✅ 已开启局域网远程连入，扫码即可从手机随身掌控" : "已关闭远程接入并断开所有远程会话");
+      } catch (err) {
+        showToast(`切换失败：${err.message || err}`, 4200);
+      } finally {
+        restore();
+      }
+    };
+  }
+  const btnRotate = $("btn-remote-rotate");
+  if (btnRotate) {
+    btnRotate.onclick = async () => {
+      const restore = setBtnLoading(btnRotate, "重置中…");
+      try {
+        state.remoteStatus = await api("/api/remote/rotate", { method: "POST" });
+        openRemoteAccessModal(true);
+        showToast("配对令牌已重置，所有旧设备已安全下线");
+      } catch (err) {
+        showToast(`重置失败：${err.message || err}`);
+      } finally {
+        restore();
+      }
+    };
+  }
+  const btnCopy = $("btn-remote-copy");
+  if (btnCopy) {
+    btnCopy.onclick = async () => {
+      await copyTextToClipboard(st.pair_url || "");
+      showToast("已复制带加密令牌的配对链接");
+    };
+  }
+}
+
+async function loadPlatformInfo() {
+  try {
+    state.platform = await api("/api/system/platform");
+  } catch {}
 }
 
 // ---------- Wiring Events ----------
@@ -5379,10 +6047,20 @@ function wireEvents() {
   applyPaneWidths(false);
 
   $("btn-toggle-left").onclick = () => {
+    if (isMobileViewport()) {
+      const open = $("app").classList.toggle("mobile-drawer-open");
+      $("mobile-sidebar-backdrop")?.classList.toggle("hidden", !open);
+      return;
+    }
     const collapsed = $("app").classList.toggle("left-collapsed");
     $("btn-toggle-left").classList.toggle("active", !collapsed);
     applyPaneWidths(false);
   };
+  $("mobile-sidebar-backdrop")?.addEventListener("click", closeMobileDrawer);
+  $("btn-remote")?.addEventListener("click", () => openRemoteAccessModal(false));
+  $("btn-worktree-toggle")?.addEventListener("click", toggleWorktreeMode);
+  $("btn-wt-merge")?.addEventListener("click", mergeActiveWorktree);
+  $("btn-wt-discard")?.addEventListener("click", discardActiveWorktree);
   $("btn-toggle-right").onclick = () => {
     const collapsed = $("app").classList.toggle("right-collapsed");
     $("btn-toggle-right").classList.toggle("active", !collapsed);
@@ -5693,35 +6371,82 @@ function wireEvents() {
     }
   });
 
-  // Right Tabs & Browser
+  // Right Tabs, Browser Design Mode, Terminal & Memory
   document.querySelectorAll(".rtab").forEach((tab) => {
     tab.onclick = () => {
       document.querySelectorAll(".rtab").forEach((t) => t.classList.remove("active"));
       document.querySelectorAll(".rtab-body").forEach((b) => b.classList.remove("active"));
       tab.classList.add("active");
       $(`tab-${tab.dataset.tab}`).classList.add("active");
-      if (tab.dataset.tab === "diff") refreshGitDiff();
+      if (tab.dataset.tab === "diff") refreshRoomWorktrees().then(() => refreshGitDiff());
+      else if (tab.dataset.tab === "terminal") loadTerminalHistory();
+      else if (tab.dataset.tab === "memory") loadWorkspaceMemory();
     };
   });
-  $("btn-browser-go").onclick = () => {
-    let url = $("browser-url").value.trim();
-    if (url && !/^https?:\/\//i.test(url)) url = "https://" + url;
-    $("browser-frame").src = url || "about:blank";
-  };
+  $("btn-browser-go").onclick = loadBrowserPreviewUrl;
+  $("browser-url")?.addEventListener("keydown", (e) => { if (e.key === "Enter") loadBrowserPreviewUrl(); });
+  $("btn-design-mode")?.addEventListener("click", () => setDesignMode(!state.designMode));
+  $("btn-design-off")?.addEventListener("click", () => setDesignMode(false));
+  window.addEventListener("message", (ev) => {
+    if (ev?.data?.type === "aether_design_pick" && ev.data.payload) {
+      state.designPicks.push(ev.data.payload);
+      if (state.designPicks.length > 6) state.designPicks.shift();
+      renderDesignPicksBar();
+      showToast(`🎯 已拾取元素 ${ev.data.payload.selector} 到输入框`, 2200);
+    }
+  });
   $("btn-browser-popout").onclick = () => {
     const url = $("browser-url").value.trim() || "https://www.google.com";
     if (window.pywebview?.api?.open_browser_window) window.pywebview.api.open_browser_window(url);
     else window.open(url, "_blank");
   };
-  $("btn-refresh-diff").onclick = refreshGitDiff;
+  $("btn-refresh-diff").onclick = () => refreshRoomWorktrees().then(() => refreshGitDiff());
+
+  $("btn-term-run")?.addEventListener("click", runTerminalCommand);
+  $("term-input")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); runTerminalCommand(); }
+    else if (e.key === "ArrowUp" && state.termCmdHistory.length) {
+      e.preventDefault();
+      state.termCmdIdx = Math.max(0, state.termCmdIdx - 1);
+      e.target.value = state.termCmdHistory[state.termCmdIdx] || "";
+    } else if (e.key === "ArrowDown" && state.termCmdHistory.length) {
+      e.preventDefault();
+      state.termCmdIdx = Math.min(state.termCmdHistory.length, state.termCmdIdx + 1);
+      e.target.value = state.termCmdHistory[state.termCmdIdx] || "";
+    }
+  });
+  $("btn-term-stop")?.addEventListener("click", async () => {
+    if (!state.activeRoomId) return;
+    const restore = setBtnLoading($("btn-term-stop"), "中止中…");
+    try { await api(`/api/rooms/${state.activeRoomId}/terminal/stop`, { method: "POST" }); }
+    finally { restore(); }
+  });
+  $("btn-term-clear")?.addEventListener("click", async () => {
+    if (!state.activeRoomId) return;
+    await api(`/api/rooms/${state.activeRoomId}/terminal`, { method: "DELETE" });
+    renderTerminalOutput("");
+  });
+  $("btn-term-send-chat")?.addEventListener("click", () => {
+    const snippet = (state.termRawText || "").trim().slice(-2400);
+    if (!snippet) { showToast("终端暂无输出可发送"); return; }
+    const inp = $("composer-input");
+    inp.value = `请帮我分析以下工作区终端输出：\n\`\`\`\n${snippet}\n\`\`\`\n` + (inp.value ? "\n" + inp.value : "");
+    autoGrowInput();
+    inp.focus();
+  });
+  $("btn-mem-save")?.addEventListener("click", saveWorkspaceMemory);
 }
 
 // ---------- Bootstrap ----------
 
 async function init() {
   unlockPywebviewTextSelect();
-  window.addEventListener("pywebviewready", unlockPywebviewTextSelect);
-  setTimeout(unlockPywebviewTextSelect, 350);
+  syncShellChromeMode();
+  window.addEventListener("pywebviewready", () => {
+    unlockPywebviewTextSelect();
+    syncShellChromeMode();
+  });
+  setTimeout(() => { unlockPywebviewTextSelect(); syncShellChromeMode(); }, 350);
   const savedTheme = (() => { try { return localStorage.getItem("aether_theme") || "light"; } catch { return "light"; } })();
   applyTheme(savedTheme);
   wireEvents();
@@ -5731,7 +6456,7 @@ async function init() {
   if ("Notification" in window && Notification.permission === "default") {
     Notification.requestPermission().catch(() => {});
   }
-  await Promise.all([loadEngines(), loadRooms(), loadUpdateState()]);
+  await Promise.all([loadPlatformInfo(), loadEngines(), loadRooms(), loadUpdateState(), loadRemoteStatus()]);
 }
 
 init();

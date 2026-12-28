@@ -15,6 +15,8 @@ import sqlite3
 import sys
 from pathlib import Path
 
+from .platform_compat import get_user_data_base
+
 
 def is_frozen() -> bool:
     return bool(getattr(sys, "frozen", False))
@@ -87,7 +89,7 @@ def _migrate_legacy_data_if_needed(target_data_dir: Path) -> None:
     if target_db.exists():
         return
 
-    legacy_local = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Aether" / "data"
+    legacy_local = get_user_data_base("Aether") / "data"
     dev_data = Path.home() / ".gemini" / "antigravity" / "scratch" / "dual-agent-desk" / "data"
 
     candidates = [legacy_local, dev_data]
@@ -118,14 +120,23 @@ def _migrate_legacy_data_if_needed(target_data_dir: Path) -> None:
 
 @functools.lru_cache(maxsize=1)
 def get_data_dir() -> Path:
+    env_data = os.environ.get("AETHER_DATA_DIR", "").strip()
+    if env_data:
+        d = Path(env_data).expanduser()
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
     if is_frozen():
-        # Prefer dedicated `data/` folder right inside the install directory
-        app_data = get_app_dir() / "data"
-        if _ensure_writable_dir(app_data):
+        app_dir = get_app_dir()
+        # macOS .app bundles should store mutable data in ~/Library/Application Support/Aether/data
+        # so replacing Aether.app never wipes user history or multi-account state.
+        in_mac_bundle = sys.platform == "darwin" and ".app/Contents/" in app_dir.as_posix()
+        app_data = app_dir / "data"
+        if (not in_mac_bundle) and _ensure_writable_dir(app_data):
             base = app_data
         else:
-            # Graceful fallback only when installed to a read-only UAC path (e.g. Program Files)
-            base = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Aether" / "data"
+            # Graceful fallback for macOS .app or read-only paths (Program Files / Linux /usr)
+            base = get_user_data_base("Aether") / "data"
             base.mkdir(parents=True, exist_ok=True)
         _migrate_legacy_data_if_needed(base)
         return base
@@ -139,12 +150,21 @@ def get_data_dir() -> Path:
 def get_default_workspace_dir() -> Path:
     """Return a clean, always-existing default workspace folder.
 
-    Frozen builds create and use `<InstallDir>\\workspace` so fresh PCs get a
-    self-contained directory right inside the installation folder.
+    Frozen Windows builds create and use `<InstallDir>\\workspace` so fresh PCs get a
+    self-contained directory right inside the installation folder; macOS `.app` and
+    read-only system installs fall back to the per-OS user data workspace.
     """
+    env_ws = os.environ.get("AETHER_WORKSPACE_DIR", "").strip()
+    if env_ws:
+        w = Path(env_ws).expanduser()
+        w.mkdir(parents=True, exist_ok=True)
+        return w
+
     if is_frozen():
-        app_ws = get_app_dir() / "workspace"
-        if _ensure_writable_dir(app_ws):
+        app_dir = get_app_dir()
+        in_mac_bundle = sys.platform == "darwin" and ".app/Contents/" in app_dir.as_posix()
+        app_ws = app_dir / "workspace"
+        if (not in_mac_bundle) and _ensure_writable_dir(app_ws):
             return app_ws
         fallback_ws = get_data_dir().parent / "workspace"
         fallback_ws.mkdir(parents=True, exist_ok=True)

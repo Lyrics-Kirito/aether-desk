@@ -5,14 +5,14 @@
 <br />
 
 [![Release](https://img.shields.io/github/v/release/Lyrics-Kirito/aether-desk?style=flat-square&color=8ea8ff&label=Latest%20Release)](https://github.com/Lyrics-Kirito/aether-desk/releases/latest)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-7bc7a4?style=flat-square)](#安装与上手)
-[![WSL2 Isolation](https://img.shields.io/badge/Antigravity-WSL%202%20Native%20Multi--Account%20Sandbox-5b8def?style=flat-square)](#2-多账号池wsl-2-原生隔离与多维额度智能切换)
-[![Failover](https://img.shields.io/badge/Account%20Pool-5h%20%2F%20Weekly%20%2F%20API%20Balance%20Auto--Switch-9b7bf7?style=flat-square)](#2-多账号池wsl-2-原生隔离与多维额度智能切换)
-[![Update](https://img.shields.io/badge/Auto%20Update-195KB%20Micro%20Hot--Patch%20%2B%2024--Thread%20Swarm-d98b4e?style=flat-square)](#三层极速在线更新体系)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Mobile%20PWA-7bc7a4?style=flat-square)](#安装与上手)
+[![Worktree](https://img.shields.io/badge/Engineering-Git%20Worktree%20%2B%20Line%20Diff%20%2B%20Design%20Mode-5b8def?style=flat-square)](#1-工程化多智能体并行开发工作台v200-重磅升级)
+[![Remote](https://img.shields.io/badge/Local--First%20Remote-Offline%20QR%20Pairing%20%2B%20Headless%20Serve-9b7bf7?style=flat-square)](#2-本地优先远程控制手机扫码随身掌控与无头服务端)
+[![Update](https://img.shields.io/badge/Auto%20Update-Micro%20Hot--Patch%20%2B%2024--Thread%20Swarm-d98b4e?style=flat-square)](#三层极速在线更新体系)
 
-**让 Codex、Antigravity、Claude Code、Muse、DeepSeek Harness 与豆包坐在同一个群聊里——共享上下文、自主分工、交叉核验、多账号原生隔离无感接力、实时多人语音协作。**
+**让 Codex、Antigravity、Claude Code、Muse、DeepSeek Harness 与豆包坐在同一个群聊里——Git Worktree 零冲突并行改代码、行级 Diff 批注、项目长期记忆、视觉元素拾取、多账号无感接力、手机扫码随身掌控，原生覆盖 Windows / macOS / Linux。**
 
-[立即下载 v1.6.5 安装包](https://github.com/Lyrics-Kirito/aether-desk/releases/latest) · [实机界面预览](#实机界面一览) · [六大引擎多账号隔离](#2-多账号池wsl-2-原生隔离与多维额度智能切换) · [核心能力矩阵](#多维度核心能力全景) · [系统架构](#系统架构) · [新电脑兼容速查](#安装与上手) · [版本演进](CHANGELOG.md)
+[立即下载 v2.0.0 全平台安装包](https://github.com/Lyrics-Kirito/aether-desk/releases/latest) · [v2.0.0 新特性全景](#1-工程化多智能体并行开发工作台v200-重磅升级) · [手机扫码远程连入](#2-本地优先远程控制手机扫码随身掌控与无头服务端) · [六大引擎多账号隔离](#4-多账号池wsl-2-原生隔离与多维额度智能切换) · [三端安装与无头部署](#安装与上手) · [版本演进](CHANGELOG.md)
 
 </div>
 
@@ -72,7 +72,27 @@
 
 ## 多维度核心能力全景
 
-### 1. 六大 AI 引擎接入维度
+### 1. 工程化多智能体并行开发工作台（`v2.0.0` 重磅升级）
+
+- **可选 Git Worktree 隔离分支并行模式（`🌿 Worktree 隔离`）**：
+  - 点击工作区栏的 `🌿 Worktree 隔离` 一键开启：每位智能体自动拥有独立的 `git worktree` 与独立分支（`aether/<room>/<engine>`，统一存放在 `<data_dir>/worktrees` 不污染主仓库），多名伙伴同时改代码 **100% 零文件覆盖冲突**；
+  - 右侧 Diff 面板可按智能体自由切换审查各自独立分支的完整改动（含未追踪新增文件），确认无误后一键 **「合并回主分支」**（遇冲突自动 `git merge --abort` 绝不破坏主分支工作区），不满意也可一键 **「清理分支」**。
+- **交互式行级 Diff 代码审查与批量派发修改**：
+  - 告别只读文本 Diff：每处改动按文件卡片展示增删行统计与真实行号，悬停任意代码行点击 `+` 即可插入行内评审批注（如 `请校验空指针`）；支持攒齐多条 `file:line` 批注后指定 `@某伙伴` 或发给全员一键精准修改。
+- **右侧集成工作区终端（`终端`）**：
+  - 无需切出应用即可在主工作区或任意智能体 Worktree 分支内直接运行 `git` / `pytest` / `npm` / `python` 等命令，支持实时 UTF-8 流式输出、一键中止、历史命令 `↑`/`↓` 回溯以及一键把报错日志回传给群内智能体联调排错。
+- **项目长期记忆（`记忆 · MEMORY.md`）**：
+  - 按工作区持久化记录技术栈规范、目录约定、构建测试命令与历史避坑指南；非空时自动注入各引擎新对话上下文，留空时 **0 额外 token 开销**。
+- **内置浏览器 Design Mode 视觉元素拾取**：
+  - 在右侧内置浏览器预览本地前端（如 `localhost:3000` / `5173`）时开启 **「Design Mode」**，悬停任意页面元素实时高亮并显示尺寸与选择器，点击即捕获精准 CSS 选择器、计算样式与精简 HTML 附着到输入框，直接告诉伙伴「把这个按钮圆角改成 12px」。
+
+### 2. 本地优先远程控制、手机扫码随身掌控与无头服务端
+
+- **100% 本地优先，零第三方云中转**：聊天历史、本地代码、账号凭据与密钥完全留在您自己的主机上，不经过任何外部云同步服务器；
+- **桌面端按需局域网远程连入（顶栏 📱 图标）**：默认关闭且零开放端口；开启后按需监听局域网端口并纯本地离线生成加密配对二维码（ISO/IEC 18004），手机 / iPad / Mac 浏览器扫码即通过 `HttpOnly` Cookie 安全连入（支持添加到手机主屏幕作为 **PWA 独立应用**，窄屏自动切换为抽屉式侧边栏），随时随地查看长任务进度、审批权限、实时插队引导或一键 **「重置配对码」** 踢掉旧设备；
+- **24 小时无头服务端模式（`Aether --serve`）**：支持在云服务器或家中常开主力机上执行 `Aether --serve --port 18765`，终端直接打印配对链接与离线 ASCII 二维码，配合局域网 / Tailscale / WireGuard 即可跨设备跨平台全天候接入。
+
+### 3. 六大 AI 引擎接入维度
 
 | 引擎 | 定位与专长 | 接入协议与登录方式 | 模型 / 权限粒度 |
 |---|---|---|---|
@@ -83,7 +103,7 @@
 | **DeepSeek Harness** | DeepSeek V4 Pro / V4.1 Flash 深度推理与逻辑校验 | 官方 API Key（国内直连自动绕过代理，自动同步 `/models` 实时模型列表）/ 本地 CLI / 兼容网关 | 完整折叠展示 `reasoning_content` 思考链与实际响应模型徽章 |
 | **豆包（Doubao）** | 火山方舟 Seed 2.1 / 2.0 中文创作与快速应答 | 火山方舟官方接入点（`ep-...`）/ 兼容网关（自动同步 `/models` 列表） | 独立模型切换与自定义 Base URL 实测 |
 
-### 2. 多账号池、WSL 2 原生隔离与多维额度智能切换
+### 4. 多账号池、WSL 2 原生隔离与多维额度智能切换
 
 - **Antigravity WSL 2 官方原生多账号独立隔离沙盒（`v1.1.1+` 核心能力）**：
   - **为什么需要它？** 官方 Windows 版 `agy.exe` 在同一 Windows 用户下共用全局凭据管理器槽位，导致直接登第二个号会覆盖本机 Antigravity 桌面版、重启后全槽串号；而第三方反代又容易触发严格封号风控。
@@ -108,7 +128,7 @@
   - 支持将任意槽位设为 **`★ 主账号`**（余量高者优先，同额优先主账号）；切号不仅自动注入最近 **40 条完整群聊上下文**，在**长任务执行中途触发限流自动切号或手动切号时**还会自动打包当前步骤清单、已完成操作、推理发现与草稿快照交由新账号**免人工引导无缝续跑**，绝不打断或重头来过；
   - 弹窗采用**整页统一平滑滚动**（无嵌套小滚框），点击独立登录、校验授权码、切换与刷新均带实时加载旋转指示；登录完成自动收起授权面板；点击「退出」或「删除」时**自动平滑滚屏至红色二次确认栏完全可见**，彻底防误触。
 
-### 3. 群聊协作、零阻塞提速、独立并行通道与全消息引用维度
+### 5. 群聊协作、零阻塞提速、独立并行通道与全消息引用维度
 
 - **按智能体独立并行通道（忙碌自动避让 · 合一发送中止键 · 可删改队列）**：
   - **Antigravity 同款合一变形按钮**：有成员运行且输入框为空时显示中止（`■`），开始打字或贴入附件即瞬间变为发送（`↑`）；
@@ -133,14 +153,14 @@
   - 思考过程（Thinking）与工具调用（Tool Calls）默认**折叠收起**，点开可逐条查看执行细节；
   - 切换模型、推理强度、权限或账号时自动插入居中提示分割线；本地路径胶囊支持左键资源管理器定位 / 右键默认程序打开。
 
-### 4. 动态多人 Live 实时语音维度
+### 6. 动态多人 Live 实时语音维度
 
 - **随群人数自适应**：单聊自动呈现 2 人连线舞台，3–5+ 人群聊自动展开对应数量的呼吸灯声波球与独立音色选择器。
 - **双模式低延迟语音**：
   - **极速神经语音模式（开箱即用）**：纯浏览器 16kHz WAV 录音（免装 `ffmpeg`）+ 自动人声感应（VAD）或按键说话 + 随时语音打断（Barge-in）+ 8 种高自然度中文神经音色自由分配；
   - **原生 Audio-to-Audio 模式（可选）**：内置 `/ws/live` WebSocket 桥接，直连 **OpenAI Realtime** 与 **Gemini Live (`BidiGenerateContent`)** 实现 ~300ms 原生音到音对话。
 
-### 5. Antigravity 级 Windows 11 原生桌面打磨
+### 7. Windows / macOS / Linux 三端原生跨平台打磨
 
 - **完整原生 DWM 窗口动效与任务栏交互**：通过 Win32 `WM_NCCALCSIZE` 子类化，保持 `0px` 纯净无边框同时完整开启 Windows 11 原生缩起、唤起与最大化缩放动画；点击任务栏图标在「最小化 ↔ 唤起置顶」间自由切换；自研 200Hz 物理像素拖动与八方向缩放。
 - **Antigravity 同款窗口记忆与秒退秒启**：
@@ -206,16 +226,28 @@ flowchart TB
 
 ## 安装与上手
 
-### 1. 一键安装（推荐）
+### 1. 全平台一键下载（Windows / macOS / Linux）
 
-前往 [Releases 页面](https://github.com/Lyrics-Kirito/aether-desk/releases/latest) 下载最新版 **`Aether-Setup-1.6.5.exe`**，双击按向导选择安装路径即可：
-- 安装包已完整内嵌 Python 3.12 运行时与全部依赖，**无需安装 Python、Node.js 或任何开发环境**；
-- 系统要求：**Windows 10 / 11（64 位）**，自带 Microsoft Edge WebView2 运行时；
-- 安装完成后会在安装目录下自动创建 `data\` 和 `workspace\`，并在桌面与开始菜单生成快捷方式和全中文卸载入口（彻底卸载并清除数据时自动注销 WSL 2 沙盒）。
+前往 [Releases 页面](https://github.com/Lyrics-Kirito/aether-desk/releases/latest) 按您的操作系统下载最新版 **`v2.0.0`** 完整独立发行包（均已完整内嵌 Python 3.12 运行时与全部依赖，**无需安装 Python 或 Node.js**）：
+
+| 操作系统 | 下载产物 | 说明与启动方式 |
+|---|---|---|
+| **Windows 10 / 11 (x64)** | **`Aether-Setup-2.0.0.exe`** | 双击按中文向导安装，内嵌完整运行环境、自包含 `data\` / `workspace\`、三层极速在线热更新与全中文卸载向导 |
+| **macOS (Apple Silicon arm64)** | **`Aether-2.0.0-macos-arm64.dmg`**（或本机执行 `python scripts/build_unix.py`） | 打开 `.dmg` 拖入 `Applications` 即可使用原生 WKWebView 桌面端（数据自动存放在 `~/Library/Application Support/Aether`）；也可在 Mac 源码目录直接执行 `python scripts/build_unix.py` 一键出包 |
+| **Linux (x86_64)** | **`Aether-2.0.0-linux-x86_64.tar.gz`**（或本机执行 `python scripts/build_unix.py`） | 解压后运行 `./Aether` 启动桌面版，或运行 `./aether-serve.sh` 启动 24h 无头服务端（支持手机扫码 PWA 接入） |
+| **iOS / Android / 平板远程随身用** | **免装 App（扫码即用 PWA）** | 在桌面端顶栏点击 📱 开启远程连入并扫码，即可在手机浏览器中随身掌控，并可「添加到主屏幕」作为独立应用 |
 
 > **关于 Windows 11 首次运行安全提示说明**：
 > - 本项目为独立开源编译，尚未购买商业代码签名证书。若遇到蓝色 **SmartScreen** 弹窗，点击 **「更多信息」→「仍要运行」** 即可；
 > - 若全新 Windows 11 系统开启了严格的 **「智能应用控制（Smart App Control）」**（默认拦截所有未购商业签名的 `.exe` 且不提供运行按钮），可在 **Windows 安全中心 → 应用和浏览器控制 → 智能应用控制设置** 中关闭后再安装（Microsoft Defender 杀毒与标准 SmartScreen 防护仍正常生效）。
+
+> **24 小时无头服务端 / 跨设备远程启动命令**：
+> ```bash
+> # Windows / macOS / Linux 均支持无头服务端模式（终端自动打印配对链接与离线 ASCII 二维码）
+> Aether --serve --host 0.0.0.0 --port 18765
+> # 或源码启动：
+> python launch.pyw serve --port 18765
+> ```
 
 ### 2. 全新电脑兼容性与零门槛上手速查
 
@@ -253,32 +285,41 @@ powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1 -Version 1.1.
 
 ```text
 aether-desk/
-├── launch.pyw                 # Windows 11 无边框启动器（DWM 动画子类化、窗口位置记忆、秒退单实例、并行冷启）
+├── launch.pyw                 # 跨平台启动器（Win11 DWM 无边框 / macOS WKWebView / Linux WebKitGTK / `--serve` 无头服务端）
+├── requirements.txt           # 跨平台 Python 运行依赖清单
 ├── backend/
-│   ├── server.py              # FastAPI HTTP & WebSocket 接口主服务
-│   ├── coordinator.py         # 多智能体并发协作、中途邀请、40 条上下文续接与自动故障转移
-│   ├── account_pool.py        # 多账号隔离池（WSL2 隔离 / OAuth / API Key / Sub2API 中转、5h/周/余额三维判定、★主账号调度）
-│   ├── wsl_agy.py             # Antigravity WSL 2 原生沙盒管理、多用户密钥环隔离与免防火墙多路复用代理桥
+│   ├── server.py              # FastAPI HTTP & WebSocket 接口主服务（含远程配对鉴权中间件）
+│   ├── platform_compat.py     # Windows / macOS / Linux 跨平台兼容层（代理/文件定位/Shell/LAN IP）
+│   ├── worktree_mgr.py        # Git Worktree 隔离分支管理、MEMORY.md 长期记忆与实时流式终端
+│   ├── remote_access.py       # 纯 Python 离线 QR 编码器（ISO/IEC 18004）与按需 LAN 远程安全配对服务
+│   ├── browser_proxy.py       # 内置浏览器 Design Mode 代理与可视化元素拾取注入脚本
+│   ├── coordinator.py         # 多智能体并发协作、Worktree 路由、MEMORY 注入、40 条上下文续接与自动故障转移
+│   ├── account_pool.py        # 全六大引擎统一多账号隔离池（5h/周/余额三维判定、★主账号调度）
+│   ├── cli_installer.py       # 四大官方 CLI 跨平台 16 线程并行下载、SHA 校验与一键安装
+│   ├── wsl_agy.py             # Antigravity WSL 2 原生沙盒管理、多用户密钥环隔离与免防火墙代理桥（Windows）
 │   ├── codex_adapter.py       # Codex 原生 app-server JSON-RPC 适配（ephemeral + CODEX_HOME file 隔离）
-│   ├── agy_adapter.py         # Antigravity 原生 ACP 适配（Windows 本机 + WSL 2 双引擎无缝路由与路径转换）
-│   ├── extra_engines.py       # Claude Code / DeepSeek Harness / 豆包统一适配与连通实测
+│   ├── agy_adapter.py         # Antigravity 原生 ACP 适配（本机 + WSL 2 双引擎无缝路由）
+│   ├── extra_engines.py       # Claude Code / Muse / DeepSeek Harness / 豆包统一适配与模型实时同步
 │   ├── voice.py               # 按需懒加载神经语音 TTS & STT 引擎
 │   ├── live_realtime.py       # OpenAI Realtime + Gemini Live 原生音到音 WebSocket 桥
 │   ├── attachments.py         # 智能附件路由器（小图内联 / 大文件本地零拷贝直读）
-│   ├── updater.py             # 后台静默下载 + 24 线程多源聚合 + 三层热更新引擎
-│   ├── paths.py               # 安装目录自包含 data/ 与 workspace/ 路径管理
+│   ├── updater.py             # 后台静默下载 + 24 线程多源聚合 + 跨平台三层热更新引擎
+│   ├── paths.py               # 跨平台数据与工作区路径管理（支持 AETHER_DATA_DIR 覆盖）
 │   ├── store.py               # SQLite WAL 会话、消息与策略持久化
 │   └── version.py             # 版本号与官方更新线路配置
 ├── frontend/
-│   ├── index.html             # 统一自定义顶栏 + 可拖拽三栏工作台 + 动态语音舞台
-│   ├── styles.css             # Obsidian Dark / Paper Light 原生紧凑排版样式
-│   ├── app.js                 # 前端状态机、WebSocket 实时流、多账号池/邀请/更新/语音交互
-│   ├── favicon.svg / aether.ico
+│   ├── index.html             # 统一顶栏 + 可拖拽三栏工作台 + Worktree/Diff/终端/记忆/语音/远程配对
+│   ├── styles.css             # Obsidian Dark / Paper Light + Mobile PWA 响应式样式
+│   ├── app.js                 # 前端状态机、WebSocket 实时流、行级 Diff 批注、终端与视觉拾取交互
+│   ├── manifest.json          # PWA 应用清单（支持添加至手机主屏幕）
+│   └── favicon.svg / aether.ico
 ├── packaging/
-│   ├── Aether.spec            # PyInstaller 独立打包配置（含 app_code 热加载映射）
-│   └── AetherSetup.iss        # Inno Setup 唯一安装、跨盘迁移、静默重启与中文卸载脚本
+│   ├── Aether.spec            # 跨平台 PyInstaller 打包配置（Windows .exe / macOS .app / Linux）
+│   ├── AetherSetup.iss        # Inno Setup 唯一安装、跨盘迁移、静默重启与中文卸载脚本
+│   └── github-release-workflow.yml # GitHub Actions 3-OS 自动编译模板（放入 .github/workflows/ 即可自动产出 macOS & Linux 包）
 ├── scripts/
-│   └── build_release.ps1      # 三层产物一键编译与 SHA-256 清单生成脚本
+│   ├── build_release.ps1      # Windows 三层产物一键编译、旧包自动清理与 SHA-256 清单生成
+│   └── build_unix.py          # macOS (.dmg / .zip) 与 Linux (.tar.gz) 自动化独立打包脚本
 ├── docs/
 │   ├── banner.svg             # 项目矢量视觉头图
 │   └── screenshots/           # 全脱敏高清实机界面预览图（浅色/暗夜/多账号池/多人语音）
