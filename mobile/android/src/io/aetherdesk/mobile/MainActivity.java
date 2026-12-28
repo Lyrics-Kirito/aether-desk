@@ -3,6 +3,10 @@ package io.aetherdesk.mobile;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -51,6 +55,8 @@ public class MainActivity extends Activity {
     private static final String KEY_BASE_URL = "base_url";
     private static final int REQ_FILE_CHOOSER = 1001;
     private static final int REQ_AUDIO_PERM = 1002;
+    private static final int REQ_NOTIF_PERM = 1003;
+    private static final String NOTIF_CHANNEL_ID = "aether_tasks";
 
     private FrameLayout rootLayout;
     private WebView webView;
@@ -62,12 +68,19 @@ public class MainActivity extends Activity {
     private ValueCallback<Uri[]> fileUploadCallback;
     private PermissionRequest pendingWebPermission;
     private long lastBackPressMs = 0L;
+    private boolean isForeground = true;
+    private int notifSeq = 100;
 
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         applySystemBars(false);
+        ensureNotificationChannel();
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, REQ_NOTIF_PERM);
+        }
 
         rootLayout = new FrameLayout(this);
         rootLayout.setBackgroundColor(Color.parseColor("#111214"));
@@ -204,11 +217,15 @@ public class MainActivity extends Activity {
 
         setContentView(rootLayout);
 
-        // Route initial launch: deep link -> saved host -> setup screen
+        // Route initial launch: deep link / notification room -> saved host (reuse cookie!) -> setup screen
         if (!handleIntent(getIntent())) {
             String savedBase = getPrefs().getString(KEY_BASE_URL, "");
             String savedPair = getPrefs().getString(KEY_PAIR_URL, "");
-            if (!savedPair.isEmpty()) {
+            String cookies = savedBase.isEmpty() ? "" : CookieManager.getInstance().getCookie(savedBase);
+            if (!savedBase.isEmpty() && cookies != null && cookies.contains("aether_remote_session=")) {
+                hideSetupOverlay();
+                webView.loadUrl(savedBase);
+            } else if (!savedPair.isEmpty()) {
                 hideSetupOverlay();
                 webView.loadUrl(savedPair);
             } else if (!savedBase.isEmpty()) {
@@ -228,8 +245,15 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onPause() {
+        super.onPause();
+        isForeground = false;
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
+        isForeground = true;
         if (setupOverlay != null && setupOverlay.getVisibility() == View.VISIBLE) {
             tryPrefillFromClipboard(false);
         }
@@ -237,11 +261,69 @@ public class MainActivity extends Activity {
 
     private boolean handleIntent(Intent intent) {
         if (intent == null) return false;
+        String jumpRoom = intent.getStringExtra("aether_room_id");
+        if (jumpRoom != null && !jumpRoom.isEmpty() && webView != null) {
+            final String safeRid = jumpRoom.replace("'", "");
+            webView.post(() -> webView.evaluateJavascript(
+                    "window.__aetherJumpRoom && window.__aetherJumpRoom('" + safeRid + "');",
+                    null
+            ));
+            return false;
+        }
         Uri data = intent.getData();
         if (data != null && "aether".equalsIgnoreCase(data.getScheme())) {
             return handleDeepLinkUri(data);
         }
         return false;
+    }
+
+    private void ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            NotificationChannel ch = new NotificationChannel(
+                    NOTIF_CHANNEL_ID,
+                    "星屿任务与审批提醒",
+                    NotificationManager.IMPORTANCE_HIGH
+            );
+            ch.setDescription("智能体完成长任务、请求权限审批或自动切号时即时通知");
+            ch.enableVibration(true);
+            nm.createNotificationChannel(ch);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void postAndroidNotification(String title, String body, String roomId, boolean urgent) {
+        try {
+            if (Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                return;
+            }
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            Intent tap = new Intent(this, MainActivity.class);
+            tap.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            if (roomId != null && !roomId.isEmpty()) {
+                tap.putExtra("aether_room_id", roomId);
+            }
+            int pFlags = PendingIntent.FLAG_UPDATE_CURRENT
+                    | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
+            PendingIntent pi = PendingIntent.getActivity(this, ++notifSeq, tap, pFlags);
+
+            Notification.Builder b = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                    ? new Notification.Builder(this, NOTIF_CHANNEL_ID)
+                    : new Notification.Builder(this);
+            b.setSmallIcon(R.mipmap.ic_launcher)
+                    .setContentTitle(title != null && !title.isEmpty() ? title : "星屿 · Aether")
+                    .setContentText(body != null ? body : "")
+                    .setStyle(new Notification.BigTextStyle().bigText(body != null ? body : ""))
+                    .setAutoCancel(true)
+                    .setContentIntent(pi);
+            if (urgent) {
+                b.setPriority(Notification.PRIORITY_HIGH);
+            }
+            nm.notify(notifSeq, b.build());
+        } catch (Exception ignored) {}
     }
 
     private boolean handleDeepLinkUri(Uri uri) {
@@ -542,6 +624,20 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void setTheme(final boolean isLight) {
             runOnUiThread(() -> applySystemBars(isLight));
+        }
+
+        @JavascriptInterface
+        public void notifyTask(final String title, final String body, final String roomId, final boolean urgent) {
+            runOnUiThread(() -> {
+                if (!isForeground || urgent) {
+                    postAndroidNotification(title, body, roomId, urgent);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void connectUrl(final String pairUrl) {
+            runOnUiThread(() -> connectToPairUrl(pairUrl));
         }
     }
 }
