@@ -208,7 +208,7 @@ flowchart TB
 
 ### 1. 一键安装（推荐）
 
-前往 [Releases 页面](https://github.com/Lyrics-Kirito/aether-desk/releases/latest) 下载最新版 **`Aether-Setup-1.4.0.exe`**，双击按向导选择安装路径即可：
+前往 [Releases 页面](https://github.com/Lyrics-Kirito/aether-desk/releases/latest) 下载最新版 **`Aether-Setup-1.6.5.exe`**，双击按向导选择安装路径即可：
 - 安装包已完整内嵌 Python 3.12 运行时与全部依赖，**无需安装 Python、Node.js 或任何开发环境**；
 - 系统要求：**Windows 10 / 11（64 位）**，自带 Microsoft Edge WebView2 运行时；
 - 安装完成后会在安装目录下自动创建 `data\` 和 `workspace\`，并在桌面与开始菜单生成快捷方式和全中文卸载入口（彻底卸载并清除数据时自动注销 WSL 2 沙盒）。
