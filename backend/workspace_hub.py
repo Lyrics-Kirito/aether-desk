@@ -366,6 +366,7 @@ class HostRegistryManager:
 
     @staticmethod
     async def probe_host(url: str) -> dict[str, Any]:
+        from urllib.parse import urlsplit
         from .platform_compat import get_system_proxy_url
 
         base = (url or "").strip()
@@ -373,7 +374,8 @@ class HostRegistryManager:
             return {"online": False, "error": "地址为空"}
         if not re.match(r"^https?://", base, re.I):
             base = "http://" + base
-        probe_root = base.split("?", 1)[0].rstrip("/")
+        parsed = urlsplit(base)
+        probe_root = f"{parsed.scheme}://{parsed.netloc}".rstrip("/") if parsed.netloc else base.split("?", 1)[0].rstrip("/")
         is_private = bool(
             re.match(r"^https?://(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|localhost)", probe_root, re.I)
         )

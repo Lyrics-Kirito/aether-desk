@@ -222,6 +222,7 @@ async function api(path, opts = {}) {
   }
   const mergedHeaders = { ...baseHeaders, ...(opts.headers || {}) };
   const res = await fetch(path, {
+    credentials: "same-origin",
     ...opts,
     headers: mergedHeaders,
   });
@@ -5624,8 +5625,10 @@ function getMobilePairUrl() {
   if (st.pair_url && !/127\.0\.0\.1|localhost/i.test(st.pair_url)) {
     const curOrigin = location.origin;
     if (curOrigin && !/127\.0\.0\.1|localhost/i.test(curOrigin)) {
-      const m = String(st.pair_url).match(/\?pair=([^&]+)/);
-      if (m) return `${curOrigin}/?pair=${m[1]}`;
+      const mPath = String(st.pair_url).match(/\/p\/([^/?#]+)/);
+      if (mPath) return `${curOrigin}/p/${mPath[1]}`;
+      const mQuery = String(st.pair_url).match(/[?&]pair=([^&]+)/);
+      if (mQuery) return `${curOrigin}/p/${mQuery[1]}`;
     }
     return st.pair_url;
   }
@@ -6505,8 +6508,9 @@ async function openRemoteAccessModal(silentRefresh = false) {
             </div>
             <div class="remote-qr-svg">${tunnel.qr_svg || ""}</div>
             <div class="muted-text" style="text-align:center;line-height:1.55">
-              出门用手机 <strong>4G / 5G 流量或任意 Wi-Fi</strong> 打开「星屿」App 扫码/粘贴链接，或在外地电脑的<strong>浏览器地址栏</strong>直接打开即可操控本机！<br/>
-              全程 HTTPS 加密 + 32 位配对令牌拦截（外人无令牌无法进入），关闭开关瞬间断网。
+              出门用手机 <strong>4G / 5G 流量或任意 Wi-Fi</strong> 优先在「星屿」App 内点 <strong>📷 扫码直连</strong>（跳过第三方扫码风控弹窗），或在外地电脑浏览器地址栏直接打开即可操控本机！<br/>
+              全程 HTTPS 加密 + 32 位配对令牌拦截，关闭开关瞬间断网。<br/>
+              <span style="font-size:11.5px;opacity:.88">💡 免费公共穿透域名（如 *.serveousercontent.com）会被手机厂商安全库统一标灰提示风险，首次点「Continue to Site / 继续访问」后即可自动免密直达工作台；如需<strong>零风险提示 + 近似局域网极速</strong>，推荐切至「🔗 组网 / 自定义」使用免费 Tailscale / ZeroTier 或自有服务器。</span>
             </div>
             <div class="remote-url-box">
               <input id="remote-pub-pair-url" class="auth-input" type="text" readonly value="${escapeHtml(tunnel.pair_url || "")}" />
@@ -6564,7 +6568,9 @@ async function openRemoteAccessModal(silentRefresh = false) {
       tabContent = `
         <div class="auth-panel" style="display:flex;flex-direction:column;gap:10px">
           <div class="muted-text" style="line-height:1.55">
-            如果你使用 <strong>Tailscale / ZeroTier 异地组网</strong>，或有<strong>自有域名 / FRP / 反向代理</strong>，填入对外访问地址即可生成专属配对二维码（自动附带加密令牌）：
+            <strong>推荐 · 零风险提示 + 4G/5G 近似局域网极速方案：</strong><br/>
+            • <strong>Tailscale / ZeroTier 免费私密组网</strong>：电脑和手机各装一个并登同一账号后，下方会自动识别 <code>100.x.y.z</code> 专属地址，点一下即可生码（完全不经公共穿透域名，零诈骗拦截、延迟约 30ms）；<br/>
+            • <strong>自有域名 / VPS 反向代理 / SSH 转发</strong>：在你的服务器上执行 <code>ssh -N -R ${st.port}:127.0.0.1:${st.port} user@你的服务器</code>（或配置 Nginx/FRP 反代），填入自有域名或公网地址即可生成专属配对二维码：
           </div>
           ${meshChips ? `<div style="display:flex;gap:6px;flex-wrap:wrap">${meshChips}</div>` : ""}
           <div style="display:flex;gap:6px">
@@ -7203,7 +7209,7 @@ async function openMultiHostModal(fromRemote = false) {
     <div class="auth-panel" style="margin-top:10px;display:flex;flex-direction:column;gap:7px">
       <strong>+ 添加新主机</strong>
       <input id="host-name" class="auth-input" placeholder="主机名称（如：家里台式机 / 办公室主力机 / 云主机）" />
-      <input id="host-url" class="auth-input" placeholder="粘贴配对链接（如 https://xxx.trycloudflare.com/?pair=... 或 http://192.168.x.x:18766/?pair=...）" />
+      <input id="host-url" class="auth-input" placeholder="粘贴配对链接（如 https://xxx.serveousercontent.com/p/... 或 http://100.x.y.z:18766/p/...）" />
       <div style="display:flex;justify-content:flex-end">
         <button type="button" id="btn-host-add" class="mini-btn">保存主机</button>
       </div>
@@ -7857,13 +7863,15 @@ async function init() {
   setupSelectionToolbar();
   setupMessageListAutoPin();
 
-  // Clean `?pair=` from address bar once paired — EXCEPT in WeChat/QQ/Alipay scanner mini-browsers
-  // so tapping "在浏览器打开" still carries `?pair=` to Chrome/Quark/Safari seamlessly!
+  // Clean `/p/<token>`, `?pair=`, `?sid=`, and tunnel warning params from address bar once paired —
+  // EXCEPT in WeChat/QQ/Alipay scanner mini-browsers so tapping "在浏览器打开" still carries the pairing URL!
   try {
     const ua = navigator.userAgent || "";
     const inMiniScanner = /MicroMessenger|QQ\/|AlipayClient/i.test(ua);
-    if (!inMiniScanner && location.search && /[?&]pair=/.test(location.search)) {
-      history.replaceState(null, "", location.pathname || "/");
+    const hasPairPath = /^\/p\/[^/]+\/?$/.test(location.pathname || "");
+    const hasPairQuery = Boolean(location.search && /[?&](pair|sid|serveo-skip-browser-warning)=/.test(location.search));
+    if (!inMiniScanner && (hasPairPath || hasPairQuery)) {
+      history.replaceState(null, "", "/");
     }
   } catch {}
 

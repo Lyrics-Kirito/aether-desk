@@ -212,8 +212,10 @@ _REMOTE_PAIR_HTML = """<!doctype html>
         const j = await r.json().catch(() => ({}));
         if (j && j.sid) {
           try { localStorage.setItem("aether_remote_sid", j.sid); } catch (e) {}
+          location.href = "/?sid=" + encodeURIComponent(j.sid);
+        } else {
+          location.href = "/";
         }
-        location.href = "/";
       } catch (e) {
         err.textContent = "网络请求失败：" + e;
         btn.disabled = false; btn.textContent = "验证并进入工作台";
@@ -235,7 +237,7 @@ def _build_inline_bootstrap() -> dict[str, Any]:
     all_msgs = store.list_messages(active_room_id, limit=250) if active_room_id else []
     active_messages = all_msgs[-50:]
     ws_dir = active_room.get("workspace_dir", "") if active_room else ""
-    cached_engines = _get_cached_engines_snapshot()
+    cached_engines = _get_cached_engines_snapshot(allow_stale=True)
     return {
         "platform": {
             "os": get_os_name(),
@@ -295,10 +297,24 @@ async def remote_auth_and_cache_middleware(request: Request, call_next):
         url_scheme=request.url.scheme,
     )
 
-    # Handle one-click QR pairing URL `/?pair=<token>` directly with 200 OK (no 302 cookie-drop!)
-    pair_tok = request.query_params.get("pair")
-    if p == "/" and pair_tok:
-        if remote_access.is_enabled and remote_access.verify_token(pair_tok):
+    # Handle one-click QR pairing URLs:
+    # - Path-based `/p/<token>` (PRIMARY: preserved across third-party GET interstitial forms like Serveo!)
+    # - Query-based `/?pair=<token>` (legacy backwards-compatible)
+    pair_tok: str | None = None
+    is_pair_route = False
+    if p.startswith("/p/"):
+        rest = p[3:].rstrip("/")
+        if rest and "/" not in rest:
+            pair_tok = rest
+            is_pair_route = True
+    elif p == "/" and request.query_params.get("pair"):
+        pair_tok = request.query_params.get("pair")
+        is_pair_route = True
+
+    if is_pair_route:
+        if not remote_access.is_enabled:
+            return HTMLResponse(_REMOTE_PAIR_HTML, status_code=403)
+        if remote_access.verify_token(pair_tok):
             existing_sid = (
                 request.cookies.get(REMOTE_COOKIE_NAME)
                 or request.headers.get("x-aether-session")
@@ -473,19 +489,33 @@ updater = AutoUpdater(store, hub.broadcast)
 
 _engines_status_cache: dict[str, Any] | None = None
 _engines_status_cache_ts: float = 0.0
+_engines_warm_task: asyncio.Task[None] | None = None
 _ENGINES_CACHE_TTL = 90.0
 
 
 def _invalidate_engines_status_cache() -> None:
-    global _engines_status_cache, _engines_status_cache_ts
-    _engines_status_cache = None
+    """Mark engine cache stale WITHOUT wiping last-known snapshot so remote bootstrap never regresses to '检测中...'."""
+    global _engines_status_cache_ts
     _engines_status_cache_ts = 0.0
+    _schedule_bg_engines_warm()
 
 
-def _get_cached_engines_snapshot() -> dict[str, Any] | None:
+def _schedule_bg_engines_warm() -> None:
+    global _engines_warm_task
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    if _engines_warm_task is not None and not _engines_warm_task.done():
+        return
+    _engines_warm_task = loop.create_task(_warm_engines_status_cache())
+
+
+def _get_cached_engines_snapshot(*, allow_stale: bool = False) -> dict[str, Any] | None:
     if _engines_status_cache is None:
         return None
-    if (time.monotonic() - _engines_status_cache_ts) > _ENGINES_CACHE_TTL:
+    is_stale = (time.monotonic() - _engines_status_cache_ts) > _ENGINES_CACHE_TTL
+    if is_stale and not allow_stale:
         return None
     snap = dict(_engines_status_cache)
     snap["account_pools"] = account_pool.get_all_pools_view()
@@ -496,7 +526,7 @@ def _get_cached_engines_snapshot() -> dict[str, Any] | None:
 
 async def _warm_engines_status_cache() -> None:
     try:
-        await engines_status(refresh=False)
+        await engines_status(refresh=False, _bypass_stale=True)
     except Exception:
         pass
 
@@ -545,6 +575,7 @@ _bg_pool_refresh_task: asyncio.Task[None] | None = None
 @app.on_event("startup")
 async def on_startup() -> None:
     global _warmup_agy_task, _warmup_agy_booting, _warmup_agy_done_evt
+    remote_access.attach_loop(asyncio.get_running_loop())
     # Warm up native runtimes in background so UI loads instantaneously
     _warmup_agy_booting = True
     _warmup_agy_done_evt = asyncio.Event()
@@ -692,12 +723,17 @@ async def ws_endpoint(ws: WebSocket) -> None:
 # ---------- Engine Status & Native Auth ----------
 
 @app.get("/api/engines/status")
-async def engines_status(refresh: bool = False) -> dict[str, Any]:
+async def engines_status(refresh: bool = False, _bypass_stale: bool = False) -> dict[str, Any]:
     global _engines_status_cache, _engines_status_cache_ts
-    if not refresh:
-        cached = _get_cached_engines_snapshot()
-        if cached is not None and not (cached.get("antigravity") or {}).get("starting"):
-            return cached
+    if not refresh and not _bypass_stale:
+        fresh = _get_cached_engines_snapshot(allow_stale=False)
+        if fresh is not None and not (fresh.get("antigravity") or {}).get("starting"):
+            return fresh
+        # Stale-while-revalidate: serve last-known live snapshot instantly & refresh quietly in background
+        stale = _get_cached_engines_snapshot(allow_stale=True)
+        if stale is not None and not (stale.get("antigravity") or {}).get("starting"):
+            _schedule_bg_engines_warm()
+            return stale
 
     async def _get_agy() -> dict[str, Any]:
         # During cold startup (especially WSL 2 cold boot), wait briefly so warm starts resolve in 1 shot,
@@ -1770,6 +1806,7 @@ async def api_remote_ping(request: Request) -> JSONResponse:
 
 @app.post("/api/remote/toggle")
 async def api_remote_toggle(req: RemoteToggleRequest) -> dict[str, Any]:
+    remote_access.attach_loop(asyncio.get_running_loop())
     try:
         if req.enabled:
             st = await asyncio.to_thread(remote_access.enable_lan_access, req.port)
@@ -1791,6 +1828,7 @@ class RemoteTunnelToggleRequest(BaseModel):
 @app.post("/api/remote/tunnel/toggle")
 async def api_remote_tunnel_toggle(req: RemoteTunnelToggleRequest) -> dict[str, Any]:
     loop = asyncio.get_running_loop()
+    remote_access.attach_loop(loop)
 
     def _on_tunnel_change() -> None:
         try:
@@ -1904,7 +1942,7 @@ def api_remote_download_ios(request: Request) -> Response:
             url_scheme=request.url.scheme,
         )
         scheme = "https" if is_https else (request.url.scheme or "http")
-        pair_url = f"{scheme}://{host_hdr}/?pair={remote_access.token}"
+        pair_url = f"{scheme}://{host_hdr}/p/{remote_access.token}"
     else:
         pub = (st.get("public_tunnel") or {}).get("pair_url") or ""
         pair_url = pub or st["pair_url"]
@@ -2396,16 +2434,37 @@ app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
 
 
 @app.get("/")
-def serve_index() -> HTMLResponse:
-    return HTMLResponse(
-        content=_render_index_html(),
+def serve_index(request: Request) -> HTMLResponse:
+    q_sid = (request.query_params.get("sid") or "").strip()
+    boot_sid = q_sid if (q_sid and remote_access.verify_session(q_sid)) else ""
+    resp = HTMLResponse(
+        content=_render_index_html(boot_sid=boot_sid),
         headers={
             "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
             "Pragma": "no-cache",
         },
     )
+    if boot_sid:
+        raw_host = request.client.host if request.client else "127.0.0.1"
+        srv_scope = request.scope.get("server")
+        srv_port = int(srv_scope[1]) if (srv_scope and len(srv_scope) > 1 and srv_scope[1]) else None
+        _, _, is_https = remote_access.classify_request(
+            client_host=raw_host,
+            headers=request.headers,
+            server_port=srv_port,
+            url_scheme=request.url.scheme,
+        )
+        resp.set_cookie(
+            REMOTE_COOKIE_NAME,
+            boot_sid,
+            httponly=True,
+            secure=is_https,
+            samesite="lax",
+            max_age=7 * 24 * 3600,
+        )
+    return resp
 
 
 # Register PureGZipMiddleware LAST so in Starlette's LIFO stack it runs OUTERMOST,
-# compressing 100% of responses including `/?pair=`, `/`, `/static/*`, and `/api/*`!
+# compressing 100% of responses including `/p/<token>`, `/?pair=`, `/`, `/static/*`, and `/api/*`!
 app.add_middleware(PureGZipMiddleware, minimum_size=500, compresslevel=6)

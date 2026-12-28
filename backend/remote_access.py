@@ -13,6 +13,7 @@ Architecture (inspired by Orca's local-first Host + thin-client model):
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -444,7 +445,9 @@ class RemoteAccessManager:
         self._headless_mode: bool = False
         self._lan_port: int = 18766
         self._lan_server: Any = None
+        self._lan_task: Any = None
         self._lan_thread: threading.Thread | None = None
+        self._main_loop: asyncio.AbstractEventLoop | None = None
         self._app_ref: Any = None
         self._paired_sessions: dict[str, dict[str, Any]] = {}
         self._tunnel = PublicTunnelManager()
@@ -540,6 +543,10 @@ class RemoteAccessManager:
 
     def attach_app(self, app: Any) -> None:
         self._app_ref = app
+
+    def attach_loop(self, loop: asyncio.AbstractEventLoop | None) -> None:
+        if loop is not None:
+            self._main_loop = loop
 
     def configure_headless(self, *, host: str, port: int) -> None:
         """Mark server as running in headless `aether serve` mode on `(host, port)`."""
@@ -692,28 +699,49 @@ class RemoteAccessManager:
             self._lan_port = bind_port
             self._preferred_port = bind_port
             self._save_config_locked()
+            # CRITICAL: `lifespan="off"` prevents re-firing FastAPI startup/shutdown hooks
+            # (which would otherwise restart or kill Codex/Antigravity when toggling remote access!),
+            # and running `srv.serve()` on the SAME main event loop eliminates ALL cross-loop
+            # `bound to a different event loop` errors on `/api/engines/status`, WebSockets & chat!
             cfg = uvicorn.Config(
                 self._app_ref,
                 host="0.0.0.0",
                 port=bind_port,
                 log_level="warning",
                 loop="asyncio",
+                lifespan="off",
             )
             srv = uvicorn.Server(cfg)
+            srv.install_signal_handlers = lambda: None  # type: ignore[method-assign]
             self._lan_server = srv
+            self._lan_task = None
             self._enabled = True
 
-            def _run() -> None:
+            main_loop = self._main_loop
+            if main_loop is not None and main_loop.is_running():
+                def _spawn_on_main_loop() -> None:
+                    self._lan_task = main_loop.create_task(srv.serve())
+
                 try:
-                    srv.run()
-                except Exception:
-                    pass
+                    running_here = asyncio.get_running_loop() is main_loop
+                except RuntimeError:
+                    running_here = False
+                if running_here:
+                    _spawn_on_main_loop()
+                    return self.get_status()
+                main_loop.call_soon_threadsafe(_spawn_on_main_loop)
+            else:
+                def _run() -> None:
+                    try:
+                        srv.run()
+                    except Exception:
+                        pass
 
-            th = threading.Thread(target=_run, name="aether-lan-server", daemon=True)
-            self._lan_thread = th
-            th.start()
+                th = threading.Thread(target=_run, name="aether-lan-server", daemon=True)
+                self._lan_thread = th
+                th.start()
 
-            # Wait briefly until port is bound
+            # Wait briefly until port is bound (safe when called from worker thread)
             deadline = time.monotonic() + 4.0
             while time.monotonic() < deadline:
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -725,19 +753,39 @@ class RemoteAccessManager:
 
     def disable_lan_access(self) -> dict[str, Any]:
         self._tunnel.stop()
+        task_to_wait = None
+        main_loop = self._main_loop
         with self._lock:
             if self._headless_mode:
                 return self.get_status()
             self._enabled = False
             self._paired_sessions.clear()
             srv = self._lan_server
+            task_to_wait = self._lan_task
             self._lan_server = None
+            self._lan_task = None
             if srv is not None:
                 try:
                     srv.should_exit = True
                 except Exception:
                     pass
-            return self.get_status()
+                if main_loop is not None and main_loop.is_running():
+                    try:
+                        main_loop.call_soon_threadsafe(setattr, srv, "should_exit", True)
+                    except Exception:
+                        pass
+        # If running from a worker thread (not on main_loop), wait briefly for the LAN socket to release
+        if task_to_wait is not None:
+            on_main = False
+            try:
+                on_main = main_loop is not None and asyncio.get_running_loop() is main_loop
+            except RuntimeError:
+                on_main = False
+            if not on_main:
+                deadline = time.monotonic() + 1.5
+                while time.monotonic() < deadline and not task_to_wait.done():
+                    time.sleep(0.05)
+        return self.get_status()
 
     def shutdown(self) -> None:
         self._tunnel.stop()
@@ -751,18 +799,18 @@ class RemoteAccessManager:
             lan_ips = [ip for ip in all_ips if not _is_mesh_cgnat_ip(ip)] or all_ips
             primary_ip = lan_ips[0] if lan_ips else "127.0.0.1"
             base_url = f"http://{primary_ip}:{self._lan_port}"
-            pair_url = f"{base_url}/?pair={self._token}"
+            pair_url = f"{base_url}/p/{self._token}"
             qr_svg = render_qr_svg(pair_url) if (include_qr and self._enabled) else ""
 
             tunnel_info = self._tunnel.get_state()
             pub_base = str(tunnel_info.get("public_url") or "").rstrip("/")
-            pub_pair_url = f"{pub_base}/?pair={self._token}" if (self._enabled and pub_base) else ""
+            pub_pair_url = f"{pub_base}/p/{self._token}" if (self._enabled and pub_base) else ""
             pub_qr_svg = render_qr_svg(pub_pair_url) if (include_qr and pub_pair_url) else ""
             tunnel_info["pair_url"] = pub_pair_url
             tunnel_info["qr_svg"] = pub_qr_svg
 
             custom_base = self._custom_public_url.rstrip("/")
-            custom_pair_url = f"{custom_base}/?pair={self._token}" if (self._enabled and custom_base) else ""
+            custom_pair_url = f"{custom_base}/p/{self._token}" if (self._enabled and custom_base) else ""
             custom_qr_svg = render_qr_svg(custom_pair_url) if (include_qr and custom_pair_url) else ""
 
             apk_path = get_frontend_dir() / "Aether-Android.apk"
