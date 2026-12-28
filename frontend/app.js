@@ -400,8 +400,13 @@ function applyTheme(theme, opts = {}) {
   document.body.classList.toggle("light", isLight);
   $("icon-theme-sun").classList.toggle("hidden", !isLight);
   $("icon-theme-moon").classList.toggle("hidden", isLight);
+  const mobThemeBtn = $("btn-mob-theme-drawer");
+  if (mobThemeBtn) {
+    mobThemeBtn.textContent = isLight ? "🌙" : "☀️";
+    mobThemeBtn.title = isLight ? "切换为暗夜主题" : "切换为浅色主题";
+  }
   const metaTheme = document.querySelector('meta[name="theme-color"]');
-  if (metaTheme) metaTheme.setAttribute("content", isLight ? "#f6f6f4" : "#111214");
+  if (metaTheme) metaTheme.setAttribute("content", isLight ? "#f7f7f5" : "#111214");
   try {
     localStorage.setItem("aether_theme", isLight ? "light" : "dark");
     if (opts && opts.manual) {
@@ -458,30 +463,38 @@ function notifyRemoteDisconnected(reasonText) {
 }
 
 async function probeRemoteAlive(timeoutMs) {
-  const effectiveTimeout = timeoutMs || (location.protocol === "https:" ? 4800 : 2400);
+  const effectiveTimeout = timeoutMs || (location.protocol === "https:" ? 4500 : 2400);
   const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), effectiveTimeout) : null;
   try {
     const sid = getStoredRemoteSid();
-    const hdrs = sid ? { "X-Aether-Session": sid } : {};
+    const hdrs = { Accept: "application/json", ...(sid ? { "X-Aether-Session": sid } : {}) };
     const resp = await fetch("/api/remote/ping?t=" + Date.now(), {
       cache: "no-store",
+      credentials: "same-origin",
       headers: hdrs,
       signal: ctrl ? ctrl.signal : undefined,
     });
     if (timer) clearTimeout(timer);
     if (resp.status === 403) return { alive: false, reason: "电脑端已关闭远程连接，已自动断开。" };
     if (resp.status === 401) return { alive: false, reason: "远程连接授权已失效，请重新配对连接。" };
+    if (resp.status >= 400) {
+      return { alive: false, reason: `电脑端公网穿透已关闭或主机不可达（HTTP ${resp.status}），已自动返回登录界面。` };
+    }
     if (resp.ok) {
-      const data = await resp.json().catch(() => ({}));
-      if (data && data.enabled === false) return { alive: false, reason: "电脑端已关闭远程连接，已自动断开。" };
-      if (data && data.authorized === false) return { alive: false, reason: "远程会话已过期，请重新扫码或粘贴配对链接。" };
+      const data = await resp.json().catch(() => null);
+      if (!data || data.ok === false || data.enabled === false) {
+        return { alive: false, reason: "电脑端已关闭远程连接，已自动断开。" };
+      }
+      if (data.authorized === false) {
+        return { alive: false, reason: "远程会话已过期，请重新扫码或粘贴配对链接。" };
+      }
       return { alive: true };
     }
-    return { alive: resp.status !== 0 };
+    return { alive: false, reason: "远程连接已断开，已自动返回登录界面。" };
   } catch {
     if (timer) clearTimeout(timer);
-    return { alive: false, reason: "无法连接到电脑主机（可能已关闭远程连入或网络已断开），已自动返回登录界面。" };
+    return { alive: false, reason: "无法连接到电脑主机（可能已关闭公网穿透 / 远程连入或网络已断开），已自动返回登录界面。" };
   }
 }
 
@@ -505,7 +518,10 @@ function connectWS() {
     if (state.remoteKicked) return;
     if (isRemoteWebClient()) {
       if (ev && ev.code === 4403) {
-        notifyRemoteDisconnected("电脑端已关闭远程连接，已自动断开。");
+        const reason = ev.reason === "tunnel_disabled"
+          ? "电脑端已关闭公网穿透，已自动断开并返回登录界面。"
+          : "电脑端已关闭远程连接，已自动断开。";
+        notifyRemoteDisconnected(reason);
         return;
       }
       if (ev && ev.code === 4401) {
@@ -514,7 +530,7 @@ function connectWS() {
       }
       state.wsFailStreak = (state.wsFailStreak || 0) + 1;
       const probe = await probeRemoteAlive();
-      if (!probe.alive && (state.wsFailStreak >= 2 || state.wsEverOpened)) {
+      if (!probe.alive) {
         notifyRemoteDisconnected(probe.reason);
         return;
       }
@@ -529,7 +545,9 @@ function handleWsEvent(evt) {
       if (isRemoteWebClient()) {
         const msg = evt.reason === "rotated"
           ? "电脑端已重置配对令牌，请重新扫码或粘贴新配对链接。"
-          : "电脑端已关闭远程连接，已自动断开。";
+          : evt.reason === "tunnel_disabled"
+            ? "电脑端已关闭公网穿透，已自动断开并返回登录界面。"
+            : "电脑端已关闭远程连接，已自动断开。";
         notifyRemoteDisconnected(msg);
       }
       break;
@@ -1415,6 +1433,13 @@ function renderRoomHeader() {
   }
   renderRelayOrderBar();
   renderRoutingPreview();
+  const mobSub = $("mob-room-sub");
+  if (mobSub) {
+    const names = r.members.map((id) => agentMeta(id).name).slice(0, 3).join(" · ");
+    const extra = r.members.length > 3 ? ` +${r.members.length - 3}` : "";
+    const modeTxt = isGroup ? (modeVal === "relay" ? "接力" : "并行") : "单聊";
+    mobSub.textContent = `${names}${extra} · ${modeTxt} ▾`;
+  }
 }
 
 const COLLAB_MODE_LABELS = {
@@ -5559,13 +5584,324 @@ function isMobileViewport() {
   return window.innerWidth <= 820;
 }
 
+function openMobileLeftDrawer() {
+  if (!isMobileViewport()) return;
+  const appEl = $("app");
+  if (!appEl) return;
+  appEl.classList.add("right-collapsed");
+  appEl.classList.add("mobile-drawer-open");
+  $("btn-toggle-right")?.classList.remove("active");
+  const bd = $("mobile-sidebar-backdrop");
+  if (bd) {
+    bd.style.opacity = "";
+    bd.classList.remove("hidden");
+  }
+}
+
+function openMobileRightDrawer() {
+  if (!isMobileViewport()) return;
+  const appEl = $("app");
+  if (!appEl) return;
+  appEl.classList.remove("mobile-drawer-open");
+  appEl.classList.remove("right-collapsed");
+  $("btn-toggle-right")?.classList.add("active");
+  const bd = $("mobile-sidebar-backdrop");
+  if (bd) {
+    bd.style.opacity = "";
+    bd.classList.remove("hidden");
+  }
+  if (state.activeRoomId) {
+    refreshRoomWorktrees().then(() => refreshGitDiff()).catch(() => {});
+    loadTerminalHistory().catch(() => {});
+    loadWorkspaceMemory().catch(() => {});
+  }
+}
+
 function closeMobileDrawer() {
-  $("app")?.classList.remove("mobile-drawer-open");
+  const appEl = $("app");
+  appEl?.classList.remove("mobile-drawer-open");
   if (isMobileViewport()) {
-    $("app")?.classList.add("right-collapsed");
+    appEl?.classList.add("right-collapsed");
     $("btn-toggle-right")?.classList.remove("active");
   }
-  $("mobile-sidebar-backdrop")?.classList.add("hidden");
+  const bd = $("mobile-sidebar-backdrop");
+  if (bd) {
+    bd.style.opacity = "";
+    bd.classList.add("hidden");
+  }
+}
+
+function setupMobileSwipeGestures() {
+  const appEl = $("app");
+  const sidebar = document.querySelector(".sidebar");
+  const rightPanel = $("right-panel");
+  const backdrop = $("mobile-sidebar-backdrop");
+  if (!appEl || !sidebar || !rightPanel) return;
+
+  let tracking = false;
+  let axis = null; // 'h' | 'v'
+  let startX = 0;
+  let startY = 0;
+  let lastX = 0;
+  let startT = 0;
+  let openState = "none"; // 'none' | 'left' | 'right'
+  let drawerW = 300;
+
+  const isInsideHorizScroll = (target) => {
+    let el = target;
+    while (el && el !== appEl && el !== document.body) {
+      if (el.matches?.("pre, code, table, input, textarea, select, .at-chips-slot, .mobile-controls-bar, .workspace-crumb, .right-tabs, .device-chip-list, .wt-switcher-bar")) {
+        if (el.scrollWidth > el.clientWidth + 4 || el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
+          return true;
+        }
+      }
+      el = el.parentElement;
+    }
+    return false;
+  };
+
+  const resetInlineStyles = () => {
+    sidebar.style.transition = "";
+    sidebar.style.transform = "";
+    rightPanel.style.transition = "";
+    rightPanel.style.transform = "";
+    if (backdrop) {
+      backdrop.style.transition = "";
+      backdrop.style.opacity = "";
+    }
+  };
+
+  appEl.addEventListener("touchstart", (e) => {
+    if (!isMobileViewport() || e.touches.length !== 1) return;
+    if (!$("modal-backdrop")?.classList.contains("hidden")) return;
+    if (!$("lightbox")?.classList.contains("hidden")) return;
+    if (!$("live-stage")?.classList.contains("hidden")) return;
+    const selTxt = window.getSelection?.()?.toString?.()?.trim();
+    if (selTxt) return;
+
+    const leftOpen = appEl.classList.contains("mobile-drawer-open");
+    const rightOpen = !appEl.classList.contains("right-collapsed");
+    openState = leftOpen ? "left" : rightOpen ? "right" : "none";
+
+    // When closed, skip horizontal scroll areas (code blocks, horizontal pill bars, text inputs)
+    if (openState === "none" && isInsideHorizScroll(e.target)) return;
+
+    const t = e.touches[0];
+    startX = lastX = t.clientX;
+    startY = t.clientY;
+    startT = performance.now();
+    axis = null;
+    tracking = true;
+    drawerW = openState === "right"
+      ? (rightPanel.getBoundingClientRect().width || Math.min(window.innerWidth * 0.88, 380))
+      : (sidebar.getBoundingClientRect().width || Math.min(window.innerWidth * 0.84, 304));
+  }, { passive: true });
+
+  appEl.addEventListener("touchmove", (e) => {
+    if (!tracking || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - startX;
+    const dy = t.clientY - startY;
+    lastX = t.clientX;
+
+    if (!axis) {
+      if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+      if (Math.abs(dx) > Math.abs(dy) * 1.25) {
+        axis = "h";
+        // Prepare target panel for live 1:1 finger tracking
+        if (backdrop) {
+          backdrop.style.transition = "none";
+          backdrop.classList.remove("hidden");
+        }
+        if (openState === "left" || (openState === "none" && dx > 0)) {
+          drawerW = sidebar.getBoundingClientRect().width || Math.min(window.innerWidth * 0.84, 304);
+          sidebar.style.transition = "none";
+        } else {
+          drawerW = rightPanel.getBoundingClientRect().width || Math.min(window.innerWidth * 0.88, 380);
+          rightPanel.style.transition = "none";
+        }
+      } else {
+        axis = "v";
+        tracking = false;
+        return;
+      }
+    }
+
+    if (axis !== "h") return;
+    if (e.cancelable) e.preventDefault();
+
+    if (openState === "none") {
+      if (dx > 0) {
+        // Right swipe -> drag Left Drawer in from -drawerW to 0
+        const tx = Math.min(0, -drawerW + dx);
+        const ratio = Math.max(0, Math.min(1, dx / drawerW));
+        sidebar.style.transform = `translate3d(${tx}px,0,0)`;
+        if (backdrop) backdrop.style.opacity = String(ratio);
+      } else {
+        // Left swipe -> drag Right Drawer in from +drawerW to 0
+        const tx = Math.max(0, drawerW + dx);
+        const ratio = Math.max(0, Math.min(1, -dx / drawerW));
+        rightPanel.style.transform = `translate3d(${tx}px,0,0)`;
+        if (backdrop) backdrop.style.opacity = String(ratio);
+      }
+    } else if (openState === "left" && dx < 0) {
+      const tx = Math.max(-drawerW, dx);
+      const ratio = Math.max(0, Math.min(1, 1 + dx / drawerW));
+      sidebar.style.transform = `translate3d(${tx}px,0,0)`;
+      if (backdrop) backdrop.style.opacity = String(ratio);
+    } else if (openState === "right" && dx > 0) {
+      const tx = Math.min(drawerW, dx);
+      const ratio = Math.max(0, Math.min(1, 1 - dx / drawerW));
+      rightPanel.style.transform = `translate3d(${tx}px,0,0)`;
+      if (backdrop) backdrop.style.opacity = String(ratio);
+    }
+  }, { passive: false });
+
+  const finishSwipe = () => {
+    if (!tracking) return;
+    tracking = false;
+    if (axis !== "h") return;
+    const dx = lastX - startX;
+    const dt = Math.max(1, performance.now() - startT);
+    const velocity = Math.abs(dx) / dt;
+    const commit = Math.abs(dx) > Math.min(72, drawerW * 0.24) || (Math.abs(dx) > 28 && velocity > 0.36);
+
+    resetInlineStyles();
+    if (openState === "none") {
+      if (commit && dx > 0) {
+        openMobileLeftDrawer();
+      } else if (commit && dx < 0) {
+        openMobileRightDrawer();
+      } else {
+        closeMobileDrawer();
+      }
+    } else if (openState === "left") {
+      if (commit && dx < 0) closeMobileDrawer();
+      else openMobileLeftDrawer();
+    } else if (openState === "right") {
+      if (commit && dx > 0) closeMobileDrawer();
+      else openMobileRightDrawer();
+    }
+  };
+
+  appEl.addEventListener("touchend", finishSwipe, { passive: true });
+  appEl.addEventListener("touchcancel", () => {
+    if (!tracking) return;
+    tracking = false;
+    resetInlineStyles();
+    if (openState === "left") openMobileLeftDrawer();
+    else if (openState === "right") openMobileRightDrawer();
+    else closeMobileDrawer();
+  }, { passive: true });
+}
+
+function openMobileRoomSheet() {
+  const r = state.activeRoom;
+  if (!r) return;
+  const isGroup = r.members.length > 1;
+  const curCollab = r.collab_mode === "relay" ? "接力串联" : "自然并行";
+  const curShareMap = { facts: "纯净 · 同步态势", digest: "思绪摘要共享", off: "完全隔离" };
+  const curShare = curShareMap[r.thought_share || "facts"] || "纯净 · 同步态势";
+  const wtOn = Boolean(r.worktree_mode);
+
+  openModal(r.title || "当前会话设置", `
+    <div class="mob-sheet-list">
+      <button type="button" class="mob-sheet-btn" id="mroom-rename">
+        <div><strong>✏️ 修改会话名称</strong><div class="mob-sheet-sub">${escapeHtml(r.title || "")}</div></div>
+        <span>›</span>
+      </button>
+      <button type="button" class="mob-sheet-btn" id="mroom-members">
+        <div><strong>👥 管理 / 邀请伙伴</strong><div class="mob-sheet-sub">${escapeHtml(r.members.map((id) => agentMeta(id).name).join(" · "))}</div></div>
+        <span>›</span>
+      </button>
+      ${isGroup ? `
+      <button type="button" class="mob-sheet-btn" id="mroom-collab">
+        <div><strong>⚡ 群聊协作方式</strong><div class="mob-sheet-sub">当前：${escapeHtml(curCollab)}（点此切换并行 / 接力）</div></div>
+        <span>⇄</span>
+      </button>
+      <button type="button" class="mob-sheet-btn" id="mroom-share">
+        <div><strong>🧠 思考与态势共享</strong><div class="mob-sheet-sub">当前：${escapeHtml(curShare)}（点此轮换）</div></div>
+        <span>⇄</span>
+      </button>
+      <button type="button" class="mob-sheet-btn ${state.crossReviewMode ? "highlight" : ""}" id="mroom-review">
+        <div><strong>${state.crossReviewMode ? "✓ 已开启交叉评审（点此退出）" : "✓ 开启交叉评审模式"}</strong><div class="mob-sheet-sub">全员只读盲评找漏洞，互不干扰</div></div>
+        <span>›</span>
+      </button>` : ""}
+      <button type="button" class="mob-sheet-btn ${wtOn ? "highlight" : ""}" id="mroom-wt">
+        <div><strong>🌿 Git Worktree 分支隔离</strong><div class="mob-sheet-sub">${wtOn ? "已开启：伙伴各自独立分支并行改代码" : "未开启：点击为群内伙伴启用分支隔离"}</div></div>
+        <span>${wtOn ? "开" : "关"}</span>
+      </button>
+      <button type="button" class="mob-sheet-btn" id="mroom-ws">
+        <div><strong>📁 工作区目录</strong><div class="mob-sheet-sub" style="word-break:break-all">${escapeHtml(r.workspace_dir || "")}</div></div>
+        <span>›</span>
+      </button>
+    </div>
+  `);
+
+  $("mroom-rename")?.addEventListener("click", () => openRenameRoomModal());
+  $("mroom-members")?.addEventListener("click", () => openInviteMemberModal());
+  $("mroom-ws")?.addEventListener("click", () => {
+    closeModal();
+    $("btn-pick-workspace")?.click();
+  });
+  $("mroom-wt")?.addEventListener("click", async () => {
+    closeModal();
+    await toggleWorktreeMode();
+  });
+  $("mroom-review")?.addEventListener("click", () => {
+    closeModal();
+    setCrossReviewMode(!state.crossReviewMode);
+  });
+  $("mroom-collab")?.addEventListener("click", async () => {
+    const next = r.collab_mode === "relay" ? "natural" : "relay";
+    r.collab_mode = next;
+    renderRoomHeader();
+    await api(`/api/rooms/${state.activeRoomId}`, { method: "PATCH", body: JSON.stringify({ collab_mode: next, emit_divider: false }) });
+    showToast(`已切换为「${next === "relay" ? "接力串联" : "自然并行"}」`);
+    openMobileRoomSheet();
+  });
+  $("mroom-share")?.addEventListener("click", async () => {
+    const order = ["facts", "digest", "off"];
+    const next = order[(order.indexOf(r.thought_share || "facts") + 1) % order.length];
+    r.thought_share = next;
+    renderRoomHeader();
+    await api(`/api/rooms/${state.activeRoomId}`, { method: "PATCH", body: JSON.stringify({ thought_share: next, emit_divider: false }) });
+    showToast(`思考共享已切换为「${curShareMap[next]}」`);
+    openMobileRoomSheet();
+  });
+}
+
+function openMobileQuickToolsSheet() {
+  const isGroup = Boolean(state.activeRoom && (state.activeRoom.members || []).length > 1);
+  const isLight = document.body.classList.contains("light");
+  const inNative = isNativeMobileApp();
+  openModal("快捷工具", `
+    <div class="mob-tools-grid">
+      <button type="button" class="mob-tool-tile" id="mtool-file"><span class="mob-tool-ico">📎</span><span>文件 / 图片</span></button>
+      <button type="button" class="mob-tool-tile" id="mtool-skills"><span class="mob-tool-ico">✨</span><span>/ 技能指令</span></button>
+      <button type="button" class="mob-tool-tile" id="mtool-live"><span class="mob-tool-ico">🎙️</span><span>Live 语音</span></button>
+      <button type="button" class="mob-tool-tile" id="mtool-right"><span class="mob-tool-ico">🛠️</span><span>代码与终端</span></button>
+      ${isGroup ? `<button type="button" class="mob-tool-tile ${state.crossReviewMode ? "active" : ""}" id="mtool-review"><span class="mob-tool-ico">✓</span><span>${state.crossReviewMode ? "退出评审" : "交叉评审"}</span></button>` : ""}
+      <button type="button" class="mob-tool-tile" id="mtool-room"><span class="mob-tool-ico">⚙️</span><span>会话与目录</span></button>
+      <button type="button" class="mob-tool-tile" id="mtool-theme"><span class="mob-tool-ico">${isLight ? "🌙" : "☀️"}</span><span>${isLight ? "暗夜模式" : "浅色模式"}</span></button>
+      <button type="button" class="mob-tool-tile" id="mtool-host"><span class="mob-tool-ico">${inNative ? "📷" : "📱"}</span><span>${inNative ? "扫码换主机" : "装手机 App"}</span></button>
+    </div>
+  `);
+  $("mtool-file")?.addEventListener("click", () => { closeModal(); $("btn-attach-file")?.click(); });
+  $("mtool-skills")?.addEventListener("click", () => openSkillsManagerModal());
+  $("mtool-live")?.addEventListener("click", () => { closeModal(); $("btn-live-call")?.click(); });
+  $("mtool-right")?.addEventListener("click", () => { closeModal(); openMobileRightDrawer(); });
+  $("mtool-review")?.addEventListener("click", () => { closeModal(); setCrossReviewMode(!state.crossReviewMode); });
+  $("mtool-room")?.addEventListener("click", () => openMobileRoomSheet());
+  $("mtool-theme")?.addEventListener("click", () => { applyTheme(isLight ? "dark" : "light", { manual: true }); closeModal(); });
+  $("mtool-host")?.addEventListener("click", () => {
+    closeModal();
+    if (inNative) {
+      try { window.AetherNative?.openQrScanner?.() || window.AetherNative?.openHostSetup?.(); } catch {}
+    } else {
+      openAddToHomeScreenGuide();
+    }
+  });
 }
 
 function renderMobileControlsSummary() {
@@ -5635,8 +5971,23 @@ function getMobilePairUrl() {
   return st.pair_url || location.href;
 }
 
+function utf8ToHex(str) {
+  try {
+    const bytes = new TextEncoder().encode(String(str || ""));
+    let out = "";
+    for (let i = 0; i < bytes.length; i++) {
+      out += bytes[i].toString(16).padStart(2, "0");
+    }
+    return out;
+  } catch {
+    return "";
+  }
+}
+
 function getAndroidDeepLinkUrl() {
-  return `aether://connect?url=${encodeURIComponent(getMobilePairUrl())}`;
+  const u = getMobilePairUrl();
+  const h = utf8ToHex(u);
+  return h ? `aether://connect?url=${encodeURIComponent(u)}&h=${h}` : `aether://connect?url=${encodeURIComponent(u)}`;
 }
 
 function renderMobileAppBanner() {
@@ -7403,10 +7754,8 @@ function wireEvents() {
 
   $("btn-toggle-left").onclick = () => {
     if (isMobileViewport()) {
-      $("app").classList.add("right-collapsed");
-      $("btn-toggle-right")?.classList.remove("active");
-      const open = $("app").classList.toggle("mobile-drawer-open");
-      $("mobile-sidebar-backdrop")?.classList.toggle("hidden", !open);
+      if ($("app").classList.contains("mobile-drawer-open")) closeMobileDrawer();
+      else openMobileLeftDrawer();
       return;
     }
     const collapsed = $("app").classList.toggle("left-collapsed");
@@ -7414,6 +7763,23 @@ function wireEvents() {
     applyPaneWidths(false);
   };
   $("mobile-sidebar-backdrop")?.addEventListener("click", closeMobileDrawer);
+  $("btn-mob-close-left")?.addEventListener("click", closeMobileDrawer);
+  $("btn-mob-search")?.addEventListener("click", () => { closeMobileDrawer(); openQuickSearchModal(); });
+  $("btn-mob-theme-drawer")?.addEventListener("click", () => {
+    const curLight = document.body.classList.contains("light");
+    applyTheme(curLight ? "dark" : "light", { manual: true });
+  });
+  $("btn-mob-host-bar")?.addEventListener("click", () => {
+    closeMobileDrawer();
+    if (isNativeMobileApp()) {
+      try { window.AetherNative?.openQrScanner?.() || window.AetherNative?.openHostSetup?.(); } catch {}
+    } else {
+      openMultiHostModal();
+    }
+  });
+  $("btn-mob-more-bar")?.addEventListener("click", () => { closeMobileDrawer(); openMobileMoreSheet(); });
+  $("btn-mob-new-chat")?.addEventListener("click", () => openCreateRoomModal("group"));
+  $("btn-mob-plus")?.addEventListener("click", openMobileQuickToolsSheet);
   $("btn-mobile-more")?.addEventListener("click", openMobileMoreSheet);
   $("btn-close-right-mobile")?.addEventListener("click", closeMobileDrawer);
   $("btn-inbox")?.addEventListener("click", openInboxModal);
@@ -7429,10 +7795,8 @@ function wireEvents() {
   $("btn-wt-discard")?.addEventListener("click", discardActiveWorktree);
   $("btn-toggle-right").onclick = () => {
     if (isMobileViewport()) {
-      $("app").classList.remove("mobile-drawer-open");
-      const collapsed = $("app").classList.toggle("right-collapsed");
-      $("btn-toggle-right").classList.toggle("active", !collapsed);
-      $("mobile-sidebar-backdrop")?.classList.toggle("hidden", collapsed);
+      if ($("app").classList.contains("right-collapsed")) openMobileRightDrawer();
+      else closeMobileDrawer();
       return;
     }
     const collapsed = $("app").classList.toggle("right-collapsed");
@@ -7459,7 +7823,10 @@ function wireEvents() {
     }
   };
   $("btn-quick-search").onclick = openQuickSearchModal;
-  $("btn-rename-room").onclick = openRenameRoomModal;
+  $("btn-rename-room").onclick = () => {
+    if (isMobileViewport()) openMobileRoomSheet();
+    else openRenameRoomModal();
+  };
 
   // Global keyboard shortcuts (Ctrl+B left sidebar, Ctrl+K quick search, Space barge-in during Live)
   document.addEventListener("keydown", (e) => {
@@ -7827,28 +8194,20 @@ async function init() {
     syncShellChromeMode();
   });
   setTimeout(() => { unlockPywebviewTextSelect(); syncShellChromeMode(); }, 350);
+  // Default to crisp Paper Light across Desktop, Mobile Web & Android App; user can toggle Dark anytime
   const savedTheme = (() => {
     try {
-      const manual = localStorage.getItem("aether_theme_manual");
-      if (isNativeMobileApp() && !manual) {
-        return getSystemTheme();
+      const saved = localStorage.getItem("aether_theme");
+      if (saved === "dark" || saved === "light") return saved;
+      if (window.AetherNative && typeof window.AetherNative.isSystemLight === "function") {
+        return window.AetherNative.isSystemLight() ? "light" : "dark";
       }
-      return localStorage.getItem("aether_theme") || (isNativeMobileApp() ? getSystemTheme() : "light");
+      return "light";
     } catch {
-      return isNativeMobileApp() ? getSystemTheme() : "light";
+      return "light";
     }
   })();
   applyTheme(savedTheme, { manual: false });
-  try {
-    const mq = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)");
-    if (mq && mq.addEventListener) {
-      mq.addEventListener("change", (e) => {
-        if (isNativeMobileApp() && !localStorage.getItem("aether_theme_manual")) {
-          applyTheme(e.matches ? "dark" : "light", { manual: false });
-        }
-      });
-    }
-  } catch {}
   if (isRemoteWebClient()) {
     document.addEventListener("visibilitychange", async () => {
       if (document.visibilityState === "visible" && !state.remoteKicked) {
@@ -7858,8 +8217,18 @@ async function init() {
         }
       }
     });
+    // Lightweight public-tunnel liveness guard so silent tunnel shutdowns disconnect cleanly
+    setInterval(async () => {
+      if (state.remoteKicked || document.visibilityState !== "visible") return;
+      const wsOpen = state.ws && state.ws.readyState === WebSocket.OPEN;
+      if (!wsOpen || location.protocol === "https:") {
+        const probe = await probeRemoteAlive();
+        if (!probe.alive) notifyRemoteDisconnected(probe.reason);
+      }
+    }, 15000);
   }
   wireEvents();
+  setupMobileSwipeGestures();
   setupSelectionToolbar();
   setupMessageListAutoPin();
 

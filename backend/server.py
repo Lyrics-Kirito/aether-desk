@@ -153,19 +153,11 @@ _REMOTE_PAIR_HTML = """<!doctype html>
 <title>星屿 · Aether 远程安全配对</title>
 <style>
   :root {
-    color-scheme: light dark;
-    --p-bg: #f6f6f4; --p-card: #ffffff; --p-border: #e5e5e0;
-    --p-text: #17181a; --p-muted: #5a5f69; --p-in-bg: #f4f4f2; --p-in-bd: #d6d8de;
-    --p-btn-bg: #17181a; --p-btn-fg: #ffffff; --p-err: #d64c4c;
-    --p-shadow: 0 12px 32px rgba(0,0,0,.08);
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --p-bg: #111214; --p-card: #1c1e22; --p-border: #2d313a;
-      --p-text: #eceef2; --p-muted: #a1a7b3; --p-in-bg: #14161a; --p-in-bd: #343946;
-      --p-btn-bg: #f2ede4; --p-btn-fg: #121316; --p-err: #e57373;
-      --p-shadow: 0 14px 36px rgba(0,0,0,.42);
-    }
+    color-scheme: light;
+    --p-bg: #f7f7f5; --p-card: #ffffff; --p-border: #e5e6ea;
+    --p-text: #14161a; --p-muted: #5b616e; --p-in-bg: #f3f4f6; --p-in-bd: #d8dce3;
+    --p-btn-bg: #14161a; --p-btn-fg: #ffffff; --p-err: #d64c4c;
+    --p-shadow: 0 12px 32px rgba(15,23,42,.08);
   }
   body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
          background:var(--p-bg); color:var(--p-text); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei UI",sans-serif; padding:16px; box-sizing:border-box; }
@@ -406,25 +398,32 @@ class ConnectionHub:
     def __init__(self) -> None:
         self._sockets: set[WebSocket] = set()
         self._remote_sockets: set[WebSocket] = set()
+        self._tunneled_sockets: set[WebSocket] = set()
         self._lock = asyncio.Lock()
 
-    async def connect(self, ws: WebSocket, *, is_remote: bool = False) -> None:
+    async def connect(self, ws: WebSocket, *, is_remote: bool = False, is_tunneled: bool = False) -> None:
         await ws.accept()
         async with self._lock:
             self._sockets.add(ws)
             if is_remote:
                 self._remote_sockets.add(ws)
+            if is_tunneled:
+                self._tunneled_sockets.add(ws)
 
     async def disconnect(self, ws: WebSocket) -> None:
         async with self._lock:
             self._sockets.discard(ws)
             self._remote_sockets.discard(ws)
+            self._tunneled_sockets.discard(ws)
 
-    async def disconnect_remote(self, *, reason: str = "disabled", code: int = 4403) -> int:
-        """Immediately notify and close all non-loopback WebSocket clients."""
+    async def disconnect_remote(
+        self, *, reason: str = "disabled", code: int = 4403, tunneled_only: bool = False
+    ) -> int:
+        """Immediately notify and close remote (or tunneled-only) WebSocket clients."""
         async with self._lock:
-            targets = list(self._remote_sockets)
+            targets = list(self._tunneled_sockets if tunneled_only else self._remote_sockets)
             for ws in targets:
+                self._tunneled_sockets.discard(ws)
                 self._remote_sockets.discard(ws)
                 self._sockets.discard(ws)
         if not targets:
@@ -458,6 +457,7 @@ class ConnectionHub:
                 for ws in dead:
                     self._sockets.discard(ws)
                     self._remote_sockets.discard(ws)
+                    self._tunneled_sockets.discard(ws)
 
 
 hub = ConnectionHub()
@@ -694,6 +694,7 @@ async def ws_endpoint(ws: WebSocket) -> None:
         url_scheme=ws.url.scheme,
     )
     is_remote = not is_local
+    is_tunneled = is_remote and remote_access.is_tunneled_request(ws.headers)
     if is_remote and not remote_access.is_enabled:
         await ws.close(code=4403, reason="remote_disabled")
         return
@@ -710,7 +711,7 @@ async def ws_endpoint(ws: WebSocket) -> None:
     ):
         await ws.close(code=4401, reason="unauthorized")
         return
-    await hub.connect(ws, is_remote=is_remote)
+    await hub.connect(ws, is_remote=is_remote, is_tunneled=is_tunneled)
     try:
         while True:
             await ws.receive_text()
@@ -1845,6 +1846,8 @@ async def api_remote_tunnel_toggle(req: RemoteTunnelToggleRequest) -> dict[str, 
         if req.enabled:
             st = await asyncio.to_thread(remote_access.enable_public_tunnel, req.provider)
         else:
+            # Immediately push disconnect & close tunneled WebSockets BEFORE tearing down SSH/cloudflared tunnel!
+            await hub.disconnect_remote(reason="tunnel_disabled", code=4403, tunneled_only=True)
             st = await asyncio.to_thread(remote_access.disable_public_tunnel)
         await hub.broadcast({"type": "remote_status_updated", "status": st})
         return st

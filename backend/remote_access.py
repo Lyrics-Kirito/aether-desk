@@ -455,7 +455,7 @@ class RemoteAccessManager:
         saved = self.store.get_setting(REMOTE_SETTINGS_KEY, {}) or {}
         tok = str(saved.get("token") or "").strip()
         if len(tok) < 20:
-            tok = secrets.token_urlsafe(24)
+            tok = "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(32))
             self.store.set_setting(
                 REMOTE_SETTINGS_KEY,
                 {
@@ -654,9 +654,23 @@ class RemoteAccessManager:
             return True
         return False
 
+    def is_tunneled_request(self, headers: Any = None) -> bool:
+        """Return True if request arrived via a public tunnel / reverse proxy (Serveo, Cloudflare, lhr.life, etc.)."""
+        hdr_map: dict[str, str] = {}
+        if headers is not None:
+            try:
+                for k, v in headers.items():
+                    hdr_map[str(k).lower()] = str(v)
+            except Exception:
+                pass
+        if any(bool(hdr_map.get(h, "").strip()) for h in _PROXY_TUNNEL_HEADERS):
+            return True
+        host_only = _strip_host_port(hdr_map.get("host"))
+        return any(host_only.endswith(sfx) for sfx in _TUNNEL_HTTPS_SUFFIXES)
+
     def rotate_token(self) -> str:
         with self._lock:
-            self._token = secrets.token_urlsafe(24)
+            self._token = "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(32))
             self._paired_sessions.clear()
             self._save_config_locked()
             return self._token
