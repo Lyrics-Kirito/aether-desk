@@ -6,7 +6,12 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 APP_DIR="$ROOT_DIR/mobile/android"
 OUT_DIR="${1:-$ROOT_DIR/release}"
-VERSION="${2:-2.4.0}"
+VERSION="${2:-2.4.1}"
+# Compute monotonically increasing integer versionCode from X.Y.Z (e.g. 2.4.1 -> 20401)
+IFS='.' read -r V_MAJ V_MIN V_PAT <<< "${VERSION%%-*}"
+V_MAJ="${V_MAJ:-2}"; V_MIN="${V_MIN:-0}"; V_PAT="${V_PAT:-0}"
+VERSION_CODE=$(( V_MAJ * 10000 + V_MIN * 100 + V_PAT ))
+echo "Target APK version: $VERSION (versionCode=$VERSION_CODE)"
 
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
 if [ ! -d "$SDK" ]; then
@@ -24,15 +29,17 @@ echo "Using platform   : $ANDROID_JAR"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-# Prepare resources (copy crisp PNG launcher icons from frontend/ + Light & Night themes)
-mkdir -p "$WORK/res/mipmap-xxhdpi" "$WORK/res/mipmap-xxxhdpi" "$WORK/res/values" "$WORK/res/values-night"
+# Prepare resources + embedded assets/version.txt so server/UI/installer versions match 100%
+mkdir -p "$WORK/res/mipmap-xxhdpi" "$WORK/res/mipmap-xxxhdpi" "$WORK/res/values" "$WORK/res/values-night" "$WORK/assets"
 cp "$ROOT_DIR/frontend/icon-192.png" "$WORK/res/mipmap-xxhdpi/ic_launcher.png"
 cp "$ROOT_DIR/frontend/icon-512.png" "$WORK/res/mipmap-xxxhdpi/ic_launcher.png"
 cp "$APP_DIR/res/values/styles.xml" "$WORK/res/values/styles.xml"
 cp "$APP_DIR/res/values-night/styles.xml" "$WORK/res/values-night/styles.xml"
+printf '%s\n' "$VERSION" > "$WORK/assets/version.txt"
 
-# Patch versionName in temporary manifest copy
-sed "s/android:versionName=\"[^\"]*\"/android:versionName=\"$VERSION\"/" \
+# Patch BOTH versionName AND versionCode in temporary manifest copy
+sed -e "s/android:versionName=\"[^\"]*\"/android:versionName=\"$VERSION\"/" \
+    -e "s/android:versionCode=\"[^\"]*\"/android:versionCode=\"$VERSION_CODE\"/" \
   "$APP_DIR/AndroidManifest.xml" > "$WORK/AndroidManifest.xml"
 
 # 1. Compile resources with aapt2
@@ -40,6 +47,7 @@ sed "s/android:versionName=\"[^\"]*\"/android:versionName=\"$VERSION\"/" \
 "$BUILD_TOOLS/aapt2" link \
   -o "$WORK/unsigned.apk" \
   -I "$ANDROID_JAR" \
+  -A "$WORK/assets" \
   --manifest "$WORK/AndroidManifest.xml" \
   --java "$WORK/gen" \
   "$WORK/res.zip"
