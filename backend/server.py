@@ -1565,6 +1565,7 @@ async def api_remote_toggle(req: RemoteToggleRequest) -> dict[str, Any]:
 
 class RemoteTunnelToggleRequest(BaseModel):
     enabled: bool
+    provider: str = "auto"
 
 
 @app.post("/api/remote/tunnel/toggle")
@@ -1584,7 +1585,7 @@ async def api_remote_tunnel_toggle(req: RemoteTunnelToggleRequest) -> dict[str, 
     remote_access.set_tunnel_change_callback(_on_tunnel_change)
     try:
         if req.enabled:
-            st = await asyncio.to_thread(remote_access.enable_public_tunnel)
+            st = await asyncio.to_thread(remote_access.enable_public_tunnel, req.provider)
         else:
             st = await asyncio.to_thread(remote_access.disable_public_tunnel)
         await hub.broadcast({"type": "remote_status_updated", "status": st})
@@ -1676,8 +1677,12 @@ def api_remote_download_ios(request: Request) -> Response:
     st = remote_access.get_status()
     host_hdr = (request.headers.get("host") or "").strip()
     if host_hdr and not host_hdr.startswith(("127.0.0.1", "localhost", "[::1]")):
-        xf_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-        scheme = xf_proto if xf_proto in ("http", "https") else (request.url.scheme or "http")
+        _, _, is_https = remote_access.classify_request(
+            client_host=request.client.host if request.client else "127.0.0.1",
+            headers=request.headers,
+            url_scheme=request.url.scheme,
+        )
+        scheme = "https" if is_https else (request.url.scheme or "http")
         pair_url = f"{scheme}://{host_hdr}/?pair={remote_access.token}"
     else:
         pub = (st.get("public_tunnel") or {}).get("pair_url") or ""

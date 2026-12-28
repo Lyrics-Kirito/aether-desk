@@ -6449,10 +6449,11 @@ async function openRemoteAccessModal(silentRefresh = false) {
         </div>`;
     } else if (tab === "public") {
       if (tunnel.running && tunnel.pair_url) {
+        const provBadge = tunnel.provider_label ? `（${escapeHtml(tunnel.provider_label)}）` : "";
         tabContent = `
           <div class="remote-qr-box">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:center">
-              <span class="dot-pill ok">🌍 公网 HTTPS 隧道运行中 · 5G / 外网可用</span>
+              <span class="dot-pill ok">🌍 公网 HTTPS 隧道运行中${provBadge}</span>
               <button type="button" id="btn-tunnel-stop" class="mini-btn ghost" style="color:var(--err-dot)">关闭公网穿透</button>
             </div>
             <div class="remote-qr-svg">${tunnel.qr_svg || ""}</div>
@@ -6472,30 +6473,39 @@ async function openRemoteAccessModal(silentRefresh = false) {
         const pct = Number(dl.percent || 0);
         const speedTxt = fmtSpeed(dl.speed_bps);
         const detail = tunnel.state === "downloading"
-          ? `${escapeHtml(dl.stage || "正在下载官方穿透组件 cloudflared…")} · ${fmtMb(dl.downloaded)}${dl.total > 0 ? ` / ${fmtMb(dl.total)} (${pct}%)` : ""}${speedTxt ? ` · ${speedTxt}` : ""}`
-          : escapeHtml(dl.stage || "正在建立 Cloudflare 加密 HTTPS 公网隧道（约 3~8 秒）…");
+          ? `${escapeHtml(dl.stage || "正在下载安全穿透组件…")} · ${fmtMb(dl.downloaded)}${dl.total > 0 ? ` / ${fmtMb(dl.total)} (${pct}%)` : ""}${speedTxt ? ` · ${speedTxt}` : ""}`
+          : escapeHtml(dl.stage || "正在打通加密 HTTPS 公网隧道（约 3~6 秒）…");
         tabContent = `
           <div class="auth-panel" style="display:flex;flex-direction:column;gap:10px;padding:16px">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-              <strong><span class="spin-dot"></span> ${tunnel.state === "downloading" ? "首次下载安全穿透组件中…" : "正在打通公网 HTTPS 隧道…"}</strong>
+              <strong><span class="spin-dot"></span> ${tunnel.state === "downloading" ? "首次下载备用穿透组件中…" : "正在打通公网 HTTPS 隧道…"}</strong>
               <button type="button" id="btn-tunnel-cancel" class="mini-btn ghost">取消</button>
             </div>
             <div class="muted-text" style="font-size:12px">${detail}</div>
             ${tunnel.state === "downloading" && dl.total > 0 ? `<div class="cli-progress-track"><div class="cli-progress-fill" style="width:${pct}%"></div></div>` : ""}
           </div>`;
       } else {
+        const selProv = state.remoteTunnelProvider || tunnel.preferred_provider || "auto";
         tabContent = `
           <div class="auth-panel" style="display:flex;flex-direction:column;gap:10px;line-height:1.6">
             <div>
-              <strong>🌍 一键公网随身穿透（Cloudflare 免费 HTTPS 隧道）</strong><br/>
+              <strong>🌍 一键公网随身穿透（免注册免费 HTTPS · 多线路自动容灾）</strong><br/>
               <span class="muted-text">
-                无需注册账号、无需买服务器、无需改路由器！开启后将自动生成临时加密 HTTPS 公网二维码与链接，出门用<strong>手机 5G 流量</strong>或<strong>外地任意电脑浏览器</strong>均可凭 32 位配对令牌安全操控本机。<br/>
+                无需注册账号、无需买服务器、无需改路由器！优先使用免下载的 <strong>localhost.run（国内 5G 直连免梯子，约 3~5 秒秒连）</strong>，并内置 Cloudflare / Serveo 多线路自动切换容灾。<br/>
                 关闭开关或退出软件即刻断开公网入口，数据与账号 100% 留在本机。
               </span>
             </div>
             ${tunnel.error ? `<div style="color:var(--err-dot);font-size:12px;padding:8px 10px;border-radius:8px;background:rgba(214,76,76,0.10)">⚠️ ${escapeHtml(tunnel.error)}</div>` : ""}
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-              <span class="muted-text" style="font-size:11.5px">${tunnel.bin_installed ? "✅ 已就绪（cloudflared 本地已安装，点击约 3~5 秒开启）" : "首次开启将自动高速下载官方 cloudflared（约 35MB，仅需一次）"}</span>
+              <div style="display:flex;align-items:center;gap:6px">
+                <span class="muted-text" style="font-size:12px">穿透线路</span>
+                <select id="remote-tunnel-provider" class="ghost-select" style="font-size:12px">
+                  <option value="auto" ${selProv === "auto" ? "selected" : ""}>智能自动多线路（推荐 · 免下载直连）</option>
+                  <option value="localhost_run" ${selProv === "localhost_run" ? "selected" : ""}>localhost.run（国内 5G 直连）</option>
+                  <option value="cloudflare" ${selProv === "cloudflare" ? "selected" : ""}>Cloudflare Quick Tunnel</option>
+                  <option value="serveo" ${selProv === "serveo" ? "selected" : ""}>Serveo（备用）</option>
+                </select>
+              </div>
               <button type="button" id="btn-tunnel-start" class="mini-btn">🌍 一键开启公网随身穿透</button>
             </div>
           </div>`;
@@ -6566,21 +6576,36 @@ async function openRemoteAccessModal(silentRefresh = false) {
     });
   });
 
+  $("remote-tunnel-provider")?.addEventListener("change", (e) => {
+    state.remoteTunnelProvider = e.target.value || "auto";
+  });
+
+  const cleanErrText = (err) => {
+    const raw = String(err?.message || err || "未知错误");
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.detail === "string") return parsed.detail;
+    } catch {}
+    return raw;
+  };
+
   const startPublicTunnel = async (triggerBtn) => {
     state.remoteTab = "public";
-    const restore = triggerBtn ? setBtnLoading(triggerBtn, "正在启动公网隧道…") : () => {};
+    const provider = $("remote-tunnel-provider")?.value || state.remoteTunnelProvider || "auto";
+    state.remoteTunnelProvider = provider;
+    const restore = triggerBtn ? setBtnLoading(triggerBtn, "正在打通公网隧道…") : () => {};
     try {
       state.remoteStatus = await api("/api/remote/tunnel/toggle", {
         method: "POST",
-        body: JSON.stringify({ enabled: true }),
+        body: JSON.stringify({ enabled: true, provider }),
       });
       renderRemoteButton();
       openRemoteAccessModal(true);
-      showToast("🌍 公网 HTTPS 隧道已打通！现在手机 5G 和外地电脑浏览器都能直接访问");
+      showToast("🌍 公网 HTTPS 隧道已打通！手机 5G 和外地电脑浏览器现在都能直接访问");
     } catch (err) {
       await loadRemoteStatus();
       openRemoteAccessModal(true);
-      showToast(`公网隧道开启失败：${err.message || err}`, 5000);
+      showToast(`公网隧道开启失败：${cleanErrText(err)}`, 5500);
     } finally {
       restore();
     }

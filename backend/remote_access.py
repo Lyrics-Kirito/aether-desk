@@ -41,6 +41,13 @@ _PROXY_TUNNEL_HEADERS = (
     "x-real-ip",
     "forwarded",
 )
+_TUNNEL_HTTPS_SUFFIXES = (
+    ".trycloudflare.com",
+    ".lhr.life",
+    ".serveo.net",
+    ".serveousercontent.com",
+    ".pinggy.link",
+)
 
 # ---------- Pure-Python QR Code Encoder (ISO/IEC 18004, Byte mode, ECC Level L, V1-V10) ----------
 
@@ -490,7 +497,11 @@ class RemoteAccessManager:
             or "127.0.0.1"
         )
         xf_proto = hdr_map.get("x-forwarded-proto", "").split(",")[0].strip().lower()
-        is_https = xf_proto == "https" or (url_scheme or "").lower() == "https"
+        is_https = (
+            xf_proto == "https"
+            or (url_scheme or "").lower() == "https"
+            or any(host_only.endswith(sfx) for sfx in _TUNNEL_HTTPS_SUFFIXES)
+        )
 
         is_trusted_local = (
             is_loopback_host(client_host)
@@ -628,10 +639,10 @@ class RemoteAccessManager:
             self._save_config_locked()
         return self.get_status()
 
-    def enable_public_tunnel(self) -> dict[str, Any]:
+    def enable_public_tunnel(self, provider: str = "auto") -> dict[str, Any]:
         if not self._enabled:
             self.enable_lan_access()
-        self._tunnel.start(self._lan_port)
+        self._tunnel.start(self._lan_port, provider=provider)
         return self.get_status()
 
     def disable_public_tunnel(self) -> dict[str, Any]:
