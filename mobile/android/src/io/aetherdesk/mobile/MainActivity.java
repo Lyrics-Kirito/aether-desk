@@ -72,8 +72,10 @@ public class MainActivity extends Activity {
     private static final int REQ_AUDIO_PERM = 1002;
     private static final int REQ_NOTIF_PERM = 1003;
     private static final String NOTIF_CHANNEL_ID = "aether_tasks";
-    private static final int PROBE_TIMEOUT_MS = 2500;
-    private static final int PAGE_LOAD_WATCHDOG_MS = 7500;
+    private static final int PROBE_TIMEOUT_LAN_MS = 2500;
+    private static final int PROBE_TIMEOUT_PUBLIC_MS = 6000;
+    private static final int PAGE_LOAD_WATCHDOG_LAN_MS = 7500;
+    private static final int PAGE_LOAD_WATCHDOG_PUBLIC_MS = 15000;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicInteger probeSeq = new AtomicInteger(0);
@@ -383,6 +385,23 @@ public class MainActivity extends Activity {
         return mode == Configuration.UI_MODE_NIGHT_YES;
     }
 
+    private boolean isLocalLanUrl(String url) {
+        if (url == null || url.isEmpty()) return true;
+        try {
+            Uri u = Uri.parse(url);
+            String host = u.getHost();
+            if (host == null) return true;
+            String h = host.toLowerCase();
+            return h.equals("localhost")
+                    || h.startsWith("127.")
+                    || h.startsWith("192.168.")
+                    || h.startsWith("10.")
+                    || h.startsWith("172.");
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
     private String extractBaseUrl(String raw) {
         if (raw == null || raw.trim().isEmpty()) return "";
         try {
@@ -423,10 +442,11 @@ public class MainActivity extends Activity {
             try {
                 String pingUrl = (baseUrl != null && !baseUrl.isEmpty() ? baseUrl : extractBaseUrl(targetUrl))
                         + "/api/remote/ping?t=" + System.currentTimeMillis();
+                int probeTimeout = isLocalLanUrl(pingUrl) ? PROBE_TIMEOUT_LAN_MS : PROBE_TIMEOUT_PUBLIC_MS;
                 conn = (HttpURLConnection) new URL(pingUrl).openConnection();
                 conn.setRequestMethod("GET");
-                conn.setConnectTimeout(PROBE_TIMEOUT_MS);
-                conn.setReadTimeout(PROBE_TIMEOUT_MS);
+                conn.setConnectTimeout(probeTimeout);
+                conn.setReadTimeout(probeTimeout);
                 conn.setUseCaches(false);
                 conn.setInstanceFollowRedirects(false);
                 if (cookieHeader != null && !cookieHeader.isEmpty()) {
@@ -527,7 +547,8 @@ public class MainActivity extends Activity {
                 handleDisconnectedOnUi("加载电脑工作台超时，已自动返回登录界面。\n请检查电脑端「📱 远程连入」状态后重试。");
             }
         };
-        mainHandler.postDelayed(pageLoadWatchdog, PAGE_LOAD_WATCHDOG_MS);
+        int watchdogMs = isLocalLanUrl(url) ? PAGE_LOAD_WATCHDOG_LAN_MS : PAGE_LOAD_WATCHDOG_PUBLIC_MS;
+        mainHandler.postDelayed(pageLoadWatchdog, watchdogMs);
         webView.loadUrl(url);
     }
 
@@ -752,7 +773,7 @@ public class MainActivity extends Activity {
         setupCard.addView(setupStatusText, stLp);
 
         urlInput = new EditText(this);
-        urlInput.setHint("粘贴配对链接，如 http://192.168.x.x:18766/?pair=...");
+        urlInput.setHint("粘贴局域网或公网配对链接（http://... 或 https://...）");
         urlInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         urlInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         urlInput.setSingleLine(false);
