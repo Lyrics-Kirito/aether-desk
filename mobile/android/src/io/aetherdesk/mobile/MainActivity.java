@@ -147,7 +147,7 @@ public class MainActivity extends Activity {
             ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         }
         String defaultUa = ws.getUserAgentString();
-        ws.setUserAgentString(defaultUa + " AetherMobileApp/2.1");
+        ws.setUserAgentString(defaultUa + " AetherMobileApp/2.4");
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
@@ -193,12 +193,15 @@ public class MainActivity extends Activity {
                 if (lastLoadFailed || isSessionActive) {
                     return;
                 }
-                // Verify DOM actually rendered (never reveal a blank dark screen if tunnel dropped assets!)
+                // Verify DOM rendered: reveal Aether workspace as active session, OR reveal legitimate
+                // interstitial pages (e.g. Serveo warning / manual pairing screen) cleanly without hanging at 20%!
                 view.evaluateJavascript(
-                        "(function(){return !!(document.getElementById('app')||document.getElementById('tok'));})()",
+                        "(function(){if(document.getElementById('app'))return 'app';if(document.getElementById('tok'))return 'pair';var t=(document.body&&document.body.innerText||'').trim();return t.length>20?'page':'empty';})()",
                         val -> {
-                            if ("true".equals(val) || "\"true\"".equals(val)) {
+                            if ("\"app\"".equals(val)) {
                                 revealWebViewIfReady();
+                            } else if ("\"pair\"".equals(val) || "\"page\"".equals(val)) {
+                                revealInterstitialPage();
                             }
                         }
                 );
@@ -236,7 +239,7 @@ public class MainActivity extends Activity {
                 } else if (code == 401) {
                     String savedPair = getPrefs().getString(KEY_PAIR_URL, "");
                     String reqUrl = request.getUrl() != null ? request.getUrl().toString() : "";
-                    if (!retriedPairOn401 && !savedPair.isEmpty() && !reqUrl.contains("pair=")) {
+                    if (!retriedPairOn401 && !savedPair.isEmpty() && !isPairUrl(reqUrl)) {
                         retriedPairOn401 = true;
                         runOnUiThread(() -> loadUrlWithWatchdog(savedPair));
                     } else {
@@ -254,9 +257,11 @@ public class MainActivity extends Activity {
             @Override
             public void onProgressChanged(WebView view, int newProgress) {
                 super.onProgressChanged(view, newProgress);
-                if (!isSessionActive && loadingOverlay != null && loadingOverlay.getVisibility() == View.VISIBLE && newProgress > 0 && newProgress < 100) {
+                if (!isSessionActive && loadingOverlay != null && loadingOverlay.getVisibility() == View.VISIBLE && newProgress > 0) {
                     if (loadingSubText != null) {
-                        loadingSubText.setText("正在加载工作台界面 " + newProgress + "%…");
+                        loadingSubText.setText(newProgress >= 100
+                                ? "正在渲染工作台界面…"
+                                : ("正在加载工作台界面 " + newProgress + "%…"));
                         loadingSubText.setVisibility(View.VISIBLE);
                     }
                 }
@@ -421,6 +426,11 @@ public class MainActivity extends Activity {
         }
     }
 
+    private boolean isPairUrl(String url) {
+        if (url == null || url.isEmpty()) return false;
+        return url.contains("/p/") || url.contains("pair=");
+    }
+
     private String extractBaseUrl(String raw) {
         if (raw == null || raw.trim().isEmpty()) return "";
         try {
@@ -541,7 +551,7 @@ public class MainActivity extends Activity {
                     // Initial / explicit connect
                     String urlToLoad = targetUrl;
                     if (!isAuthed && fallbackPairUrl != null && !fallbackPairUrl.isEmpty()
-                            && !targetUrl.contains("pair=")) {
+                            && !isPairUrl(targetUrl)) {
                         urlToLoad = fallbackPairUrl;
                     }
                     loadUrlWithWatchdog(urlToLoad);
@@ -560,6 +570,16 @@ public class MainActivity extends Activity {
         if (lastLoadFailed || isFinishing()) return;
         cancelPageLoadWatchdog();
         isSessionActive = true;
+        hideLoadingOverlay();
+        hideSetupOverlay();
+        if (webView != null) {
+            webView.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void revealInterstitialPage() {
+        if (lastLoadFailed || isFinishing() || isSessionActive) return;
+        cancelPageLoadWatchdog();
         hideLoadingOverlay();
         hideSetupOverlay();
         if (webView != null) {
@@ -958,7 +978,7 @@ public class MainActivity extends Activity {
             CharSequence cs = clip.getItemAt(0).coerceToText(this);
             if (cs == null) return false;
             String txt = cs.toString().trim();
-            if ((txt.startsWith("http://") || txt.startsWith("https://")) && txt.contains("pair=")) {
+            if ((txt.startsWith("http://") || txt.startsWith("https://")) && isPairUrl(txt)) {
                 urlInput.setText(txt);
                 if (autoConnect) {
                     connectToPairUrl(txt);
@@ -1110,6 +1130,10 @@ public class MainActivity extends Activity {
                 return;
             }
             super.onBackPressed();
+            return;
+        }
+        if (!isSessionActive) {
+            handleDisconnectedOnUi("已返回登录界面，可重新扫码或粘贴配对链接。");
             return;
         }
         webView.evaluateJavascript(
