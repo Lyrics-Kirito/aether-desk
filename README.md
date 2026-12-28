@@ -287,6 +287,8 @@ powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1 -Version 1.1.
 aether-desk/
 ├── launch.pyw                 # 跨平台启动器（Win11 DWM 无边框 / macOS WKWebView / Linux WebKitGTK / `--serve` 无头服务端）
 ├── requirements.txt           # 跨平台 Python 运行依赖清单
+├── .github/workflows/
+│   └── release.yml            # GitHub Actions 3-OS 自动校验与 macOS / Linux 独立构建发布流水线
 ├── backend/
 │   ├── server.py              # FastAPI HTTP & WebSocket 接口主服务（含远程配对鉴权中间件）
 │   ├── platform_compat.py     # Windows / macOS / Linux 跨平台兼容层（代理/文件定位/Shell/LAN IP）
@@ -315,8 +317,7 @@ aether-desk/
 │   └── favicon.svg / aether.ico
 ├── packaging/
 │   ├── Aether.spec            # 跨平台 PyInstaller 打包配置（Windows .exe / macOS .app / Linux）
-│   ├── AetherSetup.iss        # Inno Setup 唯一安装、跨盘迁移、静默重启与中文卸载脚本
-│   └── github-release-workflow.yml # GitHub Actions 3-OS 自动编译模板（放入 .github/workflows/ 即可自动产出 macOS & Linux 包）
+│   └── AetherSetup.iss        # Inno Setup 唯一安装、跨盘迁移、静默重启与中文卸载脚本
 ├── scripts/
 │   ├── build_release.ps1      # Windows 三层产物一键编译、旧包自动清理与 SHA-256 清单生成
 │   └── build_unix.py          # macOS (.dmg / .zip) 与 Linux (.tar.gz) 自动化独立打包脚本

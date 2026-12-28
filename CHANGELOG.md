@@ -16,7 +16,7 @@
 - **里程碑三 · Windows / macOS / Linux 三端原生跨平台架构与自动化 3-OS CI 发布**：
   - 全新 `backend/platform_compat.py` 跨平台兼容层：统一适配三端系统代理探测（Windows 注册表 / macOS `scutil --proxy` / Linux `gsettings`）、文件管理器定位与默认打开（`explorer` / `open -R` / `xdg-open`）、三端原生 Shell 与数据目录、POSIX 单实例文件锁与 POSIX 微补丁热更脚本（`apply_patch.sh`）；
   - 四大官方 CLI 一键安装器升级支持 Windows / macOS（arm64 & x64）/ Linux 自动匹配对应架构二进制包并自动解压赋权；
-  - 新增跨平台独立打包脚本与 GitHub Actions 3-OS 流水线模板（`scripts/build_unix.py` + `packaging/github-release-workflow.yml`），支持产出 Windows（`.exe` + 热更包）、macOS Apple Silicon（`.dmg` + `.zip`）与 Linux x86_64（`.tar.gz`）三端完整发行版。
+  - 新增跨平台独立打包脚本与 GitHub Actions 3-OS 自动发布流水线（`scripts/build_unix.py` + `.github/workflows/release.yml`），自动产出 Windows（`.exe` + 热更包）、macOS Apple Silicon（`.dmg` + `.zip`）与 Linux x86_64（`.tar.gz`）三端完整发行版。
 
 ## v1.6.5 (2026-12-17)
 - **四大官方 CLI 弹窗内一键下载提速升级（16 线程 HTTP Range 并行加速 + 竞速聚合）**：
