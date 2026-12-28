@@ -68,6 +68,7 @@ public class MainActivity extends Activity {
     private static final String PREFS = "aether_mobile_prefs";
     private static final String KEY_PAIR_URL = "pair_url";
     private static final String KEY_BASE_URL = "base_url";
+    private static final String KEY_THEME_LIGHT = "theme_light";
     private static final int REQ_FILE_CHOOSER = 1001;
     private static final int REQ_AUDIO_PERM = 1002;
     private static final int REQ_NOTIF_PERM = 1003;
@@ -118,7 +119,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        boolean isLight = !isSystemDarkMode();
+        boolean isLight = isPreferredLightTheme();
         applySystemBars(isLight);
         ensureNotificationChannel();
         if (Build.VERSION.SDK_INT >= 33
@@ -147,7 +148,7 @@ public class MainActivity extends Activity {
             ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         }
         String defaultUa = ws.getUserAgentString();
-        ws.setUserAgentString(defaultUa + " AetherMobileApp/2.4");
+        ws.setUserAgentString(defaultUa + " AetherMobileApp/2.5");
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
@@ -249,6 +250,14 @@ public class MainActivity extends Activity {
                                 "远程配对已失效或电脑端已重置令牌。\n请重新扫码或粘贴电脑端「📱 远程连入」的最新配对链接。"
                         ));
                     }
+                } else if (code >= 400) {
+                    // Catch Serveo/tunnel closed 502/503/504/404 cleanly instead of showing net::ERR_HTTP_RESPONSE_CODE_FAILURE!
+                    lastLoadFailed = true;
+                    cancelPageLoadWatchdog();
+                    final int errCode = code;
+                    runOnUiThread(() -> handleDisconnectedOnUi(
+                            "电脑端公网穿透已关闭或主机不可达（HTTP " + errCode + "），已自动断开。\n请在电脑端重新开启「📱 远程连入 / 公网穿透」后再扫码连接。"
+                    ));
                 }
             }
         });
@@ -372,7 +381,7 @@ public class MainActivity extends Activity {
         super.onResume();
         isForeground = true;
         if (setupOverlay != null && setupOverlay.getVisibility() == View.VISIBLE) {
-            applyNativeTheme(!isSystemDarkMode());
+            applyNativeTheme(isPreferredLightTheme());
             tryPrefillFromClipboard(false);
         } else if (isSessionActive) {
             // Silently verify host is still reachable & remote access is still enabled
@@ -387,14 +396,7 @@ public class MainActivity extends Activity {
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
-        boolean isLight = !isSystemDarkMode();
-        applyNativeTheme(isLight);
-        if (webView != null && isSessionActive) {
-            webView.evaluateJavascript(
-                    "window.__aetherOnSystemThemeChange && window.__aetherOnSystemThemeChange(" + isLight + ");",
-                    null
-            );
-        }
+        applyNativeTheme(isPreferredLightTheme());
     }
 
     @Override
@@ -404,9 +406,9 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 
-    private boolean isSystemDarkMode() {
-        int mode = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
-        return mode == Configuration.UI_MODE_NIGHT_YES;
+    private boolean isPreferredLightTheme() {
+        // Default to crisp Paper Light across all screens; user can toggle Dark anytime in-app
+        return getPrefs().getBoolean(KEY_THEME_LIGHT, true);
     }
 
     private boolean isLocalLanUrl(String url) {
@@ -478,6 +480,7 @@ public class MainActivity extends Activity {
                 conn.setReadTimeout(probeTimeout);
                 conn.setUseCaches(false);
                 conn.setInstanceFollowRedirects(false);
+                conn.setRequestProperty("Accept", "application/json");
                 if (cookieHeader != null && !cookieHeader.isEmpty()) {
                     conn.setRequestProperty("Cookie", cookieHeader);
                 }
@@ -530,8 +533,8 @@ public class MainActivity extends Activity {
                     return;
                 }
 
-                // 3. Host reachable & enabled (200) — check authorization state
-                if (finalCode == 200) {
+                // 3. Host reachable & enabled (200 JSON from Aether) — check authorization state
+                if (finalCode == 200 && finalBody.contains("\"ok\"")) {
                     boolean isAuthed = finalBody.contains("\"authorized\":true")
                             || finalBody.contains("\"authorized\": true");
                     if (isSilentResumeCheck) {
@@ -558,7 +561,15 @@ public class MainActivity extends Activity {
                     return;
                 }
 
-                // 4. Backward compatibility with older desktop servers without /api/remote/ping (404/401/etc.)
+                // 4. Public tunnel closed (Serveo/Cloudflare 502/503/504/404) or non-Aether error page -> instant disconnect!
+                if (finalCode >= 400 || finalCode == 200) {
+                    String msg = (finalCode == 502 || finalCode == 503 || finalCode == 504 || finalCode == 404)
+                            ? "电脑端公网穿透已关闭或通道已失效（HTTP " + finalCode + "），已自动返回登录界面。\n请在电脑端重新开启公网穿透后再扫码连接。"
+                            : "无法验证电脑主机状态（HTTP " + finalCode + "），请确认电脑端已开启远程连入后重试。";
+                    handleDisconnectedOnUi(msg);
+                    return;
+                }
+
                 if (!isSilentResumeCheck) {
                     loadUrlWithWatchdog(targetUrl);
                 }
@@ -621,7 +632,7 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) {}
             webView.setVisibility(View.INVISIBLE);
         }
-        applyNativeTheme(!isSystemDarkMode());
+        applyNativeTheme(isPreferredLightTheme());
         showSetupOverlay(message);
     }
 
@@ -692,10 +703,39 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
     }
 
+    private String decodeHexUtf8(String hex) {
+        if (hex == null) return null;
+        String s = hex.trim();
+        if (s.isEmpty() || (s.length() % 2) != 0) return null;
+        try {
+            byte[] out = new byte[s.length() / 2];
+            for (int i = 0; i < out.length; i++) {
+                int hi = Character.digit(s.charAt(i * 2), 16);
+                int lo = Character.digit(s.charAt(i * 2 + 1), 16);
+                if (hi < 0 || lo < 0) return null;
+                out[i] = (byte) ((hi << 4) | lo);
+            }
+            return new String(out, StandardCharsets.UTF_8);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
     private boolean handleDeepLinkUri(Uri uri) {
-        String target = uri.getQueryParameter("url");
+        // 1. Prefer case-invariant lowercase hex payload `h=` (100% immune to browsers lowercasing custom-scheme URIs!)
+        String hexParam = uri.getQueryParameter("h");
+        String target = decodeHexUtf8(hexParam);
+        // 2. Fallback to standard `url=` parameter (handles accidental double-encoding by third-party browsers)
+        if (target == null || target.trim().isEmpty()) {
+            target = uri.getQueryParameter("url");
+        }
         if (target == null || target.trim().isEmpty()) return false;
-        connectToPairUrl(target.trim());
+        String cleaned = target.trim();
+        if (cleaned.startsWith("http%3A") || cleaned.startsWith("https%3A")
+                || cleaned.startsWith("http%3a") || cleaned.startsWith("https%3a")) {
+            cleaned = Uri.decode(cleaned);
+        }
+        connectToPairUrl(cleaned);
         return true;
     }
 
@@ -909,60 +949,60 @@ public class MainActivity extends Activity {
      * and Android status/navigation bars) with Aether's exact Light or Dark palette.
      */
     private void applyNativeTheme(boolean isLight) {
-        int pageBg = Color.parseColor(isLight ? "#f6f6f4" : "#111214");
+        int pageBg = Color.parseColor(isLight ? "#f7f7f5" : "#111214");
         int canvasBg = Color.parseColor(isLight ? "#ffffff" : "#16171a");
         int cardBg = Color.parseColor(isLight ? "#ffffff" : "#1c1e22");
-        int cardBorder = Color.parseColor(isLight ? "#e5e5e0" : "#2d313a");
-        int textPrimary = Color.parseColor(isLight ? "#17181a" : "#eceef2");
-        int textSecondary = Color.parseColor(isLight ? "#5a5f69" : "#a1a7b3");
-        int textMuted = Color.parseColor(isLight ? "#8c919c" : "#6c727f");
-        int inputBg = Color.parseColor(isLight ? "#f4f4f2" : "#14161a");
-        int inputBorder = Color.parseColor(isLight ? "#d6d8de" : "#343946");
-        int primaryBtnBg = Color.parseColor(isLight ? "#17181a" : "#f2ede4");
+        int cardBorder = Color.parseColor(isLight ? "#e5e6ea" : "#2d313a");
+        int textPrimary = Color.parseColor(isLight ? "#14161a" : "#eceef2");
+        int textSecondary = Color.parseColor(isLight ? "#5b616e" : "#a1a7b3");
+        int textMuted = Color.parseColor(isLight ? "#8c92a0" : "#6c727f");
+        int inputBg = Color.parseColor(isLight ? "#f3f4f6" : "#14161a");
+        int inputBorder = Color.parseColor(isLight ? "#d8dce3" : "#343946");
+        int primaryBtnBg = Color.parseColor(isLight ? "#14161a" : "#f2ede4");
         int primaryBtnFg = Color.parseColor(isLight ? "#ffffff" : "#121316");
         int secondaryBtnBg = Color.parseColor(isLight ? "#eef2ff" : "#222634");
         int secondaryBtnBorder = Color.parseColor(isLight ? "#c7d5ff" : "#3a4668");
-        int secondaryBtnFg = Color.parseColor(isLight ? "#4e69d9" : "#8ea8ff");
-        int ghostBorder = Color.parseColor(isLight ? "#d6d8de" : "#2d313a");
-        int spinnerTint = Color.parseColor(isLight ? "#4e69d9" : "#8ea8ff");
+        int secondaryBtnFg = Color.parseColor(isLight ? "#3f5bd9" : "#8ea8ff");
+        int ghostBorder = Color.parseColor(isLight ? "#d8dce3" : "#2d313a");
+        int spinnerTint = Color.parseColor(isLight ? "#4560e4" : "#8ea8ff");
 
         applySystemBars(isLight);
         if (rootLayout != null) rootLayout.setBackgroundColor(pageBg);
         if (webView != null) webView.setBackgroundColor(canvasBg);
 
         if (setupOverlay != null) setupOverlay.setBackgroundColor(pageBg);
-        if (setupCard != null) setupCard.setBackground(roundRect(cardBg, cardBorder, 16));
+        if (setupCard != null) setupCard.setBackground(roundRect(cardBg, cardBorder, 20));
         if (setupTitleText != null) setupTitleText.setTextColor(textPrimary);
         if (setupStatusText != null) setupStatusText.setTextColor(textSecondary);
         if (urlInput != null) {
             urlInput.setTextColor(textPrimary);
             urlInput.setHintTextColor(textMuted);
-            urlInput.setBackground(roundRect(inputBg, inputBorder, 10));
+            urlInput.setBackground(roundRect(inputBg, inputBorder, 12));
         }
         if (btnScanQr != null) {
             btnScanQr.setTextColor(primaryBtnFg);
-            btnScanQr.setBackground(roundRect(primaryBtnBg, 0, 10));
+            btnScanQr.setBackground(roundRect(primaryBtnBg, 0, 12));
         }
         if (btnConnect != null) {
             btnConnect.setTextColor(secondaryBtnFg);
-            btnConnect.setBackground(roundRect(secondaryBtnBg, secondaryBtnBorder, 10));
+            btnConnect.setBackground(roundRect(secondaryBtnBg, secondaryBtnBorder, 12));
         }
         if (btnPaste != null) {
             btnPaste.setTextColor(textSecondary);
-            btnPaste.setBackground(roundRect(Color.TRANSPARENT, ghostBorder, 10));
+            btnPaste.setBackground(roundRect(Color.TRANSPARENT, ghostBorder, 12));
         }
         if (resumeBtn != null) {
             resumeBtn.setTextColor(textSecondary);
-            resumeBtn.setBackground(roundRect(Color.TRANSPARENT, ghostBorder, 10));
+            resumeBtn.setBackground(roundRect(Color.TRANSPARENT, ghostBorder, 12));
         }
 
         if (loadingOverlay != null) loadingOverlay.setBackgroundColor(pageBg);
-        if (loadingCard != null) loadingCard.setBackground(roundRect(cardBg, cardBorder, 16));
+        if (loadingCard != null) loadingCard.setBackground(roundRect(cardBg, cardBorder, 20));
         if (loadingTitleText != null) loadingTitleText.setTextColor(textPrimary);
         if (loadingSubText != null) loadingSubText.setTextColor(textSecondary);
         if (btnCancelLoading != null) {
             btnCancelLoading.setTextColor(textSecondary);
-            btnCancelLoading.setBackground(roundRect(Color.TRANSPARENT, ghostBorder, 10));
+            btnCancelLoading.setBackground(roundRect(Color.TRANSPARENT, ghostBorder, 12));
         }
         if (loadingSpinner != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             loadingSpinner.setIndeterminateTintList(ColorStateList.valueOf(spinnerTint));
@@ -990,7 +1030,7 @@ public class MainActivity extends Activity {
     }
 
     private void showLoadingOverlay(String title, String subtitle) {
-        applyNativeTheme(!isSystemDarkMode());
+        applyNativeTheme(isPreferredLightTheme());
         if (loadingTitleText != null && title != null) loadingTitleText.setText(title);
         if (loadingSubText != null) {
             loadingSubText.setText(subtitle != null ? subtitle : "");
@@ -1004,7 +1044,7 @@ public class MainActivity extends Activity {
     }
 
     private void showSetupOverlay(String msg) {
-        applyNativeTheme(!isSystemDarkMode());
+        applyNativeTheme(isPreferredLightTheme());
         if (setupStatusText != null && msg != null) {
             setupStatusText.setText(msg);
         }
@@ -1161,7 +1201,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public boolean isSystemLight() {
-            return !isSystemDarkMode();
+            return isPreferredLightTheme();
         }
 
         @JavascriptInterface
@@ -1193,12 +1233,8 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void setTheme(final boolean isLight) {
-            runOnUiThread(() -> {
-                applySystemBars(isLight);
-                if (webView != null) {
-                    webView.setBackgroundColor(Color.parseColor(isLight ? "#ffffff" : "#16171a"));
-                }
-            });
+            getPrefs().edit().putBoolean(KEY_THEME_LIGHT, isLight).apply();
+            runOnUiThread(() -> applyNativeTheme(isLight));
         }
 
         @JavascriptInterface
