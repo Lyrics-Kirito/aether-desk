@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 APP_DIR="$ROOT_DIR/mobile/android"
 OUT_DIR="${1:-$ROOT_DIR/release}"
-VERSION="${2:-2.0.2}"
+VERSION="${2:-2.1.2}"
 
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
 if [ ! -d "$SDK" ]; then
@@ -24,11 +24,12 @@ echo "Using platform   : $ANDROID_JAR"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-# Prepare resources (copy crisp PNG launcher icons from frontend/)
-mkdir -p "$WORK/res/mipmap-xxhdpi" "$WORK/res/mipmap-xxxhdpi" "$WORK/res/values"
+# Prepare resources (copy crisp PNG launcher icons from frontend/ + Light & Night themes)
+mkdir -p "$WORK/res/mipmap-xxhdpi" "$WORK/res/mipmap-xxxhdpi" "$WORK/res/values" "$WORK/res/values-night"
 cp "$ROOT_DIR/frontend/icon-192.png" "$WORK/res/mipmap-xxhdpi/ic_launcher.png"
 cp "$ROOT_DIR/frontend/icon-512.png" "$WORK/res/mipmap-xxxhdpi/ic_launcher.png"
 cp "$APP_DIR/res/values/styles.xml" "$WORK/res/values/styles.xml"
+cp "$APP_DIR/res/values-night/styles.xml" "$WORK/res/values-night/styles.xml"
 
 # Patch versionName in temporary manifest copy
 sed "s/android:versionName=\"[^\"]*\"/android:versionName=\"$VERSION\"/" \

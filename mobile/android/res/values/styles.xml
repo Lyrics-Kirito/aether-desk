@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="AetherTheme" parent="@android:style/Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#111214</item>
-        <item name="android:statusBarColor">#111214</item>
-        <item name="android:navigationBarColor">#111214</item>
+    <style name="AetherTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#f6f6f4</item>
+        <item name="android:statusBarColor">#f6f6f4</item>
+        <item name="android:navigationBarColor">#f6f6f4</item>
+        <item name="android:windowLightStatusBar">true</item>
     </style>
 </resources>

@@ -13,12 +13,16 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -32,6 +36,7 @@ import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -39,15 +44,25 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicInteger;
+
 /**
  * Native Android Companion App for 星屿 · Aether.
  * Zero browser chrome, full-screen WebView shell with persistent pairing cookies,
- * `aether://connect?url=...` one-tap deep-link binding, clipboard auto-detect,
- * native file picker, microphone permission support, and theme-synced system bars.
+ * fast pre-connect liveness probe (zero black-screen hang when host remote access is OFF),
+ * instant disconnect return-to-login when PC turns off remote access,
+ * system-synced Light/Dark dual-tone native UI & bars, deep-link binding, and native notifications.
  */
 public class MainActivity extends Activity {
     private static final String PREFS = "aether_mobile_prefs";
@@ -57,25 +72,49 @@ public class MainActivity extends Activity {
     private static final int REQ_AUDIO_PERM = 1002;
     private static final int REQ_NOTIF_PERM = 1003;
     private static final String NOTIF_CHANNEL_ID = "aether_tasks";
+    private static final int PROBE_TIMEOUT_MS = 2500;
+    private static final int PAGE_LOAD_WATCHDOG_MS = 7500;
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final AtomicInteger probeSeq = new AtomicInteger(0);
 
     private FrameLayout rootLayout;
     private WebView webView;
+
+    // Setup (Login) overlay widgets
     private ScrollView setupOverlay;
-    private EditText urlInput;
+    private LinearLayout setupCard;
+    private TextView setupTitleText;
     private TextView setupStatusText;
+    private EditText urlInput;
+    private Button btnConnect;
+    private Button btnPaste;
     private Button resumeBtn;
+
+    // Connecting splash overlay widgets (eliminates black screen while probing/loading)
+    private FrameLayout loadingOverlay;
+    private LinearLayout loadingCard;
+    private ProgressBar loadingSpinner;
+    private TextView loadingTitleText;
+    private TextView loadingSubText;
+    private Button btnCancelLoading;
 
     private ValueCallback<Uri[]> fileUploadCallback;
     private PermissionRequest pendingWebPermission;
     private long lastBackPressMs = 0L;
     private boolean isForeground = true;
+    private boolean isSessionActive = false;
+    private boolean lastLoadFailed = false;
+    private boolean retriedPairOn401 = false;
     private int notifSeq = 100;
+    private Runnable pageLoadWatchdog = null;
 
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        applySystemBars(false);
+        boolean isLight = !isSystemDarkMode();
+        applySystemBars(isLight);
         ensureNotificationChannel();
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
@@ -83,11 +122,10 @@ public class MainActivity extends Activity {
         }
 
         rootLayout = new FrameLayout(this);
-        rootLayout.setBackgroundColor(Color.parseColor("#111214"));
         rootLayout.setFitsSystemWindows(true);
 
         webView = new WebView(this);
-        webView.setBackgroundColor(Color.parseColor("#16171a"));
+        webView.setVisibility(View.INVISIBLE);
         WebSettings ws = webView.getSettings();
         ws.setJavaScriptEnabled(true);
         ws.setDomStorageEnabled(true);
@@ -104,7 +142,7 @@ public class MainActivity extends Activity {
             ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         }
         String defaultUa = ws.getUserAgentString();
-        ws.setUserAgentString(defaultUa + " AetherMobileApp/2.0");
+        ws.setUserAgentString(defaultUa + " AetherMobileApp/2.1");
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
@@ -130,7 +168,6 @@ public class MainActivity extends Activity {
                     if (!savedBase.isEmpty() && savedBase.contains(host)) {
                         return false;
                     }
-                    // Open external links in system browser
                     try {
                         startActivity(new Intent(Intent.ACTION_VIEW, u));
                         return true;
@@ -142,20 +179,63 @@ public class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
+                if (url == null || "about:blank".equals(url)) {
+                    return;
+                }
+                cancelPageLoadWatchdog();
                 try {
                     CookieManager.getInstance().flush();
                 } catch (Exception ignored) {}
+                if (!lastLoadFailed) {
+                    isSessionActive = true;
+                    hideLoadingOverlay();
+                    hideSetupOverlay();
+                    webView.setVisibility(View.VISIBLE);
+                }
             }
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 super.onReceivedError(view, request, error);
                 if (request != null && request.isForMainFrame()) {
+                    lastLoadFailed = true;
+                    cancelPageLoadWatchdog();
                     CharSequence desc = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && error != null)
                             ? error.getDescription() : "网络连接失败";
-                    runOnUiThread(() -> showSetupOverlay(
+                    runOnUiThread(() -> handleDisconnectedOnUi(
                             "无法连接到电脑主机（" + desc + "）。\n请确认电脑端「星屿」已开启 📱 远程连入，且手机与电脑处于同一 Wi-Fi / 局域网。"
                     ));
+                }
+            }
+
+            @Override
+            public void onReceivedHttpError(
+                    WebView view,
+                    WebResourceRequest request,
+                    WebResourceResponse errorResponse
+            ) {
+                super.onReceivedHttpError(view, request, errorResponse);
+                if (request == null || !request.isForMainFrame() || errorResponse == null) {
+                    return;
+                }
+                int code = errorResponse.getStatusCode();
+                if (code == 403) {
+                    lastLoadFailed = true;
+                    cancelPageLoadWatchdog();
+                    runOnUiThread(() -> handleDisconnectedOnUi("电脑端已关闭远程连接，已自动断开。"));
+                } else if (code == 401) {
+                    String savedPair = getPrefs().getString(KEY_PAIR_URL, "");
+                    String reqUrl = request.getUrl() != null ? request.getUrl().toString() : "";
+                    if (!retriedPairOn401 && !savedPair.isEmpty() && !reqUrl.contains("pair=")) {
+                        retriedPairOn401 = true;
+                        runOnUiThread(() -> loadUrlWithWatchdog(savedPair));
+                    } else {
+                        lastLoadFailed = true;
+                        cancelPageLoadWatchdog();
+                        runOnUiThread(() -> handleDisconnectedOnUi(
+                                "远程配对已失效或电脑端已重置令牌。\n请重新扫码或粘贴电脑端「📱 远程连入」的最新配对链接。"
+                        ));
+                    }
                 }
             }
         });
@@ -209,28 +289,39 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT
         ));
 
+        loadingOverlay = buildLoadingOverlay();
+        loadingOverlay.setVisibility(View.GONE);
+        rootLayout.addView(loadingOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+
         setupOverlay = buildSetupOverlay();
+        setupOverlay.setVisibility(View.GONE);
         rootLayout.addView(setupOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
         ));
 
+        applyNativeTheme(isLight);
         setContentView(rootLayout);
 
-        // Route initial launch: deep link / notification room -> saved host (reuse cookie!) -> setup screen
+        // Route initial launch: deep link -> fast-probe saved host -> system-themed setup screen
         if (!handleIntent(getIntent())) {
             String savedBase = getPrefs().getString(KEY_BASE_URL, "");
             String savedPair = getPrefs().getString(KEY_PAIR_URL, "");
-            String cookies = savedBase.isEmpty() ? "" : CookieManager.getInstance().getCookie(savedBase);
-            if (!savedBase.isEmpty() && cookies != null && cookies.contains("aether_remote_session=")) {
-                hideSetupOverlay();
-                webView.loadUrl(savedBase);
-            } else if (!savedPair.isEmpty()) {
-                hideSetupOverlay();
-                webView.loadUrl(savedPair);
-            } else if (!savedBase.isEmpty()) {
-                hideSetupOverlay();
-                webView.loadUrl(savedBase);
+            if (!savedBase.isEmpty() || !savedPair.isEmpty()) {
+                String base = !savedBase.isEmpty() ? savedBase : extractBaseUrl(savedPair);
+                String cookies = base.isEmpty() ? "" : CookieManager.getInstance().getCookie(base);
+                String target;
+                if (!base.isEmpty() && cookies != null && cookies.contains("aether_remote_session=")) {
+                    target = base;
+                } else if (!savedPair.isEmpty()) {
+                    target = savedPair;
+                } else {
+                    target = base;
+                }
+                probeAndConnect(target, base, savedPair, false);
             } else {
                 showSetupOverlay("首次使用请将电脑端「📱 远程连入」中的配对链接粘贴下方，或在扫码页面点击「一键在星屿 App 中打开」。");
             }
@@ -255,14 +346,217 @@ public class MainActivity extends Activity {
         super.onResume();
         isForeground = true;
         if (setupOverlay != null && setupOverlay.getVisibility() == View.VISIBLE) {
+            applyNativeTheme(!isSystemDarkMode());
             tryPrefillFromClipboard(false);
+        } else if (isSessionActive) {
+            // Silently verify host is still reachable & remote access is still enabled
+            String savedBase = getPrefs().getString(KEY_BASE_URL, "");
+            String savedPair = getPrefs().getString(KEY_PAIR_URL, "");
+            if (!savedBase.isEmpty()) {
+                probeAndConnect(savedBase, savedBase, savedPair, true);
+            }
         }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        boolean isLight = !isSystemDarkMode();
+        applyNativeTheme(isLight);
+        if (webView != null && isSessionActive) {
+            webView.evaluateJavascript(
+                    "window.__aetherOnSystemThemeChange && window.__aetherOnSystemThemeChange(" + isLight + ");",
+                    null
+            );
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        cancelPageLoadWatchdog();
+        probeSeq.incrementAndGet();
+        super.onDestroy();
+    }
+
+    private boolean isSystemDarkMode() {
+        int mode = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        return mode == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    private String extractBaseUrl(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return "";
+        try {
+            Uri u = Uri.parse(raw.trim());
+            if (u.getScheme() != null && u.getAuthority() != null) {
+                return u.getScheme() + "://" + u.getAuthority();
+            }
+        } catch (Exception ignored) {}
+        return "";
+    }
+
+    /**
+     * Probe `<baseUrl>/api/remote/ping` with a short 2.5s timeout before committing WebView.
+     * Eliminates the 30-60s black screen when the PC has closed remote access or is offline.
+     */
+    private void probeAndConnect(
+            final String targetUrl,
+            final String baseUrl,
+            final String fallbackPairUrl,
+            final boolean isSilentResumeCheck
+    ) {
+        final int seq = probeSeq.incrementAndGet();
+        if (!isSilentResumeCheck) {
+            cancelPageLoadWatchdog();
+            hideSetupOverlay();
+            showLoadingOverlay("正在连接电脑主机…", baseUrl != null ? baseUrl : "");
+        }
+
+        final String cookieHeader = (baseUrl != null && !baseUrl.isEmpty())
+                ? CookieManager.getInstance().getCookie(baseUrl)
+                : null;
+
+        new Thread(() -> {
+            int httpCode = -1;
+            String body = "";
+            String errMsg = null;
+            HttpURLConnection conn = null;
+            try {
+                String pingUrl = (baseUrl != null && !baseUrl.isEmpty() ? baseUrl : extractBaseUrl(targetUrl))
+                        + "/api/remote/ping?t=" + System.currentTimeMillis();
+                conn = (HttpURLConnection) new URL(pingUrl).openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(PROBE_TIMEOUT_MS);
+                conn.setReadTimeout(PROBE_TIMEOUT_MS);
+                conn.setUseCaches(false);
+                conn.setInstanceFollowRedirects(false);
+                if (cookieHeader != null && !cookieHeader.isEmpty()) {
+                    conn.setRequestProperty("Cookie", cookieHeader);
+                }
+                httpCode = conn.getResponseCode();
+                InputStream is = (httpCode >= 200 && httpCode < 400) ? conn.getInputStream() : conn.getErrorStream();
+                if (is != null) {
+                    StringBuilder sb = new StringBuilder();
+                    try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = br.readLine()) != null && sb.length() < 2048) {
+                            sb.append(line);
+                        }
+                    }
+                    body = sb.toString();
+                }
+            } catch (Exception e) {
+                errMsg = e.getMessage();
+            } finally {
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Exception ignored) {}
+                }
+            }
+
+            final int finalCode = httpCode;
+            final String finalBody = body;
+            final String finalErr = errMsg;
+
+            runOnUiThread(() -> {
+                if (seq != probeSeq.get() || isFinishing()) {
+                    return;
+                }
+
+                // 1. Network unreachable / ECONNREFUSED / timeout (2.5s) -> instant return to login
+                if (finalCode < 0) {
+                    String reason = isSilentResumeCheck
+                            ? "电脑主机已关闭远程连接或网络已断开，已自动返回登录界面。"
+                            : "电脑主机未开启远程连接或无法访问。\n请先在电脑端打开「📱 远程连入」，确认手机与电脑在同一局域网后重试。";
+                    if (finalErr != null && finalErr.toLowerCase().contains("timed out")) {
+                        reason = "连接电脑主机超时（可能已关闭远程连入或不在同一局域网），已返回登录界面。";
+                    }
+                    handleDisconnectedOnUi(reason);
+                    return;
+                }
+
+                // 2. Host explicitly disabled remote access (403 or {"enabled": false})
+                boolean disabledByPayload = finalBody.contains("\"enabled\":false")
+                        || finalBody.contains("\"enabled\": false");
+                if (finalCode == 403 || disabledByPayload) {
+                    handleDisconnectedOnUi("电脑端已关闭远程连接，已自动断开。\n如需继续使用，请在电脑端重新开启「📱 远程连入」。");
+                    return;
+                }
+
+                // 3. Host reachable & enabled (200) — check authorization state
+                if (finalCode == 200) {
+                    boolean isAuthed = finalBody.contains("\"authorized\":true")
+                            || finalBody.contains("\"authorized\": true");
+                    if (isSilentResumeCheck) {
+                        if (isAuthed) {
+                            // Still connected and valid — zero interruption!
+                            return;
+                        }
+                        if (fallbackPairUrl != null && !fallbackPairUrl.isEmpty()) {
+                            showLoadingOverlay("正在恢复远程连接…", baseUrl != null ? baseUrl : "");
+                            loadUrlWithWatchdog(fallbackPairUrl);
+                        } else {
+                            handleDisconnectedOnUi("远程连接会话已过期，请重新扫码或粘贴配对链接。");
+                        }
+                        return;
+                    }
+
+                    // Initial / explicit connect
+                    String urlToLoad = targetUrl;
+                    if (!isAuthed && fallbackPairUrl != null && !fallbackPairUrl.isEmpty()
+                            && !targetUrl.contains("pair=")) {
+                        urlToLoad = fallbackPairUrl;
+                    }
+                    loadUrlWithWatchdog(urlToLoad);
+                    return;
+                }
+
+                // 4. Backward compatibility with older desktop servers without /api/remote/ping (404/401/etc.)
+                if (!isSilentResumeCheck) {
+                    loadUrlWithWatchdog(targetUrl);
+                }
+            });
+        }, "aether-host-probe").start();
+    }
+
+    private void loadUrlWithWatchdog(final String url) {
+        cancelPageLoadWatchdog();
+        lastLoadFailed = false;
+        retriedPairOn401 = false;
+        pageLoadWatchdog = () -> {
+            if (!isSessionActive && !isFinishing()
+                    && (setupOverlay == null || setupOverlay.getVisibility() != View.VISIBLE)) {
+                handleDisconnectedOnUi("加载电脑工作台超时，已自动返回登录界面。\n请检查电脑端「📱 远程连入」状态后重试。");
+            }
+        };
+        mainHandler.postDelayed(pageLoadWatchdog, PAGE_LOAD_WATCHDOG_MS);
+        webView.loadUrl(url);
+    }
+
+    private void cancelPageLoadWatchdog() {
+        if (pageLoadWatchdog != null) {
+            mainHandler.removeCallbacks(pageLoadWatchdog);
+            pageLoadWatchdog = null;
+        }
+    }
+
+    private void handleDisconnectedOnUi(String message) {
+        cancelPageLoadWatchdog();
+        isSessionActive = false;
+        hideLoadingOverlay();
+        if (webView != null) {
+            try {
+                webView.stopLoading();
+                webView.loadUrl("about:blank");
+            } catch (Exception ignored) {}
+            webView.setVisibility(View.INVISIBLE);
+        }
+        applyNativeTheme(!isSystemDarkMode());
+        showSetupOverlay(message);
     }
 
     private boolean handleIntent(Intent intent) {
         if (intent == null) return false;
         String jumpRoom = intent.getStringExtra("aether_room_id");
-        if (jumpRoom != null && !jumpRoom.isEmpty() && webView != null) {
+        if (jumpRoom != null && !jumpRoom.isEmpty() && webView != null && isSessionActive) {
             final String safeRid = jumpRoom.replace("'", "");
             webView.post(() -> webView.evaluateJavascript(
                     "window.__aetherJumpRoom && window.__aetherJumpRoom('" + safeRid + "');",
@@ -355,8 +649,7 @@ public class MainActivity extends Activity {
         if (urlInput != null) {
             urlInput.setText(cleaned);
         }
-        hideSetupOverlay();
-        webView.loadUrl(cleaned);
+        probeAndConnect(cleaned, base, cleaned, false);
     }
 
     private SharedPreferences getPrefs() {
@@ -378,9 +671,60 @@ public class MainActivity extends Activity {
         return gd;
     }
 
+    private FrameLayout buildLoadingOverlay() {
+        FrameLayout wrap = new FrameLayout(this);
+        wrap.setPadding(dp(24), dp(24), dp(24), dp(24));
+
+        loadingCard = new LinearLayout(this);
+        loadingCard.setOrientation(LinearLayout.VERTICAL);
+        loadingCard.setGravity(Gravity.CENTER_HORIZONTAL);
+        loadingCard.setPadding(dp(24), dp(26), dp(24), dp(22));
+
+        loadingSpinner = new ProgressBar(this);
+        loadingSpinner.setIndeterminate(true);
+        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        loadingCard.addView(loadingSpinner, spLp);
+
+        loadingTitleText = new TextView(this);
+        loadingTitleText.setText("正在连接电脑主机…");
+        loadingTitleText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        loadingTitleText.setTypeface(Typeface.DEFAULT_BOLD);
+        loadingTitleText.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tLp.topMargin = dp(14);
+        loadingCard.addView(loadingTitleText, tLp);
+
+        loadingSubText = new TextView(this);
+        loadingSubText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        loadingSubText.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sLp.topMargin = dp(6);
+        loadingCard.addView(loadingSubText, sLp);
+
+        btnCancelLoading = new Button(this);
+        btnCancelLoading.setText("取消并返回登录界面");
+        btnCancelLoading.setAllCaps(false);
+        btnCancelLoading.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(40));
+        cLp.topMargin = dp(18);
+        btnCancelLoading.setOnClickListener(v -> {
+            probeSeq.incrementAndGet();
+            handleDisconnectedOnUi("已取消自动连接。你可以检查电脑端「📱 远程连入」或更换配对链接。");
+        });
+        loadingCard.addView(btnCancelLoading, cLp);
+
+        FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardLp.gravity = Gravity.CENTER;
+        wrap.addView(loadingCard, cardLp);
+        return wrap;
+    }
+
     private ScrollView buildSetupOverlay() {
         ScrollView sv = new ScrollView(this);
-        sv.setBackgroundColor(Color.parseColor("#111214"));
         sv.setFillViewport(true);
 
         LinearLayout outer = new LinearLayout(this);
@@ -388,62 +732,52 @@ public class MainActivity extends Activity {
         outer.setGravity(Gravity.CENTER);
         outer.setPadding(dp(22), dp(36), dp(22), dp(36));
 
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(20), dp(24), dp(20), dp(22));
-        card.setBackground(roundRect(Color.parseColor("#1c1e22"), Color.parseColor("#2d313a"), 16));
+        setupCard = new LinearLayout(this);
+        setupCard.setOrientation(LinearLayout.VERTICAL);
+        setupCard.setPadding(dp(20), dp(24), dp(20), dp(22));
 
-        TextView title = new TextView(this);
-        title.setText("星屿 · Aether 手机端");
-        title.setTextColor(Color.parseColor("#eceef2"));
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        card.addView(title);
+        setupTitleText = new TextView(this);
+        setupTitleText.setText("星屿 · Aether 手机端");
+        setupTitleText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        setupTitleText.setTypeface(Typeface.DEFAULT_BOLD);
+        setupCard.addView(setupTitleText);
 
         setupStatusText = new TextView(this);
-        setupStatusText.setTextColor(Color.parseColor("#a1a7b3"));
         setupStatusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         setupStatusText.setLineSpacing(dp(3), 1f);
         LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         stLp.topMargin = dp(8);
         stLp.bottomMargin = dp(16);
-        card.addView(setupStatusText, stLp);
+        setupCard.addView(setupStatusText, stLp);
 
         urlInput = new EditText(this);
         urlInput.setHint("粘贴配对链接，如 http://192.168.x.x:18766/?pair=...");
-        urlInput.setHintTextColor(Color.parseColor("#6c727f"));
-        urlInput.setTextColor(Color.parseColor("#eceef2"));
         urlInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         urlInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         urlInput.setSingleLine(false);
         urlInput.setMaxLines(3);
         urlInput.setPadding(dp(12), dp(12), dp(12), dp(12));
-        urlInput.setBackground(roundRect(Color.parseColor("#14161a"), Color.parseColor("#343946"), 10));
         String existing = getPrefs().getString(KEY_PAIR_URL, "");
         if (!existing.isEmpty()) urlInput.setText(existing);
-        card.addView(urlInput, new LinearLayout.LayoutParams(
+        setupCard.addView(urlInput, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        Button btnConnect = new Button(this);
+        btnConnect = new Button(this);
         btnConnect.setText("🚀 立即连接电脑工作台");
         btnConnect.setAllCaps(false);
-        btnConnect.setTextColor(Color.parseColor("#121316"));
         btnConnect.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
         btnConnect.setTypeface(Typeface.DEFAULT_BOLD);
-        btnConnect.setBackground(roundRect(Color.parseColor("#eceef2"), 0, 10));
         LinearLayout.LayoutParams b1Lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
         b1Lp.topMargin = dp(14);
         btnConnect.setOnClickListener(v -> connectToPairUrl(urlInput.getText().toString()));
-        card.addView(btnConnect, b1Lp);
+        setupCard.addView(btnConnect, b1Lp);
 
-        Button btnPaste = new Button(this);
+        btnPaste = new Button(this);
         btnPaste.setText("📋 从剪贴板粘贴配对链接");
         btnPaste.setAllCaps(false);
-        btnPaste.setTextColor(Color.parseColor("#8ea8ff"));
         btnPaste.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        btnPaste.setBackground(roundRect(Color.parseColor("#222634"), Color.parseColor("#3a4668"), 10));
         LinearLayout.LayoutParams b2Lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
         b2Lp.topMargin = dp(10);
@@ -452,29 +786,94 @@ public class MainActivity extends Activity {
                 Toast.makeText(this, "剪贴板里未检测到星屿配对链接", Toast.LENGTH_SHORT).show();
             }
         });
-        card.addView(btnPaste, b2Lp);
+        setupCard.addView(btnPaste, b2Lp);
 
         resumeBtn = new Button(this);
         resumeBtn.setText("返回当前已连接会话");
         resumeBtn.setAllCaps(false);
-        resumeBtn.setTextColor(Color.parseColor("#a1a7b3"));
         resumeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        resumeBtn.setBackground(roundRect(Color.TRANSPARENT, Color.parseColor("#2d313a"), 10));
         LinearLayout.LayoutParams b3Lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(40));
         b3Lp.topMargin = dp(10);
         resumeBtn.setOnClickListener(v -> {
-            hideSetupOverlay();
-            String saved = getPrefs().getString(KEY_PAIR_URL, "");
-            if (!saved.isEmpty()) webView.loadUrl(saved);
+            if (isSessionActive) {
+                hideSetupOverlay();
+                webView.setVisibility(View.VISIBLE);
+            } else {
+                String saved = getPrefs().getString(KEY_PAIR_URL, "");
+                if (!saved.isEmpty()) {
+                    connectToPairUrl(saved);
+                }
+            }
         });
-        card.addView(resumeBtn, b3Lp);
+        setupCard.addView(resumeBtn, b3Lp);
 
-        outer.addView(card, new LinearLayout.LayoutParams(
+        outer.addView(setupCard, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         sv.addView(outer, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         return sv;
+    }
+
+    /**
+     * Synchronizes all native screens (login card, connecting splash, root/WebView backdrop,
+     * and Android status/navigation bars) with Aether's exact Light or Dark palette.
+     */
+    private void applyNativeTheme(boolean isLight) {
+        int pageBg = Color.parseColor(isLight ? "#f6f6f4" : "#111214");
+        int canvasBg = Color.parseColor(isLight ? "#ffffff" : "#16171a");
+        int cardBg = Color.parseColor(isLight ? "#ffffff" : "#1c1e22");
+        int cardBorder = Color.parseColor(isLight ? "#e5e5e0" : "#2d313a");
+        int textPrimary = Color.parseColor(isLight ? "#17181a" : "#eceef2");
+        int textSecondary = Color.parseColor(isLight ? "#5a5f69" : "#a1a7b3");
+        int textMuted = Color.parseColor(isLight ? "#8c919c" : "#6c727f");
+        int inputBg = Color.parseColor(isLight ? "#f4f4f2" : "#14161a");
+        int inputBorder = Color.parseColor(isLight ? "#d6d8de" : "#343946");
+        int primaryBtnBg = Color.parseColor(isLight ? "#17181a" : "#f2ede4");
+        int primaryBtnFg = Color.parseColor(isLight ? "#ffffff" : "#121316");
+        int secondaryBtnBg = Color.parseColor(isLight ? "#eef2ff" : "#222634");
+        int secondaryBtnBorder = Color.parseColor(isLight ? "#c7d5ff" : "#3a4668");
+        int secondaryBtnFg = Color.parseColor(isLight ? "#4e69d9" : "#8ea8ff");
+        int ghostBorder = Color.parseColor(isLight ? "#d6d8de" : "#2d313a");
+        int spinnerTint = Color.parseColor(isLight ? "#4e69d9" : "#8ea8ff");
+
+        applySystemBars(isLight);
+        if (rootLayout != null) rootLayout.setBackgroundColor(pageBg);
+        if (webView != null) webView.setBackgroundColor(canvasBg);
+
+        if (setupOverlay != null) setupOverlay.setBackgroundColor(pageBg);
+        if (setupCard != null) setupCard.setBackground(roundRect(cardBg, cardBorder, 16));
+        if (setupTitleText != null) setupTitleText.setTextColor(textPrimary);
+        if (setupStatusText != null) setupStatusText.setTextColor(textSecondary);
+        if (urlInput != null) {
+            urlInput.setTextColor(textPrimary);
+            urlInput.setHintTextColor(textMuted);
+            urlInput.setBackground(roundRect(inputBg, inputBorder, 10));
+        }
+        if (btnConnect != null) {
+            btnConnect.setTextColor(primaryBtnFg);
+            btnConnect.setBackground(roundRect(primaryBtnBg, 0, 10));
+        }
+        if (btnPaste != null) {
+            btnPaste.setTextColor(secondaryBtnFg);
+            btnPaste.setBackground(roundRect(secondaryBtnBg, secondaryBtnBorder, 10));
+        }
+        if (resumeBtn != null) {
+            resumeBtn.setTextColor(textSecondary);
+            resumeBtn.setBackground(roundRect(Color.TRANSPARENT, ghostBorder, 10));
+        }
+
+        if (loadingOverlay != null) loadingOverlay.setBackgroundColor(pageBg);
+        if (loadingCard != null) loadingCard.setBackground(roundRect(cardBg, cardBorder, 16));
+        if (loadingTitleText != null) loadingTitleText.setTextColor(textPrimary);
+        if (loadingSubText != null) loadingSubText.setTextColor(textSecondary);
+        if (btnCancelLoading != null) {
+            btnCancelLoading.setTextColor(textSecondary);
+            btnCancelLoading.setBackground(roundRect(Color.TRANSPARENT, ghostBorder, 10));
+        }
+        if (loadingSpinner != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            loadingSpinner.setIndeterminateTintList(ColorStateList.valueOf(spinnerTint));
+        }
     }
 
     private boolean tryPrefillFromClipboard(boolean autoConnect) {
@@ -497,13 +896,27 @@ public class MainActivity extends Activity {
         return false;
     }
 
+    private void showLoadingOverlay(String title, String subtitle) {
+        applyNativeTheme(!isSystemDarkMode());
+        if (loadingTitleText != null && title != null) loadingTitleText.setText(title);
+        if (loadingSubText != null) {
+            loadingSubText.setText(subtitle != null ? subtitle : "");
+            loadingSubText.setVisibility(subtitle != null && !subtitle.isEmpty() ? View.VISIBLE : View.GONE);
+        }
+        if (loadingOverlay != null) loadingOverlay.setVisibility(View.VISIBLE);
+    }
+
+    private void hideLoadingOverlay() {
+        if (loadingOverlay != null) loadingOverlay.setVisibility(View.GONE);
+    }
+
     private void showSetupOverlay(String msg) {
+        applyNativeTheme(!isSystemDarkMode());
         if (setupStatusText != null && msg != null) {
             setupStatusText.setText(msg);
         }
-        String saved = getPrefs().getString(KEY_PAIR_URL, "");
         if (resumeBtn != null) {
-            resumeBtn.setVisibility(saved.isEmpty() ? View.GONE : View.VISIBLE);
+            resumeBtn.setVisibility(isSessionActive ? View.VISIBLE : View.GONE);
         }
         if (setupOverlay != null) {
             setupOverlay.setVisibility(View.VISIBLE);
@@ -579,10 +992,15 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if (loadingOverlay != null && loadingOverlay.getVisibility() == View.VISIBLE) {
+            probeSeq.incrementAndGet();
+            handleDisconnectedOnUi("已取消自动连接。你可以检查电脑端「📱 远程连入」或更换配对链接。");
+            return;
+        }
         if (setupOverlay != null && setupOverlay.getVisibility() == View.VISIBLE) {
-            String saved = getPrefs().getString(KEY_PAIR_URL, "");
-            if (!saved.isEmpty()) {
+            if (isSessionActive) {
                 hideSetupOverlay();
+                webView.setVisibility(View.VISIBLE);
                 return;
             }
             super.onBackPressed();
@@ -612,6 +1030,11 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public boolean isSystemLight() {
+            return !isSystemDarkMode();
+        }
+
+        @JavascriptInterface
         public String getHostUrl() {
             return getPrefs().getString(KEY_BASE_URL, "");
         }
@@ -622,8 +1045,20 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void onHostDisconnected(final String reason) {
+            runOnUiThread(() -> handleDisconnectedOnUi(
+                    reason != null && !reason.isEmpty() ? reason : "电脑端已关闭远程连接，已自动断开。"
+            ));
+        }
+
+        @JavascriptInterface
         public void setTheme(final boolean isLight) {
-            runOnUiThread(() -> applySystemBars(isLight));
+            runOnUiThread(() -> {
+                applySystemBars(isLight);
+                if (webView != null) {
+                    webView.setBackgroundColor(Color.parseColor(isLight ? "#ffffff" : "#16171a"));
+                }
+            });
         }
 
         @JavascriptInterface
