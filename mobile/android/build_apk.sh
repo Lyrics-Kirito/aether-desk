@@ -65,25 +65,33 @@ mkdir -p "$WORK/dex"
 # 5. Zipalign
 "$BUILD_TOOLS/zipalign" -f 4 "$WORK/unsigned.apk" "$WORK/aligned.apk"
 
-# 6. Sign APK (APK Signature Scheme v1 + v2 + v3 for full Android 7~16 compatibility)
+# 6. Sign APK with persistent Release Keystore (from GitHub Secret) so future updates overwrite cleanly!
 KEYSTORE="$WORK/aether.keystore"
-keytool -genkeypair -v \
-  -keystore "$KEYSTORE" \
-  -storepass aetherdesk2026 \
-  -keypass aetherdesk2026 \
-  -alias aether \
-  -keyalg RSA \
-  -keysize 2048 \
-  -validity 10000 \
-  -dname "CN=Aether Desk, OU=Mobile, O=Aether, C=CN" >/dev/null 2>&1
+KS_PASS="${AETHER_KEYSTORE_PASS:-aetherdesk2026}"
+KS_ALIAS="${AETHER_KEYSTORE_ALIAS:-aether}"
+if [ -n "${AETHER_ANDROID_KEYSTORE_B64:-}" ]; then
+  echo "Using persistent Aether Android release keystore..."
+  printf '%s' "$AETHER_ANDROID_KEYSTORE_B64" | base64 -d > "$KEYSTORE"
+else
+  echo "WARNING: AETHER_ANDROID_KEYSTORE_B64 not set; generating ephemeral keystore."
+  keytool -genkeypair -v \
+    -keystore "$KEYSTORE" \
+    -storepass "$KS_PASS" \
+    -keypass "$KS_PASS" \
+    -alias "$KS_ALIAS" \
+    -keyalg RSA \
+    -keysize 2048 \
+    -validity 10000 \
+    -dname "CN=Aether Desk, OU=Mobile, O=Aether, C=CN" >/dev/null 2>&1
+fi
 
 mkdir -p "$OUT_DIR"
 OUT_APK="$OUT_DIR/Aether-Android.apk"
 "$BUILD_TOOLS/apksigner" sign \
   --ks "$KEYSTORE" \
-  --ks-pass pass:aetherdesk2026 \
-  --key-pass pass:aetherdesk2026 \
-  --ks-key-alias aether \
+  --ks-pass "pass:$KS_PASS" \
+  --key-pass "pass:$KS_PASS" \
+  --ks-key-alias "$KS_ALIAS" \
   --out "$OUT_APK" \
   "$WORK/aligned.apk"
 
