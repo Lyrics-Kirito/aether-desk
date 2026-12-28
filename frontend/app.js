@@ -6536,12 +6536,12 @@ async function openRemoteAccessModal(silentRefresh = false) {
       </div>
       ${tabContent}`
     : `
-      <div class="auth-panel" style="line-height:1.65">
-        <strong>本地优先 · 零云端泄露风险 · 局域网与 5G 公网任选</strong><br/>
-        开启后，本机将按需启动安全接入端口并生成加密配对二维码与链接：<br/>
-        • <strong>手机 / 平板</strong>：用「星屿」App 扫码或粘贴链接，支持同 Wi-Fi 极速连接与一键开启 <strong>5G 公网随身穿透</strong>；<br/>
-        • <strong>其他电脑</strong>：无需安装软件，直接在 Chrome / Edge / Safari 浏览器粘贴配对链接即可操控本机！<br/>
-        <span class="muted-text">（关闭时本机不开放任何网络端口；若需 24 小时云服务器运行，可执行 <code>Aether --serve</code> 无头模式。）</span>
+      <div class="auth-panel" style="gap:6px;line-height:1.6">
+        <div style="font-weight:600;font-size:13.5px">本地优先 · 零云端泄露风险 · 局域网与 5G 公网任选</div>
+        <div>开启后，本机将按需启动安全接入端口并生成加密配对二维码与链接：</div>
+        <div>• <strong>手机 / 平板</strong>：用「星屿」App 扫码或粘贴链接，支持同 Wi-Fi 极速连接与一键开启 <strong>5G 公网随身穿透</strong>；</div>
+        <div>• <strong>其他电脑</strong>：无需安装软件，直接在 Chrome / Edge / Safari 浏览器粘贴配对链接即可操控本机！</div>
+        <div class="muted-text" style="font-size:12px">关闭时本机不开放任何网络端口；若需 24 小时云服务器运行，可执行 <code>Aether --serve</code> 无头模式。</div>
       </div>`;
 
   openModal("远程与手机随身连入", `
@@ -7122,10 +7122,10 @@ async function openMultiHostModal(fromRemote = false) {
     : `<div class="muted-text" style="padding:12px;text-align:center">暂未保存远端主机。在下方填入目标电脑的配对链接并点「保存主机」后，这里就会出现该主机的 <strong>「🚀 切换操控」</strong> 按钮！</div>`;
 
   openModal("多主机无缝切换通讯录", `
-    <div class="auth-panel" style="margin-bottom:10px;font-size:12px;line-height:1.55">
-      <strong>💡 如何用另一台电脑操控目标主机？</strong><br/>
-      • <strong>免装软件最简法</strong>：直接在另一台电脑的浏览器（Edge / Chrome / Safari）地址栏粘贴目标主机的配对链接按回车，即可直接操控；<br/>
-      • <strong>多台电脑常驻切换</strong>：在下方保存每台主机的名称和配对链接（支持局域网与 <code>https://*.trycloudflare.com</code> 公网链接），之后点上方卡片的 <strong>「🚀 切换操控」</strong> 一键打开！
+    <div class="auth-panel" style="margin-bottom:10px;gap:5px;font-size:12px;line-height:1.6">
+      <div style="font-weight:600">💡 如何用另一台电脑操控目标主机？</div>
+      <div>• <strong>免装软件最简法</strong>：直接在另一台电脑的浏览器（Edge / Chrome / Safari）地址栏粘贴目标主机的配对链接按回车，即可直接操控；</div>
+      <div>• <strong>多台电脑常驻切换</strong>：在下方保存每台主机的名称和配对链接（支持局域网与 <code>https://*.trycloudflare.com</code> 公网链接），之后点上方卡片的 <strong>「🚀 切换操控」</strong> 一键打开！</div>
     </div>
     <div class="host-list">${listHtml}</div>
     <div class="auth-panel" style="margin-top:10px;display:flex;flex-direction:column;gap:7px">
