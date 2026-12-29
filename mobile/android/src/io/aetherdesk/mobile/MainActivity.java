@@ -61,6 +61,11 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
@@ -71,6 +76,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.zip.GZIPInputStream;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -185,7 +191,7 @@ public class MainActivity extends Activity {
             ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         }
         String defaultUa = ws.getUserAgentString();
-        ws.setUserAgentString(defaultUa + " AetherMobileApp/2.11");
+        ws.setUserAgentString(defaultUa + " AetherMobileApp/2.12");
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
@@ -199,6 +205,92 @@ public class MainActivity extends Activity {
                 startNativeDownload(url, null, contentDisposition, mimetype, null));
 
         webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                try {
+                    if (request == null || !"GET".equalsIgnoreCase(request.getMethod())) return null;
+                    Uri u = request.getUrl();
+                    if (u == null) return null;
+                    String path = u.getPath();
+                    String ver = u.getQueryParameter("v");
+                    if (path == null || ver == null || ver.isEmpty()) return null;
+                    String safeVer = ver.replaceAll("[^0-9A-Za-z._-]", "");
+                    if (safeVer.isEmpty()) return null;
+                    String fname = null;
+                    String mime = null;
+                    String enc = "utf-8";
+                    if ("/static/app.js".equals(path)) {
+                        fname = "app.js"; mime = "application/javascript";
+                    } else if ("/static/styles.css".equals(path)) {
+                        fname = "styles.css"; mime = "text/css";
+                    } else if ("/static/favicon.svg".equals(path)) {
+                        fname = "favicon.svg"; mime = "image/svg+xml";
+                    } else if ("/static/icon-192.png".equals(path)) {
+                        fname = "icon-192.png"; mime = "image/png"; enc = null;
+                    } else if ("/static/manifest.json".equals(path)) {
+                        fname = "manifest.json"; mime = "application/manifest+json";
+                    }
+                    if (fname == null) return null;
+
+                    File dir = new File(getCacheDir(), "aether_static_" + safeVer);
+                    File cached = new File(dir, fname);
+                    if (cached.isFile() && cached.length() > 64) {
+                        return new WebResourceResponse(mime, enc, new FileInputStream(cached));
+                    }
+
+                    // Cache miss: fetch once with gzip + skip headers, persist across ALL random public tunnel domains!
+                    HttpURLConnection c = null;
+                    try {
+                        c = (HttpURLConnection) new URL(u.toString()).openConnection();
+                        c.setConnectTimeout(10000);
+                        c.setReadTimeout(15000);
+                        c.setInstanceFollowRedirects(true);
+                        c.setRequestProperty("Accept-Encoding", "gzip");
+                        c.setRequestProperty("serveo-skip-browser-warning", "true");
+                        c.setRequestProperty("ngrok-skip-browser-warning", "true");
+                        c.setRequestProperty("Bypass-Tunnel-Reminder", "true");
+                        String cookies = CookieManager.getInstance().getCookie(u.toString());
+                        if (cookies != null && !cookies.isEmpty()) c.setRequestProperty("Cookie", cookies);
+                        if (c.getResponseCode() != 200) return null;
+                        InputStream rawIn = c.getInputStream();
+                        String ce = c.getContentEncoding();
+                        InputStream in = (ce != null && ce.toLowerCase().contains("gzip"))
+                                ? new GZIPInputStream(rawIn) : rawIn;
+                        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                        byte[] buf = new byte[16384];
+                        int n;
+                        while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+                        in.close();
+                        byte[] data = bos.toByteArray();
+                        if (data.length > 64) {
+                            if (!dir.exists()) dir.mkdirs();
+                            File tmp = new File(dir, fname + ".tmp");
+                            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                                fos.write(data);
+                            }
+                            tmp.renameTo(cached);
+                            // Prune older cached version dirs cleanly
+                            File[] siblings = getCacheDir().listFiles();
+                            if (siblings != null) {
+                                String keep = dir.getName();
+                                for (File f : siblings) {
+                                    if (f.isDirectory() && f.getName().startsWith("aether_static_") && !f.getName().equals(keep)) {
+                                        File[] sub = f.listFiles();
+                                        if (sub != null) for (File sf : sub) sf.delete();
+                                        f.delete();
+                                    }
+                                }
+                            }
+                            return new WebResourceResponse(mime, enc, new ByteArrayInputStream(data));
+                        }
+                    } catch (Exception ignored) {
+                    } finally {
+                        if (c != null) try { c.disconnect(); } catch (Exception ignored) {}
+                    }
+                } catch (Exception ignored) {}
+                return null;
+            }
+
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri u = request.getUrl();
