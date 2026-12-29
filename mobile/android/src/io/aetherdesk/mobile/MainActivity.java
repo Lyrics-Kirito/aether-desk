@@ -9,14 +9,18 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -26,12 +30,14 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.animation.DecelerateInterpolator;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
@@ -113,6 +119,7 @@ public class MainActivity extends Activity {
     private Button btnScanQr;
     private Button btnConnect;
     private Button btnPaste;
+    private Button btnCheckUpdate;
     private Button resumeBtn;
 
     // Connecting splash overlay widgets (eliminates black screen while probing/loading)
@@ -132,6 +139,11 @@ public class MainActivity extends Activity {
     private boolean retriedPairOn401 = false;
     private int notifSeq = 100;
     private Runnable pageLoadWatchdog = null;
+    private Runnable pendingResumeProbe = null;
+    private long pendingUpdateDownloadId = -1L;
+    private Uri pendingInstallApkUri = null;
+    private String lastPromptedUpdateVer = "";
+    private BroadcastReceiver updateDownloadReceiver = null;
 
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     @Override
@@ -166,7 +178,7 @@ public class MainActivity extends Activity {
             ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         }
         String defaultUa = ws.getUserAgentString();
-        ws.setUserAgentString(defaultUa + " AetherMobileApp/2.8");
+        ws.setUserAgentString(defaultUa + " AetherMobileApp/2.9");
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
@@ -276,8 +288,10 @@ public class MainActivity extends Activity {
                     lastLoadFailed = true;
                     cancelPageLoadWatchdog();
                     final int errCode = code;
+                    final boolean isDeadTun = (code == 404 || code == 502 || code == 503 || code == 504);
                     runOnUiThread(() -> handleDisconnectedOnUi(
-                            "电脑端公网穿透已关闭或主机不可达（HTTP " + errCode + "），已自动断开。\n请在电脑端重新开启「📱 远程连入 / 公网穿透」后再扫码连接。"
+                            "电脑端公网穿透已关闭或主机不可达（HTTP " + errCode + "），已自动断开。\n请在电脑端重新开启「📱 远程连入 / 公网穿透」后再扫码连接。",
+                            isDeadTun
                     ));
                 }
             }
@@ -361,6 +375,7 @@ public class MainActivity extends Activity {
 
         applyNativeTheme(isLight);
         setContentView(rootLayout);
+        registerAppUpdateReceiver();
 
         // Route initial launch: deep link -> respect host-disconnected stationary login -> seamless persistent session
         if (!handleIntent(getIntent())) {
@@ -405,16 +420,38 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         isForeground = true;
+        // If user just returned from granting "Install Unknown Apps" permission, resume APK installer automatically!
+        if (pendingInstallApkUri != null) {
+            Uri u = pendingInstallApkUri;
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || getPackageManager().canRequestPackageInstalls()) {
+                pendingInstallApkUri = null;
+                launchApkInstallerUri(u);
+            }
+        }
         if (setupOverlay != null && setupOverlay.getVisibility() == View.VISIBLE) {
             applyNativeTheme(isPreferredLightTheme());
             tryPrefillFromClipboard(false);
         } else if (isSessionActive) {
-            // Silently verify host is still reachable & remote access is still enabled
-            String savedBase = getPrefs().getString(KEY_BASE_URL, "");
-            String savedPair = getPrefs().getString(KEY_PAIR_URL, "");
+            // CRITICAL SCREEN-LOCK FIX: Wait 750ms after screen unlock so Wi-Fi/5G radio finishes waking from Doze!
+            cancelPendingResumeProbe();
+            final String savedBase = getPrefs().getString(KEY_BASE_URL, "");
+            final String savedPair = getPrefs().getString(KEY_PAIR_URL, "");
             if (!savedBase.isEmpty()) {
-                probeAndConnect(savedBase, savedBase, savedPair, true);
+                pendingResumeProbe = () -> {
+                    pendingResumeProbe = null;
+                    if (isForeground && isSessionActive && !isFinishing()) {
+                        probeAndConnect(savedBase, savedBase, savedPair, true);
+                    }
+                };
+                mainHandler.postDelayed(pendingResumeProbe, 750);
             }
+        }
+    }
+
+    private void cancelPendingResumeProbe() {
+        if (pendingResumeProbe != null) {
+            mainHandler.removeCallbacks(pendingResumeProbe);
+            pendingResumeProbe = null;
         }
     }
 
@@ -427,7 +464,12 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         cancelPageLoadWatchdog();
+        cancelPendingResumeProbe();
         probeSeq.incrementAndGet();
+        if (updateDownloadReceiver != null) {
+            try { unregisterReceiver(updateDownloadReceiver); } catch (Exception ignored) {}
+            updateDownloadReceiver = null;
+        }
         super.onDestroy();
     }
 
@@ -551,41 +593,57 @@ public class MainActivity extends Activity {
             int httpCode = -1;
             String body = "";
             String errMsg = null;
-            HttpURLConnection conn = null;
-            try {
-                String pingUrl = (baseUrl != null && !baseUrl.isEmpty() ? baseUrl : extractBaseUrl(targetUrl))
-                        + "/api/remote/ping?serveo-skip-browser-warning=true&t=" + System.currentTimeMillis();
-                int probeTimeout = isLocalLanUrl(pingUrl) ? PROBE_TIMEOUT_LAN_MS : PROBE_TIMEOUT_PUBLIC_MS;
-                conn = (HttpURLConnection) new URL(pingUrl).openConnection();
-                conn.setRequestMethod("GET");
-                conn.setConnectTimeout(probeTimeout);
-                conn.setReadTimeout(probeTimeout);
-                conn.setUseCaches(false);
-                conn.setInstanceFollowRedirects(false);
-                conn.setRequestProperty("Accept", "application/json");
-                conn.setRequestProperty("serveo-skip-browser-warning", "true");
-                conn.setRequestProperty("Bypass-Tunnel-Reminder", "true");
-                conn.setRequestProperty("X-Aether-Client-Id", getOrCreateClientId());
-                if (cookieHeader != null && !cookieHeader.isEmpty()) {
-                    conn.setRequestProperty("Cookie", cookieHeader);
+            // On silent resume after screen lock, retry up to 3 times with backoff so Doze network wakeup NEVER kicks user to login!
+            int maxAttempts = isSilentResumeCheck ? 3 : 1;
+            int[] retryDelaysMs = new int[]{0, 1200, 2200};
+            for (int attempt = 0; attempt < maxAttempts; attempt++) {
+                if (attempt > 0) {
+                    try { Thread.sleep(retryDelaysMs[Math.min(attempt, retryDelaysMs.length - 1)]); } catch (InterruptedException ignored) {}
                 }
-                httpCode = conn.getResponseCode();
-                InputStream is = (httpCode >= 200 && httpCode < 400) ? conn.getInputStream() : conn.getErrorStream();
-                if (is != null) {
-                    StringBuilder sb = new StringBuilder();
-                    try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
-                        String line;
-                        while ((line = br.readLine()) != null && sb.length() < 2048) {
-                            sb.append(line);
-                        }
+                if (seq != probeSeq.get() || isFinishing()) return;
+                httpCode = -1;
+                body = "";
+                errMsg = null;
+                HttpURLConnection conn = null;
+                try {
+                    String pingUrl = (baseUrl != null && !baseUrl.isEmpty() ? baseUrl : extractBaseUrl(targetUrl))
+                            + "/api/remote/ping?serveo-skip-browser-warning=true&t=" + System.currentTimeMillis();
+                    int probeTimeout = isLocalLanUrl(pingUrl) ? PROBE_TIMEOUT_LAN_MS : PROBE_TIMEOUT_PUBLIC_MS;
+                    conn = (HttpURLConnection) new URL(pingUrl).openConnection();
+                    conn.setRequestMethod("GET");
+                    conn.setConnectTimeout(probeTimeout);
+                    conn.setReadTimeout(probeTimeout);
+                    conn.setUseCaches(false);
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setRequestProperty("Accept", "application/json");
+                    conn.setRequestProperty("serveo-skip-browser-warning", "true");
+                    conn.setRequestProperty("Bypass-Tunnel-Reminder", "true");
+                    conn.setRequestProperty("X-Aether-Client-Id", getOrCreateClientId());
+                    if (cookieHeader != null && !cookieHeader.isEmpty()) {
+                        conn.setRequestProperty("Cookie", cookieHeader);
                     }
-                    body = sb.toString();
+                    httpCode = conn.getResponseCode();
+                    InputStream is = (httpCode >= 200 && httpCode < 400) ? conn.getInputStream() : conn.getErrorStream();
+                    if (is != null) {
+                        StringBuilder sb = new StringBuilder();
+                        try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                            String line;
+                            while ((line = br.readLine()) != null && sb.length() < 4096) {
+                                sb.append(line);
+                            }
+                        }
+                        body = sb.toString();
+                    }
+                } catch (Exception e) {
+                    errMsg = e.getMessage();
+                } finally {
+                    if (conn != null) {
+                        try { conn.disconnect(); } catch (Exception ignored) {}
+                    }
                 }
-            } catch (Exception e) {
-                errMsg = e.getMessage();
-            } finally {
-                if (conn != null) {
-                    try { conn.disconnect(); } catch (Exception ignored) {}
+                // Stop retrying immediately on definitive host response (200 or explicit 403/401)
+                if (httpCode == 200 || httpCode == 403 || httpCode == 401) {
+                    break;
                 }
             }
 
@@ -598,15 +656,19 @@ public class MainActivity extends Activity {
                     return;
                 }
 
-                // 1. Network unreachable / ECONNREFUSED / timeout (2.5s) -> instant return to login
+                // 1. Network unreachable / timeout:
+                //    - On silent resume (screen wake / Wi-Fi<->5G switch): NEVER kick user out to login screen!
+                //      Keep workspace open & let WebView WebSocket reconnect smoothly!
                 if (finalCode < 0) {
-                    String reason = isSilentResumeCheck
-                            ? "电脑主机已关闭远程连接或网络已断开，已自动返回登录界面。"
-                            : "电脑主机未开启远程连接或无法访问。\n请先在电脑端打开「📱 远程连入」，确认手机与电脑在同一局域网后重试。";
-                    if (finalErr != null && finalErr.toLowerCase().contains("timed out")) {
-                        reason = "连接电脑主机超时（可能已关闭远程连入或不在同一局域网），已返回登录界面。";
+                    if (isSilentResumeCheck) {
+                        Toast.makeText(MainActivity.this, "📶 网络正在恢复中，将自动重连主电脑…", Toast.LENGTH_SHORT).show();
+                        return;
                     }
-                    handleDisconnectedOnUi(reason);
+                    String reason = "电脑主机未开启远程连接或无法访问。\n请先在电脑端打开「📱 远程连入」，确认网络正常后重试。";
+                    if (finalErr != null && finalErr.toLowerCase().contains("timed out")) {
+                        reason = "连接电脑主机超时（可能网络拥堵或未开启远程连入），请稍后重试。";
+                    }
+                    handleDisconnectedOnUi(reason, false);
                     return;
                 }
 
@@ -614,13 +676,12 @@ public class MainActivity extends Activity {
                 boolean disabledByPayload = finalBody.contains("\"enabled\":false")
                         || finalBody.contains("\"enabled\": false");
                 if (finalCode == 403 || disabledByPayload) {
-                    handleDisconnectedOnUi("电脑端已关闭远程连接，已自动断开。\n如需继续使用，请在电脑端重新开启「📱 远程连入」。");
+                    handleDisconnectedOnUi("电脑端已关闭远程连接，已自动断开。\n如需继续使用，请在电脑端重新开启「📱 远程连入」。", true);
                     return;
                 }
 
-                // 3. Host reachable & enabled (200 JSON from Aether) — check authorization state
+                // 3. Host reachable & enabled (200 JSON from Aether) — check authorization, endpoints & App updates!
                 if (finalCode == 200 && finalBody.contains("\"ok\"")) {
-                    // Auto-learn host_id & friendly host_name into phone's Multi-Host Directory
                     try {
                         JSONObject j = new JSONObject(finalBody);
                         String rHostId = j.optString("host_id", "");
@@ -630,20 +691,34 @@ public class MainActivity extends Activity {
                         if (!effBase.isEmpty()) {
                             upsertSavedHost(rHostId, rHostName, effPair, effBase, true);
                         }
+                        // Auto-sync any updated endpoints (e.g. auto-healed public tunnel URL) while authorized!
+                        JSONObject eps = j.optJSONObject("endpoints");
+                        if (eps != null && !rHostId.isEmpty()) {
+                            String pubP = eps.optString("public_pair_url", "");
+                            String pubB = eps.optString("public_base_url", "");
+                            if (!pubP.isEmpty() && !pubB.isEmpty() && isEphemeralTunnelUrl(effBase)) {
+                                applyAutoHealedHostUrl(rHostId, pubP, pubB, eps.optString("lan_pair_url", ""), eps.optString("custom_pair_url", ""));
+                            }
+                        }
+                        // Automatic in-app Android update check against connected Host PC's embedded APK!
+                        String hostApkVer = j.optString("android_apk_version", "");
+                        if (!hostApkVer.isEmpty() && compareSemver(hostApkVer, getInstalledVersionName()) > 0 && !effBase.isEmpty()) {
+                            String dlUrl = effBase + "/api/remote/download/android?v=" + hostApkVer;
+                            maybePromptAppUpdate(hostApkVer, dlUrl, false);
+                        }
                     } catch (Exception ignored) {}
 
                     boolean isAuthed = finalBody.contains("\"authorized\":true")
                             || finalBody.contains("\"authorized\": true");
                     if (isSilentResumeCheck) {
                         if (isAuthed) {
-                            // Still connected and valid — zero interruption!
                             return;
                         }
                         if (fallbackPairUrl != null && !fallbackPairUrl.isEmpty()) {
                             showLoadingOverlay("正在恢复远程连接…", baseUrl != null ? baseUrl : "");
                             loadUrlWithWatchdog(fallbackPairUrl);
                         } else {
-                            handleDisconnectedOnUi("远程连接会话已过期，请重新扫码或粘贴配对链接。");
+                            handleDisconnectedOnUi("远程连接会话已过期，请重新扫码或粘贴配对链接。", false);
                         }
                         return;
                     }
@@ -658,12 +733,13 @@ public class MainActivity extends Activity {
                     return;
                 }
 
-                // 4. Public tunnel closed (Serveo/Cloudflare 502/503/504/404) or non-Aether error page -> instant disconnect!
+                // 4. Public tunnel closed (Serveo/Cloudflare 502/503/504/404) -> confirmed tunnel dead!
                 if (finalCode >= 400 || finalCode == 200) {
-                    String msg = (finalCode == 502 || finalCode == 503 || finalCode == 504 || finalCode == 404)
+                    boolean confirmedDead = (finalCode == 502 || finalCode == 503 || finalCode == 504 || finalCode == 404);
+                    String msg = confirmedDead
                             ? "电脑端公网穿透已关闭或通道已失效（HTTP " + finalCode + "），已自动返回登录界面。\n请在电脑端重新开启公网穿透后再扫码连接。"
                             : "无法验证电脑主机状态（HTTP " + finalCode + "），请确认电脑端已开启远程连入后重试。";
-                    handleDisconnectedOnUi(msg);
+                    handleDisconnectedOnUi(msg, confirmedDead);
                     return;
                 }
 
@@ -682,7 +758,14 @@ public class MainActivity extends Activity {
         hideLoadingOverlay();
         hideSetupOverlay();
         if (webView != null) {
-            webView.setVisibility(View.VISIBLE);
+            if (webView.getVisibility() != View.VISIBLE) {
+                webView.setAlpha(0f);
+                webView.setVisibility(View.VISIBLE);
+                webView.animate().alpha(1f).setDuration(200)
+                        .setInterpolator(new DecelerateInterpolator()).start();
+            } else {
+                webView.setAlpha(1f);
+            }
         }
     }
 
@@ -692,6 +775,7 @@ public class MainActivity extends Activity {
         hideLoadingOverlay();
         hideSetupOverlay();
         if (webView != null) {
+            webView.setAlpha(1f);
             webView.setVisibility(View.VISIBLE);
         }
     }
@@ -704,7 +788,7 @@ public class MainActivity extends Activity {
         pageLoadWatchdog = () -> {
             if (!isSessionActive && !isFinishing()
                     && (setupOverlay == null || setupOverlay.getVisibility() != View.VISIBLE)) {
-                handleDisconnectedOnUi("加载电脑工作台超时（公网节点可能拥堵）。\n请点击下方「连接」重试，或在电脑端切换穿透线路后重新扫码。");
+                handleDisconnectedOnUi("加载电脑工作台超时（公网节点可能拥堵）。\n请点击下方「连接」重试，或在电脑端切换穿透线路后重新扫码。", false);
             }
         };
         int watchdogMs = isLocalLanUrl(url) ? PAGE_LOAD_WATCHDOG_LAN_MS : PAGE_LOAD_WATCHDOG_PUBLIC_MS;
@@ -720,22 +804,27 @@ public class MainActivity extends Activity {
     }
 
     private void handleDisconnectedOnUi(String message) {
+        handleDisconnectedOnUi(message, false);
+    }
+
+    private void handleDisconnectedOnUi(String message, boolean confirmedTunnelDead) {
         cancelPageLoadWatchdog();
+        cancelPendingResumeProbe();
         isSessionActive = false;
         String activeId = getPrefs().getString(KEY_ACTIVE_HOST_ID, "");
         String activeBase = getPrefs().getString(KEY_BASE_URL, "");
         String displayMsg = message != null ? message : "电脑端已关闭远程连接，已自动断开。";
-        if (!activeId.isEmpty() && isEphemeralTunnelUrl(activeBase)) {
-            // Free public tunnel URLs change on restart -> auto-clean dead ephemeral tunnel entry & explain cleanly!
+        if (confirmedTunnelDead && !activeId.isEmpty() && isEphemeralTunnelUrl(activeBase)) {
+            // ONLY auto-clean ephemeral public tunnel when CONFIRMED dead/closed (never on temporary screen-wake timeout!)
             deleteSavedHostById(activeId, false);
             if (!displayMsg.contains("已自动清理")) {
                 displayMsg += "\n（免费公网穿透链接下次开启会变化，已自动清理该失效公网记录；若需固定保留，推荐使用局域网或 Tailscale/ZeroTier 组网地址。）";
             }
         } else {
-            // Fixed LAN / Mesh / Custom IP -> keep entry in saved list and mark stationary disconnected state!
+            // Keep saved host intact (both fixed LAN/Mesh AND transient blips) so user never loses valid URL!
             markActiveHostDisconnected(true);
             if (!displayMsg.contains("已保留") && !activeBase.isEmpty()) {
-                displayMsg += "\n（固定地址已保留在下方列表，主电脑重新开启远程连入后点一下即可直连。）";
+                displayMsg += "\n（主机地址已保留在下方列表，点击即可重新连入。）";
             }
         }
         hideLoadingOverlay();
@@ -1148,6 +1237,266 @@ public class MainActivity extends Activity {
         }, "aether-unpair-sync").start();
     }
 
+    private void applyAutoHealedHostUrl(
+            String remoteHostId,
+            String newPairUrl,
+            String newBaseUrl,
+            String lanPairUrl,
+            String customPairUrl
+    ) {
+        if (remoteHostId == null || remoteHostId.trim().isEmpty() || newPairUrl == null || newPairUrl.trim().isEmpty()) return;
+        String cleanPair = newPairUrl.trim();
+        String cleanBase = (newBaseUrl != null && !newBaseUrl.trim().isEmpty()) ? newBaseUrl.trim().replaceAll("/+$", "") : extractBaseUrl(cleanPair);
+        if (cleanBase.isEmpty()) return;
+        JSONArray arr = loadSavedHosts();
+        String activeId = getPrefs().getString(KEY_ACTIVE_HOST_ID, "");
+        boolean changed = false;
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o == null) continue;
+            if (remoteHostId.equals(o.optString("host_id", ""))) {
+                try {
+                    if (lanPairUrl != null && !lanPairUrl.isEmpty()) o.put("lan_url", lanPairUrl);
+                    if (customPairUrl != null && !customPairUrl.isEmpty()) o.put("custom_url", customPairUrl);
+                    o.put("tunnel_url", cleanPair);
+                    // Only overwrite primary pair_url if this host is using public tunnel (don't clobber fixed LAN/Mesh!)
+                    if (isEphemeralTunnelUrl(o.optString("base_url", "")) || isEphemeralTunnelUrl(o.optString("pair_url", ""))) {
+                        o.put("pair_url", cleanPair);
+                        o.put("base_url", cleanBase);
+                        changed = true;
+                        if (activeId.equals(o.optString("id", ""))) {
+                            getPrefs().edit()
+                                    .putString(KEY_PAIR_URL, cleanPair)
+                                    .putString(KEY_BASE_URL, cleanBase)
+                                    .apply();
+                        }
+                    }
+                } catch (Exception ignored) {}
+                break;
+            }
+        }
+        if (changed) {
+            persistSavedHosts(arr);
+        }
+    }
+
+    // ---------- In-App Self-Updater (Host PC direct + GitHub Domestic Mirrors + Android Package Installer) ----------
+
+    private String getInstalledVersionName() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (pi != null && pi.versionName != null && !pi.versionName.trim().isEmpty()) {
+                return pi.versionName.trim();
+            }
+        } catch (Exception ignored) {}
+        return "2.9.0";
+    }
+
+    private int compareSemver(String remoteVer, String localVer) {
+        String[] ra = (remoteVer == null ? "0" : remoteVer.replaceFirst("^[vV]", "")).split("[.-]");
+        String[] la = (localVer == null ? "0" : localVer.replaceFirst("^[vV]", "")).split("[.-]");
+        int n = Math.max(ra.length, la.length);
+        for (int i = 0; i < n; i++) {
+            int rv = 0, lv = 0;
+            try { if (i < ra.length) rv = Integer.parseInt(ra[i].replaceAll("[^0-9]", "")); } catch (Exception ignored) {}
+            try { if (i < la.length) lv = Integer.parseInt(la[i].replaceAll("[^0-9]", "")); } catch (Exception ignored) {}
+            if (rv != lv) return rv > lv ? 1 : -1;
+        }
+        return 0;
+    }
+
+    private void registerAppUpdateReceiver() {
+        if (updateDownloadReceiver != null) return;
+        updateDownloadReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (!DownloadManager.ACTION_DOWNLOAD_COMPLETE.equals(intent.getAction())) return;
+                long doneId = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L);
+                if (doneId <= 0 || doneId != pendingUpdateDownloadId) return;
+                pendingUpdateDownloadId = -1L;
+                DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+                if (dm == null) return;
+                try {
+                    DownloadManager.Query q = new DownloadManager.Query().setFilterById(doneId);
+                    try (Cursor cur = dm.query(q)) {
+                        if (cur != null && cur.moveToFirst()) {
+                            int status = cur.getInt(cur.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
+                            if (status != DownloadManager.STATUS_SUCCESSFUL) {
+                                Toast.makeText(MainActivity.this, "新版本安装包下载失败，请稍后重试", Toast.LENGTH_LONG).show();
+                                return;
+                            }
+                        }
+                    }
+                    Uri apkUri = dm.getUriForDownloadedFile(doneId);
+                    if (apkUri != null) {
+                        launchApkInstallerUri(apkUri);
+                    }
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "唤起安装程序失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(updateDownloadReceiver, filter, Context.RECEIVER_EXPORTED);
+        } else {
+            registerReceiver(updateDownloadReceiver, filter);
+        }
+    }
+
+    private void launchApkInstallerUri(Uri apkContentUri) {
+        if (apkContentUri == null) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !getPackageManager().canRequestPackageInstalls()) {
+            pendingInstallApkUri = apkContentUri;
+            new AlertDialog.Builder(this)
+                    .setTitle("需要允许应用内安装")
+                    .setMessage("首次在「星屿」App 内自动更新，请在系统设置中开启「允许来自此来源的应用」，返回后将自动继续覆盖安装。")
+                    .setPositiveButton("去开启", (d, w) -> {
+                        try {
+                            Intent perm = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:" + getPackageName()));
+                            startActivity(perm);
+                        } catch (Exception e) {
+                            Toast.makeText(MainActivity.this, "请手动在系统设置中允许星屿安装应用", Toast.LENGTH_LONG).show();
+                        }
+                    })
+                    .setNegativeButton("取消", (d, w) -> pendingInstallApkUri = null)
+                    .show();
+            return;
+        }
+        try {
+            Intent install = new Intent(Intent.ACTION_VIEW);
+            install.setDataAndType(apkContentUri, "application/vnd.android.package-archive");
+            install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(install);
+        } catch (Exception e) {
+            Toast.makeText(this, "无法直接唤起系统安装器，请到手机「下载」目录点击 APK 安装", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void startAppSelfUpdateDownload(final String apkUrl, final String targetVer) {
+        runOnUiThread(() -> {
+            try {
+                DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+                if (dm == null) {
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(apkUrl)));
+                    return;
+                }
+                String fileName = "Aether-Android-v" + targetVer + ".apk";
+                DownloadManager.Request req = new DownloadManager.Request(Uri.parse(apkUrl));
+                req.setMimeType("application/vnd.android.package-archive");
+                req.setTitle("星屿手机端 v" + targetVer);
+                req.setDescription("正在下载新版安装包，完成后自动覆盖安装…");
+                req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
+                req.addRequestHeader("serveo-skip-browser-warning", "true");
+                pendingUpdateDownloadId = dm.enqueue(req);
+                Toast.makeText(MainActivity.this, "⬇️ 正在下载星屿 v" + targetVer + "（约 390 KB），下载完成后将自动弹出安装…", Toast.LENGTH_LONG).show();
+            } catch (Exception e) {
+                Toast.makeText(MainActivity.this, "更新下载启动失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
+    private void maybePromptAppUpdate(final String remoteVer, final String downloadUrl, final boolean manual) {
+        if (remoteVer == null || remoteVer.isEmpty() || downloadUrl == null || downloadUrl.isEmpty()) return;
+        final String localVer = getInstalledVersionName();
+        if (compareSemver(remoteVer, localVer) <= 0) {
+            if (manual) {
+                runOnUiThread(() -> Toast.makeText(MainActivity.this, "✅ 当前已是最新版（v" + localVer + "）", Toast.LENGTH_SHORT).show());
+            }
+            return;
+        }
+        if (!manual && remoteVer.equals(lastPromptedUpdateVer)) return;
+        lastPromptedUpdateVer = remoteVer;
+        runOnUiThread(() -> {
+            if (isFinishing()) return;
+            new AlertDialog.Builder(MainActivity.this)
+                    .setTitle("🚀 发现星屿手机端新版本 v" + remoteVer)
+                    .setMessage("当前版本：v" + localVer + "\n最新版本：v" + remoteVer + "\n\n约 390 KB，同签名直接覆盖安装，保留你已配对的全部主电脑与免密登录态。")
+                    .setPositiveButton("立即下载并安装", (d, w) -> startAppSelfUpdateDownload(downloadUrl, remoteVer))
+                    .setNegativeButton("稍后再说", null)
+                    .show();
+        });
+    }
+
+    private void checkAppUpdateInBackground(final boolean manual) {
+        if (manual) {
+            runOnUiThread(() -> Toast.makeText(MainActivity.this, "正在检查星屿手机端新版本…", Toast.LENGTH_SHORT).show());
+        }
+        new Thread(() -> {
+            String localVer = getInstalledVersionName();
+            // 1. Check active connected Host PC first (instant on LAN/5G without requiring GitHub!)
+            String savedBase = getPrefs().getString(KEY_BASE_URL, "");
+            if (!savedBase.isEmpty()) {
+                HttpURLConnection c = null;
+                try {
+                    String u = savedBase + "/api/remote/ping?serveo-skip-browser-warning=true&t=" + System.currentTimeMillis();
+                    c = (HttpURLConnection) new URL(u).openConnection();
+                    c.setConnectTimeout(3000);
+                    c.setReadTimeout(3000);
+                    c.setRequestProperty("Accept", "application/json");
+                    c.setRequestProperty("serveo-skip-browser-warning", "true");
+                    if (c.getResponseCode() == 200) {
+                        try (BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
+                            StringBuilder sb = new StringBuilder();
+                            String ln;
+                            while ((ln = br.readLine()) != null && sb.length() < 4096) sb.append(ln);
+                            JSONObject j = new JSONObject(sb.toString());
+                            String hv = j.optString("android_apk_version", "");
+                            if (!hv.isEmpty() && compareSemver(hv, localVer) > 0) {
+                                maybePromptAppUpdate(hv, savedBase + "/api/remote/download/android?v=" + hv, manual);
+                                return;
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    if (c != null) try { c.disconnect(); } catch (Exception ignored) {}
+                }
+            }
+
+            // 2. Fallback: Check GitHub Releases latest.json via fast domestic mirrors + direct GitHub!
+            String rawLatest = "https://github.com/Lyrics-Kirito/aether-desk/releases/latest/download/latest.json";
+            String[] prefixes = new String[]{
+                    "https://edgeone.gh-proxy.org/",
+                    "https://hk.gh-proxy.org/",
+                    "https://ghfast.top/",
+                    ""
+            };
+            for (String pfx : prefixes) {
+                HttpURLConnection c = null;
+                try {
+                    c = (HttpURLConnection) new URL(pfx + rawLatest).openConnection();
+                    c.setConnectTimeout(4500);
+                    c.setReadTimeout(4500);
+                    c.setInstanceFollowRedirects(true);
+                    c.setRequestProperty("Accept", "application/json");
+                    if (c.getResponseCode() == 200) {
+                        try (BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
+                            StringBuilder sb = new StringBuilder();
+                            String ln;
+                            while ((ln = br.readLine()) != null && sb.length() < 4096) sb.append(ln);
+                            JSONObject j = new JSONObject(sb.toString());
+                            String rv = j.optString("version", "");
+                            if (!rv.isEmpty()) {
+                                String apkDl = pfx + "https://github.com/Lyrics-Kirito/aether-desk/releases/download/v" + rv + "/Aether-Android-v" + rv + ".apk";
+                                maybePromptAppUpdate(rv, apkDl, manual);
+                                return;
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    if (c != null) try { c.disconnect(); } catch (Exception ignored) {}
+                }
+            }
+            if (manual) {
+                runOnUiThread(() -> Toast.makeText(MainActivity.this, "检查更新失败，请确认网络畅通后重试", Toast.LENGTH_SHORT).show());
+            }
+        }, "aether-app-updater").start();
+    }
+
     private void deleteSavedHostById(String hostEntryId) {
         deleteSavedHostById(hostEntryId, true);
     }
@@ -1455,6 +1804,16 @@ public class MainActivity extends Activity {
         });
         setupCard.addView(btnPaste, b2Lp);
 
+        btnCheckUpdate = new Button(this);
+        btnCheckUpdate.setText("⬇️ 检查 App 自动更新（当前 v" + getInstalledVersionName() + "）");
+        btnCheckUpdate.setAllCaps(false);
+        btnCheckUpdate.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.8f);
+        LinearLayout.LayoutParams buLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(38));
+        buLp.topMargin = dp(10);
+        btnCheckUpdate.setOnClickListener(v -> checkAppUpdateInBackground(true));
+        setupCard.addView(btnCheckUpdate, buLp);
+
         resumeBtn = new Button(this);
         resumeBtn.setText("返回当前已连接会话");
         resumeBtn.setAllCaps(false);
@@ -1534,6 +1893,10 @@ public class MainActivity extends Activity {
             btnPaste.setTextColor(textSecondary);
             btnPaste.setBackground(roundRect(Color.TRANSPARENT, ghostBorder, 12));
         }
+        if (btnCheckUpdate != null) {
+            btnCheckUpdate.setTextColor(textSecondary);
+            btnCheckUpdate.setBackground(roundRect(Color.TRANSPARENT, ghostBorder, 12));
+        }
         if (resumeBtn != null) {
             resumeBtn.setTextColor(textSecondary);
             resumeBtn.setBackground(roundRect(Color.TRANSPARENT, ghostBorder, 12));
@@ -1554,6 +1917,11 @@ public class MainActivity extends Activity {
 
     private boolean tryPrefillFromClipboard(boolean autoConnect) {
         try {
+            // CRITICAL URL-MUTATION FIX: When NOT explicitly clicked by user (autoConnect==false),
+            // NEVER overwrite an existing pairing link in urlInput with an older stale link from clipboard!
+            if (!autoConnect && urlInput != null && !urlInput.getText().toString().trim().isEmpty()) {
+                return false;
+            }
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm == null || !cm.hasPrimaryClip()) return false;
             ClipData clip = cm.getPrimaryClip();
@@ -1579,11 +1947,20 @@ public class MainActivity extends Activity {
             loadingSubText.setText(subtitle != null ? subtitle : "");
             loadingSubText.setVisibility(subtitle != null && !subtitle.isEmpty() ? View.VISIBLE : View.GONE);
         }
-        if (loadingOverlay != null) loadingOverlay.setVisibility(View.VISIBLE);
+        if (loadingOverlay != null && loadingOverlay.getVisibility() != View.VISIBLE) {
+            loadingOverlay.setAlpha(0f);
+            loadingOverlay.setVisibility(View.VISIBLE);
+            loadingOverlay.animate().alpha(1f).setDuration(180)
+                    .setInterpolator(new DecelerateInterpolator()).start();
+        }
     }
 
     private void hideLoadingOverlay() {
-        if (loadingOverlay != null) loadingOverlay.setVisibility(View.GONE);
+        if (loadingOverlay != null && loadingOverlay.getVisibility() == View.VISIBLE) {
+            loadingOverlay.animate().cancel();
+            loadingOverlay.setVisibility(View.GONE);
+            loadingOverlay.setAlpha(1f);
+        }
     }
 
     private void renderSavedHostsListUi() {
@@ -1782,19 +2159,33 @@ public class MainActivity extends Activity {
         if (setupStatusText != null && msg != null) {
             setupStatusText.setText(msg);
         }
+        // Keep urlInput faithfully synced to active host's saved pair_url (never replaced by stale clipboard!)
+        if (urlInput != null) {
+            String curSaved = getPrefs().getString(KEY_PAIR_URL, "");
+            if (!curSaved.isEmpty()) {
+                urlInput.setText(curSaved);
+            }
+        }
         if (resumeBtn != null) {
             resumeBtn.setVisibility(isSessionActive ? View.VISIBLE : View.GONE);
         }
         renderSavedHostsListUi();
-        if (setupOverlay != null) {
+        if (setupOverlay != null && setupOverlay.getVisibility() != View.VISIBLE) {
+            setupOverlay.setAlpha(0f);
+            setupOverlay.setTranslationY(dp(14));
             setupOverlay.setVisibility(View.VISIBLE);
+            setupOverlay.animate().alpha(1f).translationY(0f).setDuration(220)
+                    .setInterpolator(new DecelerateInterpolator()).start();
         }
         tryPrefillFromClipboard(false);
     }
 
     private void hideSetupOverlay() {
-        if (setupOverlay != null) {
+        if (setupOverlay != null && setupOverlay.getVisibility() == View.VISIBLE) {
+            setupOverlay.animate().cancel();
             setupOverlay.setVisibility(View.GONE);
+            setupOverlay.setAlpha(1f);
+            setupOverlay.setTranslationY(0f);
         }
     }
 
@@ -1962,8 +2353,25 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void onHostDisconnected(final String reason) {
             runOnUiThread(() -> handleDisconnectedOnUi(
-                    reason != null && !reason.isEmpty() ? reason : "电脑端已关闭远程连接，已自动断开。"
+                    reason != null && !reason.isEmpty() ? reason : "电脑端已关闭远程连接，已自动断开。",
+                    reason != null && (reason.contains("关闭公网穿透") || reason.contains("关闭远程连接") || reason.contains("通道已失效"))
             ));
+        }
+
+        @JavascriptInterface
+        public void onHostUrlUpdated(
+                final String remoteHostId,
+                final String newPairUrl,
+                final String newBaseUrl,
+                final String lanPairUrl,
+                final String customPairUrl
+        ) {
+            applyAutoHealedHostUrl(remoteHostId, newPairUrl, newBaseUrl, lanPairUrl, customPairUrl);
+        }
+
+        @JavascriptInterface
+        public void checkAppUpdate() {
+            checkAppUpdateInBackground(true);
         }
 
         @JavascriptInterface
