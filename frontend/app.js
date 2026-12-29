@@ -5795,6 +5795,10 @@ async function loadFileExplorer(targetPath = "", opts = {}) {
       return;
     }
 
+    const dlSvg = `<svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>`;
+    const clipSvg = `<svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>`;
+    const chevSvg = `<svg class="svg-14 fs-dir-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>`;
+
     listEl.innerHTML = items.map((it) => {
       const ico = _fsFileIcon(it);
       const sub = it.is_dir ? _fmtShortMtime(it.mtime) : `${it.size_label} · ${_fmtShortMtime(it.mtime)}`;
@@ -5807,8 +5811,9 @@ async function loadFileExplorer(targetPath = "", opts = {}) {
             <div class="fs-row-sub">${escapeHtml(sub)}</div>
           </div>
           <div class="fs-row-acts">
-            ${it.is_dir ? "" : `<button type="button" class="icon-btn xs" data-fs-dl="${escapeHtml(dUrl)}" data-fs-dlname="${escapeHtml(it.name)}" title="下载到本地">⬇️</button>`}
-            <button type="button" class="icon-btn xs" data-fs-quote="${escapeHtml(it.path)}" title="附加到输入框继续提问">📎</button>
+            ${it.is_dir ? "" : `<button type="button" class="fs-act-btn download" data-fs-dl="${escapeHtml(dUrl)}" data-fs-dlname="${escapeHtml(it.name)}" title="下载到本地">${dlSvg}<span>下载</span></button>`}
+            <button type="button" class="fs-act-btn quote" data-fs-quote="${escapeHtml(it.path)}" title="引用到输入框继续提问">${clipSvg}<span>引用</span></button>
+            ${it.is_dir ? chevSvg : ""}
           </div>
         </div>`;
     }).join("") + (listData.truncated ? `<div class="muted-text" style="padding:10px;text-align:center;font-size:11.5px">仅显示前 ${items.length} 项（共 ${listData.total} 项），可使用上方搜索框筛选</div>` : "");
@@ -8530,7 +8535,8 @@ function wireEvents() {
   });
   $("btn-fs-sort")?.addEventListener("click", () => {
     state.fsSortBy = state.fsSortBy === "name" ? "mtime" : "name";
-    $("btn-fs-sort").textContent = state.fsSortBy === "name" ? "名称↑" : "最新↓";
+    const lbl = $("lbl-fs-sort");
+    if (lbl) lbl.textContent = state.fsSortBy === "name" ? "名称" : "最新";
     loadFileExplorer(state.fsCurrentPath || "", { silent: true });
   });
   $("btn-fs-refresh")?.addEventListener("click", () => loadFileExplorer(state.fsCurrentPath || ""));

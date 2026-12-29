@@ -460,9 +460,19 @@
           <div id="fs-roots-bar" class="fs-roots-bar"></div>
           <div class="fs-toolbar">
             <input id="fs-search" class="auth-input fs-search-input" type="text" placeholder="筛选当前目录文件…" />
-            <button id="btn-fs-sort" type="button" class="mini-btn ghost" title="切换按最新修改时间 / 名称排序">最新↓</button>
-            <button id="btn-fs-upload" type="button" class="mini-btn ghost" title="从本机上传文件到主电脑当前目录">⬆️ 上传</button>
-            <button id="btn-fs-refresh" type="button" class="icon-btn xs" title="刷新目录">↻</button>
+            <div class="fs-toolbar-acts">
+              <button id="btn-fs-sort" type="button" class="fs-tool-btn" title="切换按最新修改时间 / 名称排序">
+                <svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 16 4 4 4-4"/><path d="M7 20V4"/><path d="m21 8-4-4-4 4"/><path d="M17 4v16"/></svg>
+                <span id="lbl-fs-sort">最新</span>
+              </button>
+              <button id="btn-fs-upload" type="button" class="fs-tool-btn accent" title="从本机上传文件到主电脑当前目录">
+                <svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg>
+                <span>上传</span>
+              </button>
+              <button id="btn-fs-refresh" type="button" class="fs-tool-btn icon-only" title="刷新目录" aria-label="刷新目录">
+                <svg class="svg-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
+              </button>
+            </div>
             <input id="fs-upload-input" type="file" multiple class="hidden" />
           </div>
           <div id="fs-breadcrumbs" class="fs-breadcrumbs"></div>
