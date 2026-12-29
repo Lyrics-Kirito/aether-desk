@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version string (e.g. 2.0.2)"
+        description: "Version string (auto-reads backend/version.py if omitted)"
         required: false
-        default: "2.7.0"
+        default: ""
 
 jobs:
   build-android:
@@ -20,8 +20,12 @@ jobs:
         env:
           AETHER_ANDROID_KEYSTORE_B64: ${{ secrets.AETHER_ANDROID_KEYSTORE_B64 }}
         run: |
+          VER="${{ github.event.inputs.version }}"
+          if [ -z "$VER" ]; then
+            VER=$(python3 -c "import re; print(re.search(r'APP_VERSION\s*=\s*\"([^\"]+)\"', open('backend/version.py', encoding='utf-8').read()).group(1))")
+          fi
           chmod +x mobile/android/build_apk.sh
-          ./mobile/android/build_apk.sh release "${{ github.event.inputs.version || '2.7.0' }}"
+          ./mobile/android/build_apk.sh release "$VER"
 
       - name: Upload Aether-Android.apk artifact
         uses: actions/upload-artifact@v4
