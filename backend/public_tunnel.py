@@ -17,6 +17,8 @@ authentication (`RemoteAccessManager.classify_request`) requiring the 32-char pa
 from __future__ import annotations
 
 import atexit
+import base64
+import hashlib
 import json
 import os
 import re
@@ -27,6 +29,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -51,13 +54,49 @@ _SERVEO_RE = re.compile(r"https://[a-z0-9.-]+\.(?:serveo\.net|serveousercontent\
 _NGROK_RE = re.compile(r"https://[a-z0-9.-]+\.(?:ngrok-free\.app|ngrok-free\.dev|ngrok\.app|ngrok\.io)", re.I)
 
 PROVIDER_LABELS = {
-    "auto": "智能自动（优先 24h 固定线路 / localhost.run 稳定直连）",
-    "localhost_run": "localhost.run（免注册 · 无 10 分钟限制 · 无拦截页）",
-    "ngrok": "ngrok 免费永久静态域名（186ms 直连 · 24h 不断线）",
-    "serveo": "Serveo（匿名限 10 分钟 · 绑免费公钥后 24h 固定）",
-    "cloudflare_token": "Cloudflare 永久固定隧道（24h 零掉线）",
-    "cloudflare": "Cloudflare Quick Tunnel",
+    "auto": "智能自动（优先固定域名 / Serveo）",
+    "serveo": "Serveo（免注册 · 国内直连快）",
+    "ngrok": "ngrok 固定静态域名（最快）",
+    "cloudflare_token": "Cloudflare 固定隧道",
 }
+
+
+def sanitize_ngrok_authtoken(raw: str) -> str:
+    """Clean user-pasted ngrok Authtoken (even if they pasted `ngrok config add-authtoken <tok>`!)."""
+    s = (raw or "").strip().strip('"').strip("'")
+    if not s:
+        return ""
+    m = re.search(r"add-authtoken\s+([^\s\"']+)", s, re.I)
+    if m:
+        s = m.group(1).strip()
+    elif re.match(r"^authtoken\s*[:=]\s*", s, re.I):
+        s = re.sub(r"^authtoken\s*[:=]\s*", "", s, flags=re.I).strip()
+    return s.strip('"').strip("'")
+
+
+def sanitize_ngrok_domain(raw: str) -> str:
+    """Clean user-pasted ngrok static domain (strips `https://`, `--url=`, path, spaces)."""
+    s = (raw or "").strip().strip('"').strip("'")
+    if not s:
+        return ""
+    m = re.search(r"--(?:url|domain)=([^\s\"']+)", s, re.I)
+    if m:
+        s = m.group(1).strip()
+    s = re.sub(r"^https?://", "", s, flags=re.I).split("/", 1)[0].split("?", 1)[0].strip().lower()
+    return s
+
+
+def validate_ngrok_authtoken(token: str) -> str | None:
+    """Return a friendly Chinese error message if token is clearly invalid, else None."""
+    t = sanitize_ngrok_authtoken(token)
+    if not t:
+        return "请先填写 ngrok Authtoken（点击「📖 详细配置教程」查看复制位置）"
+    low = t.lower()
+    if low.startswith(("http://", "https://")) or ".ngrok" in low or ".serveo" in low:
+        return "你把网址/域名填进了 Authtoken 输入框！Authtoken 是一串约 49 位的密钥，请点「📖 详细配置教程」查看位置"
+    if any(ch.isspace() for ch in t) or len(t) < 20:
+        return "填入的内容不是有效的 ngrok Authtoken（不是账号 ID 也不是邮箱，而是控制台左侧 Your Authtoken 里的长密钥）"
+    return None
 
 
 def _ngrok_download_url() -> tuple[str, bool]:
@@ -146,18 +185,6 @@ def ensure_tunnel_ssh_key() -> Path:
     key_path = tools_dir / "aether_tunnel_ed25519"
     if key_path.is_file() and key_path.stat().st_size > 100:
         return key_path
-
-
-def get_tunnel_ssh_public_key() -> str:
-    """Return the OpenSSH `.pub` string for our dedicated tunnel key (for free fixed Serveo subdomains)."""
-    try:
-        key_path = ensure_tunnel_ssh_key()
-        pub_path = Path(str(key_path) + ".pub")
-        if pub_path.is_file():
-            return pub_path.read_text(encoding="utf-8", errors="ignore").strip()
-    except Exception:
-        pass
-    return ""
     keygen = shutil.which("ssh-keygen")
     if not keygen and is_windows():
         cand = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "OpenSSH" / "ssh-keygen.exe"
@@ -189,11 +216,48 @@ def get_tunnel_ssh_public_key() -> str:
     return ""
 
 
+def get_serveo_register_url() -> str:
+    """Compute Serveo's exact 1-click SSH key registration URL (`console.serveo.net/ssh/keys?add=SHA256:...`)."""
+    try:
+        pub = get_tunnel_ssh_public_key()
+        parts = pub.split()
+        if len(parts) >= 2:
+            blob = base64.b64decode(parts[1])
+            fp = "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
+            return f"https://console.serveo.net/ssh/keys?add={quote(fp, safe='')}"
+    except Exception:
+        pass
+    return "https://console.serveo.net/ssh/keys"
+
+
 def _extract_meaningful_error(lines: list[str], provider: str) -> str:
-    """Strip verbose legal banners so real errors (like HTTP 429) surface clearly in Chinese."""
+    """Parse provider errors cleanly into concise, actionable Chinese messages."""
     joined_all = "\n".join(lines)
+    if provider == "ngrok":
+        err_msgs: list[str] = []
+        for ln in lines:
+            if not ln.startswith("{"):
+                continue
+            try:
+                obj = json.loads(ln)
+                e = str(obj.get("err") or "").strip()
+                if e and e != "<nil>":
+                    err_msgs.append(e)
+            except Exception:
+                pass
+        all_err = "\n".join(err_msgs) + "\n" + joined_all
+        low_err = all_err.lower()
+        if "err_ngrok_105" in low_err or "authentication failed" in low_err or "not a valid authtoken" in low_err or "invalid authtoken" in low_err:
+            return "ngrok Authtoken 无效（不是账号 ID 也不是域名）。请点「📖 详细配置教程」按步骤复制控制台左侧 Your Authtoken 中的密钥"
+        if any(k in low_err for k in ("err_ngrok_313", "err_ngrok_3200", "err_ngrok_322", "not bound to your account", "failed to bind domain", "invalid domain")):
+            return "填写的 ngrok 静态域名与当前账号不匹配或格式有误，请在 ngrok 控制台 Domains 页面复制专属域名（或留空使用默认域名）"
+        if "err_ngrok_108" in low_err or "simultaneous ngrok agent sessions" in low_err:
+            return "免费版 ngrok 同一账号同时只支持 1 台电脑在线，请先关闭另一台电脑的 ngrok 或改用 Serveo"
+        if err_msgs:
+            clean = err_msgs[-1].replace("\r", " ").replace("\n", " ").strip()
+            return f"ngrok 连接失败：{clean[:160]}"
     if "429" in joined_all and provider == "cloudflare":
-        return "Cloudflare 免费匿名隧道对当前出口 IP 触发了 429 限流（代理/共享出口 IP 常见），建议切换为「智能自动」或「localhost.run」线路"
+        return "Cloudflare 匿名隧道对当前网络触发了限流，建议改用 Serveo 或配置固定隧道"
     filtered = [
         ln
         for ln in lines
@@ -201,6 +265,7 @@ def _extract_meaningful_error(lines: list[str], provider: str) -> str:
         and "Thank you for trying Cloudflare Tunnel" not in ln
         and "Welcome to localhost.run" not in ln
         and "=======" not in ln
+        and '"msg":"no more state changes"' not in ln
         and not ln.startswith("Warning: Permanently added")
     ]
     if filtered:
@@ -234,6 +299,9 @@ class PublicTunnelManager:
         self._started_at: float = 0.0
         self._last_health_ok_at: float = 0.0
         self._serveo_subdomain: str = ""
+        self._serveo_subdomain_status: str = ""  # active | needs_key_register | taken | ""
+        self._serveo_register_url: str = ""
+        self._serveo_notice: str = ""
         self._cf_tunnel_token: str = ""
         self._cf_fixed_url: str = ""
         self._ngrok_authtoken: str = ""
@@ -273,11 +341,9 @@ class PublicTunnelManager:
                     u = "https://" + u
                 self._cf_fixed_url = u
             if ngrok_authtoken is not None:
-                self._ngrok_authtoken = ngrok_authtoken.strip()
+                self._ngrok_authtoken = sanitize_ngrok_authtoken(ngrok_authtoken)
             if ngrok_domain is not None:
-                d = ngrok_domain.strip().lower()
-                d = re.sub(r"^https?://", "", d).split("/", 1)[0].strip()
-                self._ngrok_domain = d
+                self._ngrok_domain = sanitize_ngrok_domain(ngrok_domain)
 
     def _emit_change(self) -> None:
         cb = self._on_change
@@ -327,6 +393,9 @@ class PublicTunnelManager:
                 "started_at": self._started_at if self.is_running else 0.0,
                 "last_health_ok_at": self._last_health_ok_at if self.is_running else 0.0,
                 "serveo_subdomain": self._serveo_subdomain,
+                "serveo_subdomain_status": self._serveo_subdomain_status if (self.is_running and self._provider == "serveo") else "",
+                "serveo_register_url": self._serveo_register_url or (get_serveo_register_url() if ssh_path is not None else ""),
+                "serveo_notice": self._serveo_notice if (self.is_running and self._provider == "serveo") else "",
                 "ssh_public_key": get_tunnel_ssh_public_key() if ssh_path is not None else "",
                 "cf_tunnel_configured": bool(self._cf_tunnel_token and self._cf_fixed_url),
                 "cf_fixed_url": self._cf_fixed_url,
@@ -338,7 +407,7 @@ class PublicTunnelManager:
                     and (
                         self._provider == "cloudflare_token"
                         or (self._provider == "ngrok" and bool(self._ngrok_domain))
-                        or (self._provider == "serveo" and bool(self._serveo_subdomain))
+                        or (self._provider == "serveo" and bool(self._serveo_subdomain) and self._serveo_subdomain_status == "active")
                     )
                 ),
                 "download": {
@@ -913,14 +982,15 @@ class PublicTunnelManager:
 
     def _spawn_ngrok(self, local_port: int) -> tuple[subprocess.Popen[str] | None, str, list[str]]:
         """Run ngrok v3 HTTP tunnel with user's free authtoken & optional free permanent static domain (24h zero-drop!)."""
-        token = self._ngrok_authtoken.strip()
-        if not token:
-            raise RuntimeError("请先填写免费 ngrok Authtoken（ngrok 官网免费账号自带 1 个永久固定域名）")
+        token = sanitize_ngrok_authtoken(self._ngrok_authtoken)
+        tok_err = validate_ngrok_authtoken(token)
+        if tok_err:
+            raise RuntimeError(tok_err)
         bin_path = self._ensure_ngrok_binary()
-        domain = self._ngrok_domain.strip()
+        domain = sanitize_ngrok_domain(self._ngrok_domain)
         with self._lock:
             self._state = "starting"
-            self._download_stage = "正在建立 ngrok 24h 稳定公网隧道（直连亚太节点）…"
+            self._download_stage = "正在建立公网连接…"
         self._emit_change()
 
         cmd = [
@@ -1156,18 +1226,32 @@ class PublicTunnelManager:
             self._reconnect_thread = th
             th.start()
 
-    def start(self, local_port: int, provider: str = "auto", *, _auto_heal: bool = False) -> dict[str, Any]:
+    def start(
+        self,
+        local_port: int,
+        provider: str = "auto",
+        *,
+        _auto_heal: bool = False,
+        force_restart: bool = False,
+    ) -> dict[str, Any]:
         req_provider = (provider or "auto").strip().lower()
-        if req_provider not in ("auto", "localhost_run", "cloudflare", "cloudflare_token", "ngrok", "serveo"):
+        if req_provider not in ("auto", "serveo", "ngrok", "cloudflare_token"):
             req_provider = "auto"
 
         with self._lock:
-            if self.is_running and self._local_port == local_port and (req_provider in ("auto", self._provider)):
+            if (
+                not force_restart
+                and self.is_running
+                and self._local_port == local_port
+                and (req_provider in ("auto", self._provider))
+            ):
                 return self.get_state()
             self._health_stop.set()
             self._terminate_proc(self._proc)
             self._proc = None
             self._public_url = ""
+            self._serveo_subdomain_status = ""
+            self._serveo_notice = ""
             self._cancel_event.clear()
             self._want_running = True
             if not _auto_heal:
@@ -1177,19 +1261,15 @@ class PublicTunnelManager:
             self._preferred_provider = req_provider
 
         if req_provider == "auto":
-            # Prefer user's 24h fixed-URL lines first (Cloudflare Fixed -> ngrok -> registered Serveo);
-            # for zero-config users, use `localhost.run` FIRST (zero 10-min hard cap, zero warning page!),
-            # falling back to Serveo & Cloudflare!
+            # Prefer user's configured 24h fixed lines first (Cloudflare Fixed -> valid ngrok),
+            # then Serveo (fast ~3.5s connect on domestic 4G/5G; removed slow lhr.life & 429 quick cloudflare!).
             plan: list[str] = []
             if self._cf_tunnel_token and self._cf_fixed_url:
                 plan.append("cloudflare_token")
-            if self._ngrok_authtoken:
+            if self._ngrok_authtoken and validate_ngrok_authtoken(self._ngrok_authtoken) is None:
                 plan.append("ngrok")
-            if self._serveo_subdomain:
+            if "serveo" not in plan:
                 plan.append("serveo")
-            for fallback in ("localhost_run", "serveo", "cloudflare"):
-                if fallback not in plan:
-                    plan.append(fallback)
         else:
             plan = [req_provider]
 
@@ -1200,7 +1280,7 @@ class PublicTunnelManager:
                     raise RuntimeError("已取消开启公网穿透")
                 with self._lock:
                     self._state = "starting"
-                    self._download_stage = f"正在打通 {PROVIDER_LABELS.get(cand, cand)}…"
+                    self._download_stage = "正在建立公网连接…"
                 self._emit_change()
 
                 try:
@@ -1219,8 +1299,30 @@ class PublicTunnelManager:
                     continue
 
                 if proc is not None and url and proc.poll() is None:
+                    # Inspect Serveo subdomain status so users immediately know if key binding or another prefix is needed!
+                    sub_status = ""
+                    sub_notice = ""
+                    reg_url = ""
+                    if cand == "serveo" and self._serveo_subdomain:
+                        joined_tail = "\n".join(tail)
+                        assigned_host = (urlsplit(url).hostname or "").lower()
+                        expected_prefix = f"{self._serveo_subdomain.lower()}."
+                        m_reg = re.search(r"https://console\.serveo\.net/ssh/keys\?add=[^\s]+", joined_tail)
+                        if m_reg:
+                            reg_url = m_reg.group(0).strip()
+                        if assigned_host.startswith(expected_prefix):
+                            sub_status = "active"
+                        elif "register your ssh public key" in joined_tail.lower() or m_reg:
+                            sub_status = "needs_key_register"
+                            if not reg_url:
+                                reg_url = get_serveo_register_url()
+                            sub_notice = f"本机密钥尚未在 Serveo 绑定，当前暂用临时网址。点击下方按钮绑定一次后即可启用 {self._serveo_subdomain}.serveo.net"
+                        else:
+                            sub_status = "taken"
+                            sub_notice = f"子域名「{self._serveo_subdomain}」已被他人占用，当前暂用临时网址，请换一个更独特的名称（例如加上数字）"
+
                     with self._lock:
-                        self._download_stage = "隧道已建立，正在确认公网域名就绪（1~3 秒）…"
+                        self._download_stage = "正在确认连接就绪…"
                     self._emit_change()
                     self._wait_tunnel_externally_ready(proc, url)
                     with self._lock:
@@ -1233,6 +1335,10 @@ class PublicTunnelManager:
                         self._proc = proc
                         self._provider = cand
                         self._public_url = url
+                        self._serveo_subdomain_status = sub_status
+                        self._serveo_notice = sub_notice
+                        if reg_url:
+                            self._serveo_register_url = reg_url
                         self._state = "running"
                         self._error = ""
                         self._started_at = time.time()
@@ -1245,7 +1351,7 @@ class PublicTunnelManager:
                 errors.append(_extract_meaningful_error(tail, cand))
 
             msg = "；".join(e for e in errors if e) or "所有公网穿透线路均暂不可用"
-            raise RuntimeError(f"未能建立公网隧道（{msg}）。你也可以在「🔗 组网 / 自定义」填入 Tailscale/自有域名。")
+            raise RuntimeError(f"未能建立公网隧道（{msg}）。")
         except Exception as exc:
             with self._lock:
                 self._state = "error" if not self._cancel_event.is_set() else "idle"

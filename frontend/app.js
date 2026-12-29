@@ -7755,43 +7755,133 @@ async function openRemoteAccessModal(silentRefresh = false) {
     return `${header}<div class="device-chip-list">${chips}</div>`;
   };
 
-  const fixed24hBlock = !isRemoteWebClient()
-    ? `
-      <details style="width:100%;margin-top:4px;border:1px solid var(--border-hairline);border-radius:10px;padding:8px 10px;background:var(--bg-surface)">
-        <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--text-primary)">⚡ 24 小时固定网址不断线（免费二选一：ngrok 186ms 静态域名 / Serveo 固定子域名）${tunnel.ngrok_configured ? ` · 已配 ngrok` : (tunnel.serveo_subdomain ? ` · 已设 ${escapeHtml(tunnel.serveo_subdomain)}.serveo.net` : "")}</summary>
-        <div class="muted-text" style="font-size:11.5px;line-height:1.55;margin-top:6px">
-          <strong>推荐 1 · ngrok 免费永久静态域名（186ms 亚太直连 · 24h 不断线 · 网址永不变）</strong>：<br/>
-          在 <code>dashboard.ngrok.com</code> 免费注册账号，复制 Authtoken 与系统送的 1 个免费固定域名填入下方，点击保存即可 24 小时稳定运行（开启公网穿透后始终固定，绝不几分钟乱换）：
-        </div>
-        <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px">
-          <input id="remote-ngrok-domain" class="auth-input" placeholder="ngrok 免费静态域名（如 xxx-xxx.ngrok-free.app，可选）" value="${escapeHtml(tunnel.ngrok_domain || "")}" />
-          <div style="display:flex;gap:6px;flex-wrap:wrap">
-            <input id="remote-ngrok-token" class="auth-input" type="password" style="flex:1;min-width:160px" placeholder="${tunnel.ngrok_configured ? "已保存 Authtoken（留空不变，或粘新 Token 覆盖）" : "粘贴 ngrok Authtoken"}" />
-            ${tunnel.ngrok_configured ? `<button type="button" id="btn-clear-ngrok" class="mini-btn ghost">清除</button>` : ""}
-            <button type="button" id="btn-save-ngrok" class="mini-btn">保存并开启 24h 隧道</button>
+  const openOfficialLink = async (url) => {
+    const target = String(url || "").trim();
+    if (!target) return;
+    if (!isRemoteWebClient()) {
+      try {
+        await api("/api/system/open-url", { method: "POST", body: JSON.stringify({ url: target }) });
+        return;
+      } catch {}
+    }
+    window.open(target, "_blank", "noopener,noreferrer");
+  };
+
+  const openTunnelGuideModal = () => {
+    const regUrl = tunnel.serveo_register_url || "https://console.serveo.net/ssh/keys";
+    openModal("📖 固定公网网址详细配置教程", `
+      <div style="display:flex;flex-direction:column;gap:12px;font-size:12.5px;line-height:1.65">
+        <div class="auth-panel" style="display:flex;flex-direction:column;gap:7px">
+          <div style="font-weight:700;font-size:13.5px">方案 1 · ngrok 免费永久静态域名（速度最快 · 24h 稳定推荐）</div>
+          <div class="muted-text" style="font-size:12px">
+            <strong>Authtoken 是什么？</strong>它<strong>不是账号 ID，也不是邮箱或域名</strong>，而是 ngrok 控制台左侧 <code>Your Authtoken</code> 页面里的一串约 49 位专属连接密钥（直接复制整条命令粘贴进来，星屿也会自动帮你提取）。
+          </div>
+          <div><strong>第 1 步：</strong>免费注册 / 登录 ngrok（支持直接用 Google 或 GitHub 登录）。</div>
+          <div><strong>第 2 步：</strong>打开左侧 <strong>Your Authtoken</strong>，点 <code>Copy</code> 复制密钥，贴到星屿「ngrok Authtoken」框。</div>
+          <div><strong>第 3 步：</strong>打开左侧 <strong>Domains</strong> → 点 <strong>Create Domain / + New Domain</strong>，免费领取 1 个永久固定域名（形如 <code>xxx.ngrok-free.app</code>），贴到星屿「ngrok 静态域名」框。</div>
+          <div><strong>第 4 步：</strong>返回上一页点 <strong>「保存并开启」</strong>，以后每次开启网址永远固定不变。</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px">
+            <button type="button" class="mini-btn ghost" data-guide-url="https://dashboard.ngrok.com/signup">1. 注册/登录 ngrok ↗</button>
+            <button type="button" class="mini-btn ghost" data-guide-url="https://dashboard.ngrok.com/get-started/your-authtoken">2. 复制 Authtoken ↗</button>
+            <button type="button" class="mini-btn ghost" data-guide-url="https://dashboard.ngrok.com/domains">3. 领取免费域名 ↗</button>
           </div>
         </div>
-        <div class="muted-text" style="font-size:11.5px;line-height:1.55;margin-top:10px;padding-top:8px;border-top:1px solid var(--border-hairline)">
-          <strong>推荐 2 · Serveo 免费固定子域名（免下载软件 · 绑免费公钥解除 10 分钟限制）</strong>：<br/>
-          点复制本机公钥到 <code>console.serveo.net</code> 粘一次，填好前缀保存即可 24 小时不断且重连网址不变：
+
+        <div class="auth-panel" style="display:flex;flex-direction:column;gap:7px">
+          <div style="font-weight:700;font-size:13.5px">方案 2 · Serveo 免费固定子域名（免下载软件 · 30 秒搞定）</div>
+          <div><strong>第 1 步：</strong>点击下方 <strong>「🔑 一键前往 Serveo 绑定本机密钥」</strong>（星屿已自动带上本机密钥指纹，无需手动复制代码），用 Google 或 GitHub 登录确认即可（每台电脑只需绑一次）。</div>
+          <div><strong>第 2 步：</strong>返回上一页，起一个<strong>不容易重名</strong>的英文前缀（避免 <code>test</code>、<code>myaether</code> 等常见词，建议加上数字，如 <code>你的昵称-aether88</code>）。</div>
+          <div><strong>第 3 步：</strong>点 <strong>「保存并启用」</strong>，上方链接与二维码会立即切换为 <code>https://你的前缀.serveo.net/p/...</code> 并长期固定。</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px">
+            <button type="button" class="mini-btn" data-guide-url="${escapeHtml(regUrl)}">🔑 一键前往 Serveo 绑定本机密钥 ↗</button>
+            ${tunnel.ssh_public_key ? `<button type="button" id="btn-guide-copy-pub" class="mini-btn ghost">复制完整公钥（备用）</button>` : ""}
+          </div>
+        </div>
+
+        <div class="auth-panel" style="display:flex;flex-direction:column;gap:5px">
+          <div style="font-weight:700;font-size:13.5px">方案 3 · 异地组网（Tailscale）或 Cloudflare 固定隧道</div>
+          <div class="muted-text" style="font-size:12px">
+            • <strong>Tailscale</strong>：电脑与手机各安装 Tailscale 并登录同一账号，切到「🔗 组网 / 自定义」点一下自动识别的 <code>100.x.y.z</code> 即可，延迟最低、永久固定。<br/>
+            • <strong>Cloudflare Tunnel</strong>：自有域名用户可在 Zero Trust 创建 Tunnel，将 Token 与域名填到「🔗 组网 / 自定义」下方折叠栏。
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px">
+            <button type="button" class="mini-btn ghost" data-guide-url="https://tailscale.com/download">下载 Tailscale ↗</button>
+            <button type="button" class="mini-btn ghost" data-guide-url="https://one.dash.cloudflare.com/">Cloudflare 控制台 ↗</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer" style="justify-content:flex-start">
+        <button type="button" id="btn-guide-back" class="mini-btn">← 返回远程与手机连入</button>
+      </div>
+    `);
+    document.querySelectorAll("[data-guide-url]").forEach((b) => {
+      b.addEventListener("click", () => openOfficialLink(b.dataset.guideUrl));
+    });
+    $("btn-guide-copy-pub")?.addEventListener("click", async () => {
+      await copyTextToClipboard(tunnel.ssh_public_key || "");
+      showToast("已复制本机 SSH 公钥");
+    });
+    $("btn-guide-back")?.addEventListener("click", () => openRemoteAccessModal(true));
+  };
+
+  const fixed24hBlock = !isRemoteWebClient()
+    ? `
+      <details id="fixed-24h-details" style="width:100%;margin-top:4px;border:1px solid var(--border-hairline);border-radius:10px;padding:8px 10px;background:var(--bg-surface)">
+        <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--text-primary);display:flex;align-items:center;justify-content:space-between;gap:6px">
+          <span>⚡ 固定公网网址设置（ngrok / Serveo）${tunnel.ngrok_configured ? ` · 已配 ngrok` : (tunnel.serveo_subdomain ? ` · 已设 ${escapeHtml(tunnel.serveo_subdomain)}.serveo.net` : "")}</span>
+        </summary>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:8px">
+          <strong style="font-size:12px">1. ngrok 固定静态域名（最快）</strong>
+          <button type="button" class="mini-btn ghost btn-open-tunnel-guide" style="padding:2px 8px;font-size:11.2px">📖 详细配置教程</button>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px">
+          <input id="remote-ngrok-domain" class="auth-input" placeholder="ngrok 静态域名（如 xxx-xxx.ngrok-free.app，可选）" value="${escapeHtml(tunnel.ngrok_domain || "")}" />
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <input id="remote-ngrok-token" class="auth-input" type="password" style="flex:1;min-width:160px" placeholder="${tunnel.ngrok_configured ? "已保存 Authtoken（留空不变，或粘贴新密钥覆盖）" : "粘贴 ngrok Authtoken（点上方教程查看复制位置）"}" />
+            ${tunnel.ngrok_configured ? `<button type="button" id="btn-clear-ngrok" class="mini-btn ghost">清除</button>` : ""}
+            <button type="button" id="btn-save-ngrok" class="mini-btn">保存并开启</button>
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:10px;padding-top:8px;border-top:1px solid var(--border-hairline)">
+          <strong style="font-size:12px">2. Serveo 免费固定子域名</strong>
+          <button type="button" id="btn-serveo-bind-key" class="mini-btn ghost" style="padding:2px 8px;font-size:11.2px">🔑 一键绑定本机密钥</button>
         </div>
         <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">
-          <input id="remote-serveo-sub" class="auth-input" style="flex:1;min-width:140px" placeholder="专属子域名前缀（如 myaether）" value="${escapeHtml(tunnel.serveo_subdomain || "")}" />
-          <button type="button" id="btn-copy-ssh-pub" class="mini-btn ghost" ${tunnel.ssh_public_key ? "" : "disabled"}>📋 复制公钥</button>
-          <button type="button" id="btn-save-serveo-sub" class="mini-btn">保存子域名</button>
+          <input id="remote-serveo-sub" class="auth-input" style="flex:1;min-width:140px" placeholder="专属前缀（避开常见词，如 nick-aether88）" value="${escapeHtml(tunnel.serveo_subdomain || "")}" />
+          ${tunnel.serveo_subdomain ? `<button type="button" id="btn-clear-serveo-sub" class="mini-btn ghost">清除</button>` : ""}
+          <button type="button" id="btn-save-serveo-sub" class="mini-btn">保存并启用</button>
         </div>
       </details>`
     : "";
 
+  const lanOn = Boolean(st.lan_enabled);
+  const customOn = Boolean(st.custom_enabled && st.custom_pair_url);
+  const pubOn = Boolean(tunnel.running && tunnel.pair_url);
+
+  const renderTunnelProviderSelect = (activeVal, idName = "remote-tunnel-provider") => {
+    const val = (activeVal === "ngrok" || activeVal === "serveo" || activeVal === "cloudflare_token")
+      ? activeVal
+      : (tunnel.ngrok_configured ? "ngrok" : "serveo");
+    return `
+      <select id="${idName}" class="ghost-select" style="font-size:12px">
+        <option value="serveo" ${val === "serveo" ? "selected" : ""}>默认免配置（Serveo · 即开即用）</option>
+        <option value="ngrok" ${val === "ngrok" ? "selected" : ""}>ngrok 固定静态域名${tunnel.ngrok_configured ? "（已配置 · 24h 固定）" : "（需填 Token）"}</option>
+        ${tunnel.cf_tunnel_configured ? `<option value="cloudflare_token" ${val === "cloudflare_token" ? "selected" : ""}>Cloudflare 固定隧道</option>` : ""}
+      </select>`;
+  };
+
   let tabContent = "";
-  if (st.enabled) {
-    if (tab === "lan") {
+  if (tab === "lan") {
+    if (lanOn) {
       tabContent = `
         <div class="remote-qr-box">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:center">
+            <span class="dot-pill ok">🏠 局域网直连运行中 · 端口 ${st.port}</span>
+            ${!st.headless ? `<button type="button" id="btn-lan-stop" class="mini-btn ghost" style="color:var(--err-dot)">关闭局域网直连</button>` : ""}
+          </div>
           <div class="remote-qr-svg">${st.qr_svg || ""}</div>
-          <div class="muted-text" style="text-align:center;line-height:1.55">
-            <strong>同 Wi-Fi 局域网零延迟直连</strong>：手机扫码即可打开或一键安装「星屿」独立 App；<br/>
-            其他电脑只需将下方配对链接粘贴到<strong>浏览器地址栏（Edge / Chrome / Safari）</strong>即可免安装直接操控本机！
+          <div class="muted-text" style="text-align:center;line-height:1.5;font-size:12px">
+            同 Wi-Fi 下手机扫码即连，其他电脑浏览器粘贴下方链接即可直接操控本机。
           </div>
           <div class="remote-url-box">
             <input id="remote-pair-url" class="auth-input" type="text" readonly value="${escapeHtml(st.pair_url || "")}" />
@@ -7799,140 +7889,176 @@ async function openRemoteAccessModal(silentRefresh = false) {
           </div>
           ${renderPairedDevicesBlock()}
         </div>`;
-    } else if (tab === "public") {
-      if (tunnel.running && tunnel.pair_url) {
-        const provBadge = tunnel.provider_label ? `（${escapeHtml(tunnel.provider_label)}）` : "";
-        tabContent = `
-          <div class="remote-qr-box">
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:center">
-              <span class="dot-pill ok">🌍 公网 HTTPS 隧道运行中${provBadge}</span>
-              <button type="button" id="btn-tunnel-stop" class="mini-btn ghost" style="color:var(--err-dot)">关闭公网穿透</button>
-            </div>
-            <div class="remote-qr-svg">${tunnel.qr_svg || ""}</div>
-            <div class="muted-text" style="text-align:center;line-height:1.55">
-              出门用手机 <strong>4G / 5G 流量或任意 Wi-Fi</strong> 优先在「星屿」App 内点 <strong>📷 扫码直连</strong>（已在出码前完成域名预热，首次扫码即连！）。<br/>
-              ${tunnel.is_fixed_24h
-                ? `<span style="color:var(--ok-dot,#1d9a64);font-weight:600">✅ 当前为 24 小时永久固定网址模式，长时间运行不主动换址！</span>`
-                : `<span style="font-size:11.5px;opacity:.9">💡 如需 <strong>24 小时永不断线且网址始终固定不变</strong>，强烈推荐展开下方一键配置 <strong>ngrok 免费永久静态域名（186ms）</strong> 或 Serveo 固定子域名 / Cloudflare 固定隧道。</span>`}
-            </div>
-            <div class="remote-url-box">
-              <input id="remote-pub-pair-url" class="auth-input" type="text" readonly value="${escapeHtml(tunnel.pair_url || "")}" />
-              <button type="button" id="btn-remote-copy-pub" class="mini-btn">复制公网链接</button>
-            </div>
-            ${renderPairedDevicesBlock()}
-            ${fixed24hBlock}
-          </div>`;
-      } else if (tunnel.state === "downloading" || tunnel.state === "starting") {
-        const dl = tunnel.download || {};
-        const pct = Number(dl.percent || 0);
-        const speedTxt = fmtSpeed(dl.speed_bps);
-        const detail = tunnel.state === "downloading"
-          ? `${escapeHtml(dl.stage || "正在下载安全穿透组件…")} · ${fmtMb(dl.downloaded)}${dl.total > 0 ? ` / ${fmtMb(dl.total)} (${pct}%)` : ""}${speedTxt ? ` · ${speedTxt}` : ""}`
-          : escapeHtml(dl.stage || "正在打通加密 HTTPS 公网隧道（约 3~6 秒）…");
-        tabContent = `
-          <div class="auth-panel" style="display:flex;flex-direction:column;gap:10px;padding:16px">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-              <strong><span class="spin-dot"></span> ${tunnel.state === "downloading" ? "首次下载备用穿透组件中…" : "正在打通公网 HTTPS 隧道…"}</strong>
-              <button type="button" id="btn-tunnel-cancel" class="mini-btn ghost">取消</button>
-            </div>
-            <div class="muted-text" style="font-size:12px">${detail}</div>
-            ${tunnel.state === "downloading" && dl.total > 0 ? `<div class="cli-progress-track"><div class="cli-progress-fill" style="width:${pct}%"></div></div>` : ""}
-          </div>`;
-      } else {
-        const selProv = state.remoteTunnelProvider || tunnel.preferred_provider || "auto";
-        tabContent = `
-          <div class="auth-panel" style="display:flex;flex-direction:column;gap:10px;line-height:1.6">
-            <div>
-              <strong>🌍 一键公网随身穿透（免注册免费 HTTPS · 45s 主动保活 · 自动自愈）</strong><br/>
-              <span class="muted-text">
-                无需注册账号、无需买服务器！优先使用免下载直连的 <strong>Serveo（国内 4G/5G 约 3 秒出码）</strong>，内置 45 秒 HTTP 端到端保活心跳与僵尸通道自愈重连。<br/>
-                若需 <strong>24 小时永不改址 + 永不掉线</strong>，推荐在下方绑定免费 Serveo 固定子域名，或在「🔗 组网 / 自定义」接入 Tailscale / Cloudflare 永久固定隧道。
-              </span>
-            </div>
-            ${tunnel.error ? `<div style="color:var(--err-dot);font-size:12px;padding:8px 10px;border-radius:8px;background:rgba(214,76,76,0.10)">⚠️ ${escapeHtml(tunnel.error)}</div>` : ""}
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-              <div style="display:flex;align-items:center;gap:6px">
-                <span class="muted-text" style="font-size:12px">穿透线路</span>
-                <select id="remote-tunnel-provider" class="ghost-select" style="font-size:12px">
-                  <option value="auto" ${selProv === "auto" ? "selected" : ""}>智能自动（优先已配 24h 固定隧道 / localhost.run）</option>
-                  ${tunnel.ngrok_configured ? `<option value="ngrok" ${selProv === "ngrok" ? "selected" : ""}>ngrok 24h 免费永久静态域名（186ms 推荐）</option>` : ""}
-                  ${tunnel.cf_tunnel_configured ? `<option value="cloudflare_token" ${selProv === "cloudflare_token" ? "selected" : ""}>Cloudflare 永久固定隧道（24h 零掉线）</option>` : ""}
-                  <option value="localhost_run" ${selProv === "localhost_run" ? "selected" : ""}>localhost.run（免注册 · 无 10 分钟限制 · 无拦截页）</option>
-                  <option value="serveo" ${selProv === "serveo" ? "selected" : ""}>Serveo（匿名限 10 分钟 · 绑公钥后 24h 固定）</option>
-                  <option value="cloudflare" ${selProv === "cloudflare" ? "selected" : ""}>Cloudflare Quick Tunnel</option>
-                </select>
-              </div>
-              <button type="button" id="btn-tunnel-start" class="mini-btn">🌍 一键开启公网随身穿透</button>
-            </div>
-            ${fixed24hBlock}
-          </div>`;
-      }
     } else {
-      const meshChips = (st.mesh_ips || []).map((ip) =>
-        `<button type="button" class="mini-btn ghost" data-fill-mesh="http://${escapeHtml(ip)}:${st.port}">填入组网 IP (${escapeHtml(ip)})</button>`
-      ).join("");
-      const cfFixedBlock = !isRemoteWebClient()
-        ? `
-          <details style="border-top:1px solid var(--border-hairline);padding-top:8px;margin-top:4px">
-            <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--text-primary)">☁️ Cloudflare 永久固定隧道 Token（24 小时不掉线 · 免 429 · 零风控）${tunnel.cf_tunnel_configured ? ` <span class="dot-pill ok" style="margin-left:4px">已配置</span>` : ""}</summary>
-            <div class="muted-text" style="font-size:11.5px;line-height:1.55;margin-top:6px">
-              在 Cloudflare Zero Trust（免费计划）创建一个 Tunnel 指向 <code>http://127.0.0.1:${st.port}</code>，填入绑定域名与 Token 后即可 <strong>24/7 永不掉线且网址永久固定</strong>：
-            </div>
-            <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px">
-              <input id="remote-cf-url" class="auth-input" placeholder="绑定的固定 HTTPS 域名（如 https://aether.yourdomain.com）" value="${escapeHtml(tunnel.cf_fixed_url || "")}" />
-              <input id="remote-cf-token" class="auth-input" type="password" placeholder="${tunnel.cf_tunnel_configured ? "已保存 Token（留空保持不变，或粘贴新 Token 覆盖）" : "粘贴 Cloudflare Tunnel Token（eyJ...）"}" />
-              <div style="display:flex;gap:6px;justify-content:flex-end">
-                ${tunnel.cf_tunnel_configured ? `<button type="button" id="btn-cf-token-clear" class="mini-btn ghost">清除</button>` : ""}
-                <button type="button" id="btn-cf-token-save" class="mini-btn">保存并开启 24h 隧道</button>
-              </div>
-            </div>
-          </details>`
-        : "";
       tabContent = `
-        <div class="auth-panel" style="display:flex;flex-direction:column;gap:10px">
-          <div class="muted-text" style="line-height:1.55">
-            <strong>最稳推荐 · 24 小时永不掉线 + 网址永不变 + 零风险弹窗：</strong><br/>
-            • <strong>Tailscale / ZeroTier 免费私密组网</strong>：电脑和手机各装一个并登同一账号后，下方会自动识别 <code>100.x.y.z</code> 专属固定 IP，点一下即可生码（完全不经公共中转，延迟 ~30ms、24 小时不断连）；<br/>
-            • <strong>自有域名 / VPS 反向代理 / Cloudflare 固定隧道</strong>：填入固定公网地址即可生成永久有效的配对二维码：
+        <div class="auth-panel" style="display:flex;flex-direction:column;gap:10px;line-height:1.55">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <strong>🏠 局域网零延迟直连</strong>
+            <button type="button" id="btn-lan-start" class="mini-btn">🏠 开启局域网直连</button>
           </div>
-          ${meshChips ? `<div style="display:flex;gap:6px;flex-wrap:wrap">${meshChips}</div>` : ""}
-          <div style="display:flex;gap:6px">
-            <input id="remote-custom-url" class="auth-input" placeholder="如 http://100.x.y.z:${st.port} 或 https://aether.yourdomain.com" value="${escapeHtml(st.custom_public_url || "")}" />
-            <button type="button" id="btn-custom-url-save" class="mini-btn" style="flex-shrink:0">保存生码</button>
-            ${st.custom_public_url ? `<button type="button" id="btn-custom-url-clear" class="mini-btn ghost" style="flex-shrink:0">清除</button>` : ""}
+          <div class="muted-text" style="font-size:12px">
+            开启后生成本机局域网配对二维码与链接，同 Wi-Fi 下的手机 App 或其他电脑浏览器均可极速直连（与公网穿透、异地组网互不冲突）。
           </div>
-          ${cfFixedBlock}
-          ${st.custom_pair_url ? `
-            <div class="remote-qr-box" style="margin-top:4px">
-              <div class="remote-qr-svg">${st.custom_qr_svg || ""}</div>
-              <div class="remote-url-box">
-                <input id="remote-custom-pair-url" class="auth-input" type="text" readonly value="${escapeHtml(st.custom_pair_url)}" />
-                <button type="button" id="btn-remote-copy-custom" class="mini-btn ghost">复制链接</button>
-              </div>
-              ${renderPairedDevicesBlock()}
-            </div>` : renderPairedDevicesBlock()}
         </div>`;
     }
+  } else if (tab === "public") {
+    if (pubOn) {
+      const shortProvMap = {
+        serveo: "Serveo",
+        ngrok: "ngrok",
+        cloudflare_token: "Cloudflare 固定",
+      };
+      const shortProv = shortProvMap[tunnel.provider] || tunnel.provider || "";
+      const serveoBanner = !isRemoteWebClient() && tunnel.serveo_subdomain_status === "needs_key_register"
+        ? `<div style="width:100%;padding:8px 10px;border-radius:9px;background:rgba(217,119,6,0.10);border:1px solid rgba(217,119,6,0.28);font-size:12px;line-height:1.5;display:flex;flex-direction:column;gap:6px">
+             <div>⚠️ 本机密钥尚未在 Serveo 绑定，当前暂用临时地址。点下方按钮登录绑定一次后即可启用 <code>${escapeHtml(tunnel.serveo_subdomain)}.serveo.net</code>：</div>
+             <div style="display:flex;gap:6px;flex-wrap:wrap">
+               <button type="button" id="btn-banner-bind-serveo" class="mini-btn">🔑 一键前往绑定</button>
+               <button type="button" id="btn-banner-retry-serveo" class="mini-btn ghost">已绑定，立即生效</button>
+             </div>
+           </div>`
+        : (!isRemoteWebClient() && tunnel.serveo_subdomain_status === "taken"
+          ? `<div style="width:100%;padding:8px 10px;border-radius:9px;background:rgba(217,119,6,0.10);border:1px solid rgba(217,119,6,0.28);font-size:12px;line-height:1.5">
+               ⚠️ 子域名 <code>${escapeHtml(tunnel.serveo_subdomain)}.serveo.net</code> 已被他人占用，当前暂用临时地址。请在下方「固定公网网址设置」换一个更独特的前缀后点「保存并启用」。
+             </div>`
+          : "");
+      tabContent = `
+        <div class="remote-qr-box">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:center">
+            <span class="dot-pill ok">🌍 公网穿透运行中${shortProv ? ` · ${escapeHtml(shortProv)}` : ""}</span>
+            <button type="button" id="btn-tunnel-refresh" class="mini-btn ghost" title="重新连接并更换新的公网链接与二维码">🔄 更换公网链接</button>
+            <button type="button" id="btn-tunnel-stop" class="mini-btn ghost" style="color:var(--err-dot)">关闭公网穿透</button>
+          </div>
+          ${!isRemoteWebClient() ? `
+            <div style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:6px 10px;border-radius:9px;background:var(--bg-surface);border:1px solid var(--border-hairline)">
+              <div style="display:flex;align-items:center;gap:6px">
+                <span class="muted-text" style="font-size:12px">切换线路</span>
+                ${renderTunnelProviderSelect(tunnel.provider, "remote-tunnel-live-provider")}
+              </div>
+              <button type="button" class="mini-btn ghost btn-open-tunnel-guide" style="font-size:11.5px">📖 详细配置教程</button>
+            </div>` : ""}
+          ${serveoBanner}
+          <div class="remote-qr-svg">${tunnel.qr_svg || ""}</div>
+          <div class="muted-text" style="text-align:center;line-height:1.5;font-size:12px">
+            手机 4G/5G 优先在「星屿」App 内扫码直连，其他电脑浏览器粘贴下方链接即可。
+            ${tunnel.is_fixed_24h ? `<br/><span style="color:var(--ok-dot,#1d9a64);font-weight:600">✅ 当前已启用固定公网网址</span>` : ""}
+          </div>
+          <div class="remote-url-box">
+            <input id="remote-pub-pair-url" class="auth-input" type="text" readonly value="${escapeHtml(tunnel.pair_url || "")}" />
+            <button type="button" id="btn-remote-copy-pub" class="mini-btn">复制公网链接</button>
+          </div>
+          ${renderPairedDevicesBlock()}
+          ${fixed24hBlock}
+        </div>`;
+    } else if (tunnel.state === "downloading" || tunnel.state === "starting") {
+      const dl = tunnel.download || {};
+      const pct = Number(dl.percent || 0);
+      const speedTxt = fmtSpeed(dl.speed_bps);
+      const detail = tunnel.state === "downloading"
+        ? `${escapeHtml(dl.stage || "正在下载穿透组件…")} · ${fmtMb(dl.downloaded)}${dl.total > 0 ? ` / ${fmtMb(dl.total)} (${pct}%)` : ""}${speedTxt ? ` · ${speedTxt}` : ""}`
+        : escapeHtml(dl.stage || "正在建立公网连接…");
+      tabContent = `
+        <div class="auth-panel" style="display:flex;flex-direction:column;gap:10px;padding:16px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <strong><span class="spin-dot"></span> ${tunnel.state === "downloading" ? "正在准备组件…" : "正在开启公网穿透…"}</strong>
+            <button type="button" id="btn-tunnel-cancel" class="mini-btn ghost">取消</button>
+          </div>
+          <div class="muted-text" style="font-size:12px">${detail}</div>
+          ${tunnel.state === "downloading" && dl.total > 0 ? `<div class="cli-progress-track"><div class="cli-progress-fill" style="width:${pct}%"></div></div>` : ""}
+        </div>`;
+    } else {
+      const selProv = state.remoteTunnelProvider || (tunnel.ngrok_configured ? "ngrok" : "serveo");
+      const showClearNgrokInErr = Boolean(tunnel.error && tunnel.ngrok_configured && /ngrok/i.test(tunnel.error));
+      tabContent = `
+        <div class="auth-panel" style="display:flex;flex-direction:column;gap:10px;line-height:1.55">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <strong>🌍 公网穿透（4G / 5G / 外地浏览器）</strong>
+            ${!isRemoteWebClient() ? `<button type="button" class="mini-btn ghost btn-open-tunnel-guide">📖 详细配置教程</button>` : ""}
+          </div>
+          <div class="muted-text" style="font-size:12px">
+            先选好穿透线路再点开启，开启后才生成公网二维码与链接；运行中也可随时切换线路或更换链接。
+          </div>
+          ${tunnel.error ? `
+            <div style="color:var(--err-dot);font-size:12px;padding:8px 10px;border-radius:8px;background:rgba(214,76,76,0.10);display:flex;flex-direction:column;gap:6px">
+              <div>⚠️ ${escapeHtml(tunnel.error)}</div>
+              ${showClearNgrokInErr ? `<div><button type="button" id="btn-err-clear-ngrok" class="mini-btn ghost" style="font-size:11.5px">清除当前 ngrok 配置</button></div>` : ""}
+            </div>` : ""}
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <div style="display:flex;align-items:center;gap:6px">
+              <span class="muted-text" style="font-size:12px">穿透线路</span>
+              ${renderTunnelProviderSelect(selProv, "remote-tunnel-provider")}
+            </div>
+            <button type="button" id="btn-tunnel-start" class="mini-btn">🌍 开启公网穿透</button>
+          </div>
+          ${fixed24hBlock}
+        </div>`;
+    }
+  } else {
+    const meshChips = (st.mesh_ips || []).map((ip) =>
+      `<button type="button" class="mini-btn ghost" data-fill-mesh="http://${escapeHtml(ip)}:${st.port}">填入组网 IP (${escapeHtml(ip)})</button>`
+    ).join("");
+    const cfFixedBlock = !isRemoteWebClient()
+      ? `
+        <details style="border-top:1px solid var(--border-hairline);padding-top:8px;margin-top:4px">
+          <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--text-primary)">☁️ Cloudflare 永久固定隧道 Token（自有域名 24h 极速固定）${tunnel.cf_tunnel_configured ? ` <span class="dot-pill ok" style="margin-left:4px">已配置</span>` : ""}</summary>
+          <div class="muted-text" style="font-size:11.5px;line-height:1.55;margin-top:6px">
+            在 Cloudflare Zero Trust 创建 Tunnel 指向 <code>http://127.0.0.1:${st.port}</code>，填入绑定域名与 Token 后即可 24 小时固定在线（带账号鉴权、无限流）：
+          </div>
+          <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px">
+            <input id="remote-cf-url" class="auth-input" placeholder="绑定的固定 HTTPS 域名（如 https://aether.yourdomain.com）" value="${escapeHtml(tunnel.cf_fixed_url || "")}" />
+            <input id="remote-cf-token" class="auth-input" type="password" placeholder="${tunnel.cf_tunnel_configured ? "已保存 Token（留空不变，或粘贴新 Token 覆盖）" : "粘贴 Cloudflare Tunnel Token（eyJ...）"}" />
+            <div style="display:flex;gap:6px;justify-content:flex-end">
+              ${tunnel.cf_tunnel_configured ? `<button type="button" id="btn-cf-token-clear" class="mini-btn ghost">清除</button>` : ""}
+              <button type="button" id="btn-cf-token-save" class="mini-btn">保存并开启隧道</button>
+            </div>
+          </div>
+        </details>`
+      : "";
+    tabContent = `
+      <div class="auth-panel" style="display:flex;flex-direction:column;gap:10px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <strong>🔗 异地组网 / 自定义地址</strong>
+            ${customOn ? `<span class="dot-pill ok">运行中</span>` : ""}
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            ${!isRemoteWebClient() ? `<button type="button" class="mini-btn ghost btn-open-tunnel-guide" style="font-size:11.5px">📖 教程</button>` : ""}
+            ${customOn
+              ? `<button type="button" id="btn-custom-stop" class="mini-btn ghost" style="color:var(--err-dot)">关闭组网访问</button>`
+              : `<button type="button" id="btn-custom-start" class="mini-btn">🔗 开启组网访问</button>`}
+          </div>
+        </div>
+        <div class="muted-text" style="font-size:12px;line-height:1.55">
+          支持 Tailscale / ZeroTier 专属组网 IP（如 <code>100.x.y.z</code>）或自有域名反向代理，开启后生成固定二维码（与局域网、公网穿透互不冲突）。
+        </div>
+        ${meshChips ? `<div style="display:flex;gap:6px;flex-wrap:wrap">${meshChips}</div>` : ""}
+        <div style="display:flex;gap:6px">
+          <input id="remote-custom-url" class="auth-input" placeholder="如 http://100.x.y.z:${st.port} 或 https://aether.yourdomain.com" value="${escapeHtml(st.custom_public_url || "")}" />
+          ${customOn ? `<button type="button" id="btn-custom-url-save" class="mini-btn ghost" style="flex-shrink:0">更新地址</button>` : ""}
+          ${st.custom_public_url ? `<button type="button" id="btn-custom-url-clear" class="mini-btn ghost" style="flex-shrink:0">清除</button>` : ""}
+        </div>
+        ${customOn ? `
+          <div class="remote-qr-box" style="margin-top:4px">
+            <div class="remote-qr-svg">${st.custom_qr_svg || ""}</div>
+            <div class="remote-url-box">
+              <input id="remote-custom-pair-url" class="auth-input" type="text" readonly value="${escapeHtml(st.custom_pair_url)}" />
+              <button type="button" id="btn-remote-copy-custom" class="mini-btn ghost">复制链接</button>
+            </div>
+            ${renderPairedDevicesBlock()}
+          </div>` : ""}
+        ${cfFixedBlock}
+      </div>`;
   }
 
-  const qrBlock = st.enabled
-    ? `
-      <div class="remote-tab-bar">
-        <button type="button" class="remote-tab-btn ${tab === "lan" ? "active" : ""}" data-remote-tab="lan">🏠 局域网直连</button>
-        <button type="button" class="remote-tab-btn ${tab === "public" ? "active" : ""}" data-remote-tab="public">🌍 公网穿透 (4G/5G)${tunnel.running ? " ●" : ""}</button>
-        <button type="button" class="remote-tab-btn ${tab === "custom" ? "active" : ""}" data-remote-tab="custom">🔗 组网 / 自定义</button>
-      </div>
-      ${tabContent}`
-    : `
-      <div class="auth-panel" style="gap:6px;line-height:1.6">
-        <div style="font-weight:600;font-size:13.5px">本地优先 · 零云端泄露风险 · 局域网与 4G/5G 公网任选</div>
-        <div>开启后，本机将按需启动安全接入端口并生成加密配对二维码与链接：</div>
-        <div>• <strong>手机 / 平板</strong>：在「星屿」App 内直接点 <strong>📷 扫码直连</strong>（未装 App 时用浏览器扫码按提示下载安装），支持同 Wi-Fi 极速连接与 <strong>4G / 5G 公网随身穿透</strong>；</div>
-        <div>• <strong>其他电脑</strong>：无需安装软件，直接在 Chrome / Edge / Safari 浏览器粘贴配对链接即可操控本机！</div>
-        <div class="muted-text" style="font-size:12px">关闭时本机不开放任何网络端口；若需 24 小时云服务器运行，可执行 <code>Aether --serve</code> 无头模式。</div>
-      </div>`;
+  const qrBlock = `
+    <div class="remote-tab-bar">
+      <button type="button" class="remote-tab-btn ${tab === "lan" ? "active" : ""}" data-remote-tab="lan">🏠 局域网直连${lanOn ? " ●" : ""}</button>
+      <button type="button" class="remote-tab-btn ${tab === "public" ? "active" : ""}" data-remote-tab="public">🌍 公网穿透 (4G/5G)${pubOn ? " ●" : ""}</button>
+      <button type="button" class="remote-tab-btn ${tab === "custom" ? "active" : ""}" data-remote-tab="custom">🔗 组网 / 自定义${customOn ? " ●" : ""}</button>
+    </div>
+    ${tabContent}`;
 
-  const fsScopeBlock = st.enabled && !isRemoteWebClient()
+  const fsScopeBlock = !isRemoteWebClient()
     ? `
       <div class="auth-panel" style="margin-top:10px;gap:10px">
         <div style="display:flex;align-items:center;gap:6px">
@@ -7966,8 +8092,7 @@ async function openRemoteAccessModal(silentRefresh = false) {
         ${st.enabled ? `<button type="button" id="btn-remote-rotate" class="mini-btn ghost">重置配对码</button>` : ""}
       </div>
       <div style="display:flex;gap:6px;flex-wrap:wrap">
-        ${!st.enabled && !st.headless ? `<button type="button" id="btn-remote-toggle" class="mini-btn ghost">仅开局域网</button><button type="button" id="btn-remote-enable-public" class="mini-btn">🌍 开启并打通公网 (4G/5G)</button>` : ""}
-        ${st.enabled && !st.headless ? `<button type="button" id="btn-remote-toggle" class="mini-btn danger">关闭远程接入</button>` : ""}
+        ${st.enabled && !st.headless ? `<button type="button" id="btn-remote-toggle" class="mini-btn danger">全部关闭</button>` : ""}
         ${st.headless ? `<span class="dot-pill ok">无头服务运行中</span>` : ""}
       </div>
     </div>
@@ -7980,10 +8105,6 @@ async function openRemoteAccessModal(silentRefresh = false) {
     });
   });
 
-  $("remote-tunnel-provider")?.addEventListener("change", (e) => {
-    state.remoteTunnelProvider = e.target.value || "auto";
-  });
-
   const cleanErrText = (err) => {
     const raw = String(err?.message || err || "未知错误");
     try {
@@ -7993,19 +8114,31 @@ async function openRemoteAccessModal(silentRefresh = false) {
     return raw;
   };
 
-  const startPublicTunnel = async (triggerBtn) => {
+  const revealNgrokConfigInput = () => {
+    const det = $("fixed-24h-details");
+    if (det) det.open = true;
+    const inp = $("remote-ngrok-token");
+    if (inp) setTimeout(() => inp.focus(), 60);
+    showToast("请先在下方填写 ngrok Authtoken 并点「保存并开启」（可点「📖 详细配置教程」查看步骤）", 4800);
+  };
+
+  const startPublicTunnel = async (triggerBtn, opts = {}) => {
     state.remoteTab = "public";
-    const provider = $("remote-tunnel-provider")?.value || state.remoteTunnelProvider || "auto";
+    const provider = opts.provider || $("remote-tunnel-provider")?.value || state.remoteTunnelProvider || "serveo";
+    if (provider === "ngrok" && !tunnel.ngrok_configured) {
+      revealNgrokConfigInput();
+      return;
+    }
     state.remoteTunnelProvider = provider;
-    const restore = triggerBtn ? setBtnLoading(triggerBtn, "正在打通公网隧道…") : () => {};
+    const restore = triggerBtn ? setBtnLoading(triggerBtn, opts.forceRestart ? "正在更换链接…" : "正在开启…") : () => {};
     try {
       state.remoteStatus = await api("/api/remote/tunnel/toggle", {
         method: "POST",
-        body: JSON.stringify({ enabled: true, provider }),
+        body: JSON.stringify({ enabled: true, provider, force_restart: Boolean(opts.forceRestart) }),
       });
       renderRemoteButton();
       openRemoteAccessModal(true);
-      showToast("🌍 公网 HTTPS 隧道已打通！手机 5G 和外地电脑浏览器现在都能直接访问");
+      showToast(opts.forceRestart ? "🔄 已更新公网穿透链接与二维码" : "🌍 公网穿透已开启！");
     } catch (err) {
       await loadRemoteStatus();
       openRemoteAccessModal(true);
@@ -8015,8 +8148,29 @@ async function openRemoteAccessModal(silentRefresh = false) {
     }
   };
 
-  $("btn-remote-enable-public")?.addEventListener("click", (e) => startPublicTunnel(e.currentTarget));
+  $("remote-tunnel-provider")?.addEventListener("change", (e) => {
+    const val = e.target.value || "serveo";
+    state.remoteTunnelProvider = val;
+    if (val === "ngrok" && !tunnel.ngrok_configured) {
+      revealNgrokConfigInput();
+    }
+  });
+
+  $("remote-tunnel-live-provider")?.addEventListener("change", (e) => {
+    const val = e.target.value || "serveo";
+    if (val === "ngrok" && !tunnel.ngrok_configured) {
+      e.target.value = tunnel.provider || "serveo";
+      revealNgrokConfigInput();
+      return;
+    }
+    if (val === tunnel.provider) return;
+    startPublicTunnel(null, { provider: val, forceRestart: true });
+  });
+
   $("btn-tunnel-start")?.addEventListener("click", (e) => startPublicTunnel(e.currentTarget));
+  $("btn-tunnel-refresh")?.addEventListener("click", (e) =>
+    startPublicTunnel(e.currentTarget, { provider: tunnel.provider || "serveo", forceRestart: true })
+  );
 
   const stopPublicTunnel = async (triggerBtn) => {
     const restore = triggerBtn ? setBtnLoading(triggerBtn, "正在关闭…") : () => {};
@@ -8027,7 +8181,7 @@ async function openRemoteAccessModal(silentRefresh = false) {
       });
       renderRemoteButton();
       openRemoteAccessModal(true);
-      showToast("已关闭公网穿透隧道");
+      showToast("已关闭公网穿透");
     } catch (err) {
       showToast(`关闭失败：${err.message || err}`, 4000);
     } finally {
@@ -8037,22 +8191,92 @@ async function openRemoteAccessModal(silentRefresh = false) {
   $("btn-tunnel-stop")?.addEventListener("click", (e) => stopPublicTunnel(e.currentTarget));
   $("btn-tunnel-cancel")?.addEventListener("click", (e) => stopPublicTunnel(e.currentTarget));
 
+  $("btn-lan-start")?.addEventListener("click", async (e) => {
+    const restore = setBtnLoading(e.currentTarget, "正在开启…");
+    try {
+      state.remoteStatus = await api("/api/remote/toggle", {
+        method: "POST",
+        body: JSON.stringify({ enabled: true, scope: "lan" }),
+      });
+      renderRemoteButton();
+      openRemoteAccessModal(true);
+      showToast("🏠 已开启局域网直连");
+    } catch (err) {
+      showToast(`开启失败：${cleanErrText(err)}`, 4200);
+    } finally {
+      restore();
+    }
+  });
+  $("btn-lan-stop")?.addEventListener("click", async (e) => {
+    const restore = setBtnLoading(e.currentTarget, "正在关闭…");
+    try {
+      state.remoteStatus = await api("/api/remote/toggle", {
+        method: "POST",
+        body: JSON.stringify({ enabled: false, scope: "lan" }),
+      });
+      renderRemoteButton();
+      openRemoteAccessModal(true);
+      showToast("已关闭局域网直连");
+    } catch (err) {
+      showToast(`关闭失败：${cleanErrText(err)}`, 4200);
+    } finally {
+      restore();
+    }
+  });
+
+  $("btn-custom-start")?.addEventListener("click", async (e) => {
+    const urlVal = ($("remote-custom-url")?.value || "").trim();
+    if (!urlVal) {
+      showToast("请先输入或点选上方组网 IP / 自定义域名后再开启", 3800);
+      $("remote-custom-url")?.focus();
+      return;
+    }
+    const restore = setBtnLoading(e.currentTarget, "正在开启…");
+    try {
+      state.remoteStatus = await api("/api/remote/toggle", {
+        method: "POST",
+        body: JSON.stringify({ enabled: true, scope: "custom", url: urlVal }),
+      });
+      renderRemoteButton();
+      openRemoteAccessModal(true);
+      showToast("🔗 已开启异地组网 / 自定义地址访问");
+    } catch (err) {
+      showToast(`开启失败：${cleanErrText(err)}`, 4200);
+    } finally {
+      restore();
+    }
+  });
+  $("btn-custom-stop")?.addEventListener("click", async (e) => {
+    const restore = setBtnLoading(e.currentTarget, "正在关闭…");
+    try {
+      state.remoteStatus = await api("/api/remote/toggle", {
+        method: "POST",
+        body: JSON.stringify({ enabled: false, scope: "custom" }),
+      });
+      renderRemoteButton();
+      openRemoteAccessModal(true);
+      showToast("已关闭组网 / 自定义访问");
+    } catch (err) {
+      showToast(`关闭失败：${cleanErrText(err)}`, 4200);
+    } finally {
+      restore();
+    }
+  });
+
   const btnToggle = $("btn-remote-toggle");
   if (btnToggle) {
     btnToggle.onclick = async () => {
-      const next = !st.enabled;
-      const restore = setBtnLoading(btnToggle, next ? "正在开启…" : "正在关闭…");
+      const restore = setBtnLoading(btnToggle, "正在关闭…");
       try {
         state.remoteStatus = await api("/api/remote/toggle", {
           method: "POST",
-          body: JSON.stringify({ enabled: next }),
+          body: JSON.stringify({ enabled: false, scope: "all" }),
         });
-        if (!next) state.remoteTab = "lan";
         renderRemoteButton();
         openRemoteAccessModal(true);
-        showToast(next ? "✅ 已开启局域网远程连入，扫码或浏览器打开链接即可操控" : "已关闭远程接入（含公网穿透）并断开所有远程会话");
+        showToast("已全部关闭局域网、公网穿透与组网接入");
       } catch (err) {
-        showToast(`切换失败：${err.message || err}`, 4200);
+        showToast(`关闭失败：${cleanErrText(err)}`, 4200);
       } finally {
         restore();
       }
@@ -8075,15 +8299,15 @@ async function openRemoteAccessModal(silentRefresh = false) {
   }
   $("btn-remote-copy")?.addEventListener("click", async () => {
     await copyTextToClipboard(st.pair_url || "");
-    showToast("已复制局域网配对链接（其他电脑浏览器粘贴即可操控）");
+    showToast("已复制局域网配对链接");
   });
   $("btn-remote-copy-pub")?.addEventListener("click", async () => {
     await copyTextToClipboard(tunnel.pair_url || "");
-    showToast("已复制公网 HTTPS 配对链接（手机 5G / 外地电脑浏览器均可直接打开）");
+    showToast("已复制公网配对链接");
   });
   $("btn-remote-copy-custom")?.addEventListener("click", async () => {
     await copyTextToClipboard(st.custom_pair_url || "");
-    showToast("已复制自定义外网配对链接");
+    showToast("已复制组网 / 自定义配对链接");
   });
   document.querySelectorAll("[data-fill-mesh]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -8093,16 +8317,16 @@ async function openRemoteAccessModal(silentRefresh = false) {
   });
   $("btn-custom-url-save")?.addEventListener("click", async (e) => {
     const inp = $("remote-custom-url");
-    const restore = setBtnLoading(e.currentTarget, "保存中…");
+    const restore = setBtnLoading(e.currentTarget, "更新中…");
     try {
       state.remoteStatus = await api("/api/remote/custom-url", {
         method: "POST",
         body: JSON.stringify({ url: inp?.value || "" }),
       });
       openRemoteAccessModal(true);
-      showToast("✅ 已更新自定义外网地址并生成配对二维码");
+      showToast("✅ 已更新自定义地址并刷新二维码");
     } catch (err) {
-      showToast(err.message || "保存失败", 4000);
+      showToast(cleanErrText(err) || "保存失败", 4000);
     } finally {
       restore();
     }
@@ -8211,14 +8435,34 @@ async function openRemoteAccessModal(silentRefresh = false) {
     }
   });
 
+  document.querySelectorAll(".btn-open-tunnel-guide").forEach((b) => {
+    b.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openTunnelGuideModal();
+    });
+  });
+
+  const clearNgrokConfig = async () => {
+    state.remoteStatus = await api("/api/remote/tunnel/config", {
+      method: "POST",
+      body: JSON.stringify({ ngrok_authtoken: "", ngrok_domain: "" }),
+    });
+    openRemoteAccessModal(true);
+    showToast("已清除 ngrok 配置");
+  };
+  $("btn-clear-ngrok")?.addEventListener("click", clearNgrokConfig);
+  $("btn-err-clear-ngrok")?.addEventListener("click", clearNgrokConfig);
+
   $("btn-save-ngrok")?.addEventListener("click", async (e) => {
     const dom = ($("remote-ngrok-domain")?.value || "").trim();
     const tok = ($("remote-ngrok-token")?.value || "").trim();
     if (!tok && !tunnel.ngrok_configured) {
-      showToast("请先粘贴免费 ngrok Authtoken");
+      showToast("请先粘贴 ngrok Authtoken（可点上方「📖 详细配置教程」查看复制位置）", 4200);
       return;
     }
-    const restore = setBtnLoading(e.currentTarget, "启动 24h 隧道中…");
+    const hadPrevNgrok = Boolean(tunnel.ngrok_configured);
+    const restore = setBtnLoading(e.currentTarget, "正在连接…");
     try {
       const body = { ngrok_domain: dom };
       if (tok) body.ngrok_authtoken = tok;
@@ -8229,46 +8473,103 @@ async function openRemoteAccessModal(silentRefresh = false) {
       state.remoteTab = "public";
       state.remoteStatus = await api("/api/remote/tunnel/toggle", {
         method: "POST",
-        body: JSON.stringify({ enabled: true, provider: "ngrok" }),
+        body: JSON.stringify({ enabled: true, provider: "ngrok", force_restart: true }),
       });
       renderRemoteButton();
       openRemoteAccessModal(true);
-      showToast("🚀 ngrok 24 小时固定公网隧道已启动，长时间运行不掉线不换址！");
+      showToast("🚀 ngrok 固定公网隧道已开启！");
     } catch (err) {
-      showToast(`启动失败：${cleanErrText(err)}`, 4800);
+      const msg = cleanErrText(err);
+      // Roll back newly-saved broken token on auth error so it never blocks auto-mode later!
+      if (tok && !hadPrevNgrok && /authtoken|无效|填错/i.test(msg)) {
+        await api("/api/remote/tunnel/config", {
+          method: "POST",
+          body: JSON.stringify({ ngrok_authtoken: "" }),
+        }).catch(() => {});
+      }
+      await loadRemoteStatus();
+      openRemoteAccessModal(true);
+      showToast(`启动失败：${msg}`, 5500);
     } finally {
       restore();
     }
   });
 
-  $("btn-clear-ngrok")?.addEventListener("click", async () => {
-    state.remoteStatus = await api("/api/remote/tunnel/config", {
-      method: "POST",
-      body: JSON.stringify({ ngrok_authtoken: "", ngrok_domain: "" }),
-    });
-    openRemoteAccessModal(true);
-    showToast("已清除 ngrok 配置");
+  const openServeoKeyBinder = () => {
+    const regUrl = tunnel.serveo_register_url || "https://console.serveo.net/ssh/keys";
+    openOfficialLink(regUrl);
+    showToast("已打开 Serveo 密钥绑定页，登录后确认一次即可回到星屿点「保存并启用」", 5000);
+  };
+  $("btn-serveo-bind-key")?.addEventListener("click", openServeoKeyBinder);
+  $("btn-banner-bind-serveo")?.addEventListener("click", openServeoKeyBinder);
+
+  $("btn-banner-retry-serveo")?.addEventListener("click", async (e) => {
+    const restore = setBtnLoading(e.currentTarget, "切换中…");
+    try {
+      state.remoteStatus = await api("/api/remote/tunnel/toggle", {
+        method: "POST",
+        body: JSON.stringify({ enabled: true, provider: "serveo", force_restart: true }),
+      });
+      renderRemoteButton();
+      openRemoteAccessModal(true);
+      const st2 = state.remoteStatus?.public_tunnel?.serveo_subdomain_status;
+      if (st2 === "active") {
+        showToast("✅ Serveo 固定子域名已生效！");
+      } else if (st2 === "needs_key_register") {
+        showToast("尚未检测到绑定生效，请确认已在打开的 Serveo 页面完成登录并保存密钥", 4500);
+      } else if (st2 === "taken") {
+        showToast("该子域名已被他人占用，请换一个更独特的前缀", 4500);
+      }
+    } catch (err) {
+      showToast(`切换失败：${cleanErrText(err)}`, 4200);
+    } finally {
+      restore();
+    }
   });
 
-  $("btn-copy-ssh-pub")?.addEventListener("click", async () => {
-    const pub = tunnel.ssh_public_key || "";
-    if (!pub) { showToast("尚未生成本机 SSH 密钥"); return; }
-    await copyTextToClipboard(pub);
-    showToast("✅ 已复制本机 SSH 公钥，前往 console.serveo.net 粘贴一次即可绑定免费固定子域名！");
+  $("btn-clear-serveo-sub")?.addEventListener("click", async () => {
+    state.remoteStatus = await api("/api/remote/tunnel/config", {
+      method: "POST",
+      body: JSON.stringify({ serveo_subdomain: "" }),
+    });
+    openRemoteAccessModal(true);
+    showToast("已清除自定义 Serveo 子域名");
   });
 
   $("btn-save-serveo-sub")?.addEventListener("click", async (e) => {
     const sub = ($("remote-serveo-sub")?.value || "").trim();
-    const restore = setBtnLoading(e.currentTarget, "保存中…");
+    const restore = setBtnLoading(e.currentTarget, sub ? "切换中…" : "保存中…");
     try {
       state.remoteStatus = await api("/api/remote/tunnel/config", {
         method: "POST",
         body: JSON.stringify({ serveo_subdomain: sub }),
       });
-      openRemoteAccessModal(true);
-      showToast(sub ? `✅ 已保存 Serveo 固定子域名「${sub}」，下次开启公网穿透将自动使用该固定网址` : "已清空自定义子域名，恢复随机分配");
+      if (sub) {
+        state.remoteTab = "public";
+        state.remoteStatus = await api("/api/remote/tunnel/toggle", {
+          method: "POST",
+          body: JSON.stringify({ enabled: true, provider: "serveo", force_restart: true }),
+        });
+        renderRemoteButton();
+        openRemoteAccessModal(true);
+        const st2 = state.remoteStatus?.public_tunnel?.serveo_subdomain_status;
+        if (st2 === "active") {
+          showToast(`✅ 已切换为固定网址 ${state.remoteStatus.public_tunnel.public_url}`);
+        } else if (st2 === "needs_key_register") {
+          showToast("已切至 Serveo；请先点上方「🔑 一键前往绑定」绑定本机密钥后再点「立即生效」", 5200);
+        } else if (st2 === "taken") {
+          showToast(`子域名「${sub}」已被他人占用，请换一个更独特的前缀再保存`, 4800);
+        } else {
+          showToast("✅ Serveo 隧道已重新连接");
+        }
+      } else {
+        openRemoteAccessModal(true);
+        showToast("已清空自定义子域名");
+      }
     } catch (err) {
-      showToast(`保存失败：${err.message || err}`, 3600);
+      await loadRemoteStatus();
+      openRemoteAccessModal(true);
+      showToast(`启用失败：${cleanErrText(err)}`, 4500);
     } finally {
       restore();
     }

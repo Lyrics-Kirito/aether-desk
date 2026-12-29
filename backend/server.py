@@ -233,8 +233,12 @@ def _build_inline_bootstrap() -> dict[str, Any]:
     rooms = store.list_rooms()
     active_room = rooms[0] if rooms else None
     active_room_id = active_room["id"] if active_room else ""
-    all_msgs = store.list_messages(active_room_id, limit=250) if active_room_id else []
-    active_messages = all_msgs[-50:]
+    all_msgs = store.list_messages(active_room_id, limit=120) if active_room_id else []
+    active_messages = []
+    for _m in all_msgs[-30:]:
+        if isinstance(_m, dict) and isinstance(_m.get("thinking"), str) and len(_m["thinking"]) > 12000:
+            _m = {**_m, "thinking": _m["thinking"][:12000] + "\n…"}
+        active_messages.append(_m)
     ws_dir = active_room.get("workspace_dir", "") if active_room else ""
     cached_engines = _get_cached_engines_snapshot(allow_stale=True)
     return {
@@ -2015,6 +2019,8 @@ def api_remote_status(lite: bool = False) -> dict[str, Any]:
 class RemoteToggleRequest(BaseModel):
     enabled: bool
     port: int | None = None
+    scope: str = "all"  # "lan" | "custom" | "all"
+    url: str | None = None
 
 
 @app.get("/api/remote/ping")
@@ -2088,13 +2094,29 @@ async def api_remote_ping(request: Request) -> JSONResponse:
 @app.post("/api/remote/toggle")
 async def api_remote_toggle(req: RemoteToggleRequest) -> dict[str, Any]:
     remote_access.attach_loop(asyncio.get_running_loop())
+    scope = (req.scope or "all").strip().lower()
     try:
-        if req.enabled:
-            st = await asyncio.to_thread(remote_access.enable_lan_access, req.port)
+        if scope == "lan":
+            if req.enabled:
+                st = await asyncio.to_thread(remote_access.enable_lan_access, req.port)
+            else:
+                st = await asyncio.to_thread(remote_access.disable_lan_direct)
+                if not st.get("enabled"):
+                    await hub.disconnect_remote(reason="disabled", code=4403)
+        elif scope == "custom":
+            if req.enabled:
+                st = await asyncio.to_thread(remote_access.enable_custom_access, req.url)
+            else:
+                st = await asyncio.to_thread(remote_access.disable_custom_access)
+                if not st.get("enabled"):
+                    await hub.disconnect_remote(reason="disabled", code=4403)
         else:
-            # Notify & close all connected mobile/remote WebSockets BEFORE tearing down LAN listener & tunnel
-            await hub.disconnect_remote(reason="disabled", code=4403)
-            st = await asyncio.to_thread(remote_access.disable_lan_access)
+            if req.enabled:
+                st = await asyncio.to_thread(remote_access.enable_lan_access, req.port)
+            else:
+                # Notify & close all connected mobile/remote WebSockets BEFORE tearing down LAN listener & tunnel
+                await hub.disconnect_remote(reason="disabled", code=4403)
+                st = await asyncio.to_thread(remote_access.disable_lan_access)
         await hub.broadcast({"type": "remote_status_updated", "status": st})
         return st
     except Exception as exc:
@@ -2104,6 +2126,7 @@ async def api_remote_toggle(req: RemoteToggleRequest) -> dict[str, Any]:
 class RemoteTunnelToggleRequest(BaseModel):
     enabled: bool
     provider: str = "auto"
+    force_restart: bool = False
 
 
 @app.post("/api/remote/tunnel/toggle")
@@ -2149,7 +2172,9 @@ async def api_remote_tunnel_toggle(req: RemoteTunnelToggleRequest) -> dict[str, 
     remote_access.set_tunnel_auto_healed_callback(_on_tunnel_auto_healed)
     try:
         if req.enabled:
-            st = await asyncio.to_thread(remote_access.enable_public_tunnel, req.provider)
+            st = await asyncio.to_thread(
+                remote_access.enable_public_tunnel, req.provider, force_restart=req.force_restart
+            )
         else:
             # Immediately push disconnect & close tunneled WebSockets BEFORE tearing down SSH/cloudflared tunnel!
             await hub.disconnect_remote(reason="tunnel_disabled", code=4403, tunneled_only=True)
@@ -2220,15 +2245,36 @@ async def api_remote_tunnel_config(
     """Host-local-only persistent 24h tunnel settings (ngrok / Serveo fixed subdomain / Cloudflare Named Tunnel)."""
     if not _is_req_local(request):
         raise HTTPException(403, "安全限制：仅主电脑本机可配置永久公网穿透参数")
-    st = remote_access.set_tunnel_persistent_config(
-        serveo_subdomain=req.serveo_subdomain,
-        cf_tunnel_token=req.cf_tunnel_token,
-        cf_fixed_url=req.cf_fixed_url,
-        ngrok_authtoken=req.ngrok_authtoken,
-        ngrok_domain=req.ngrok_domain,
-    )
+    try:
+        st = remote_access.set_tunnel_persistent_config(
+            serveo_subdomain=req.serveo_subdomain,
+            cf_tunnel_token=req.cf_tunnel_token,
+            cf_fixed_url=req.cf_fixed_url,
+            ngrok_authtoken=req.ngrok_authtoken,
+            ngrok_domain=req.ngrok_domain,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
     await hub.broadcast({"type": "remote_status_updated", "status": st})
     return st
+
+
+class OpenExternalUrlRequest(BaseModel):
+    url: str
+
+
+@app.post("/api/system/open-url")
+async def api_open_external_url(request: Request, req: OpenExternalUrlRequest) -> dict[str, Any]:
+    """Host-local-only helper to open tutorial / official account links in the OS default browser."""
+    if not _is_req_local(request):
+        raise HTTPException(403, "仅主电脑本机可调用系统浏览器打开外链")
+    import re
+    import webbrowser
+    raw = (req.url or "").strip()
+    if not re.match(r"^https://[^\s]+$", raw, re.I):
+        raise HTTPException(400, "仅允许打开合法的 https:// 链接")
+    webbrowser.open(raw)
+    return {"ok": True}
 
 
 @app.delete("/api/remote/devices/offline")

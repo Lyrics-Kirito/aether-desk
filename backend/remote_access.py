@@ -31,7 +31,12 @@ from xml.sax.saxutils import escape as _xml_escape
 
 from .paths import get_frontend_dir
 from .platform_compat import get_lan_ipv4_addresses
-from .public_tunnel import PublicTunnelManager
+from .public_tunnel import (
+    PublicTunnelManager,
+    sanitize_ngrok_authtoken,
+    sanitize_ngrok_domain,
+    validate_ngrok_authtoken,
+)
 from .store import Store
 from .version import APP_VERSION
 
@@ -464,6 +469,8 @@ class RemoteAccessManager:
         self.store = store
         self._lock = threading.RLock()
         self._enabled: bool = False
+        self._lan_direct_enabled: bool = False
+        self._custom_enabled: bool = False
         self._headless_mode: bool = False
         self._lan_port: int = 18766
         self._lan_server: Any = None
@@ -595,11 +602,14 @@ class RemoteAccessManager:
                     u = "https://" + u
                 self._cf_fixed_url = u
             if ngrok_authtoken is not None:
-                self._ngrok_authtoken = ngrok_authtoken.strip()
+                cleaned_tok = sanitize_ngrok_authtoken(ngrok_authtoken)
+                if cleaned_tok:
+                    tok_err = validate_ngrok_authtoken(cleaned_tok)
+                    if tok_err:
+                        raise ValueError(tok_err)
+                self._ngrok_authtoken = cleaned_tok
             if ngrok_domain is not None:
-                d = ngrok_domain.strip().lower()
-                d = re.sub(r"^https?://", "", d).split("/", 1)[0].strip()
-                self._ngrok_domain = d
+                self._ngrok_domain = sanitize_ngrok_domain(ngrok_domain)
             self._tunnel.configure_persistent(
                 serveo_subdomain=self._serveo_subdomain,
                 cf_tunnel_token=self._cf_tunnel_token,
@@ -1006,7 +1016,7 @@ class RemoteAccessManager:
             self._save_sessions_locked()
             return self._token
 
-    def set_custom_public_url(self, raw_url: str) -> dict[str, Any]:
+    def set_custom_public_url(self, raw_url: str, *, auto_enable: bool = False) -> dict[str, Any]:
         cleaned = (raw_url or "").strip().rstrip("/")
         if cleaned:
             if not re.match(r"^https?://", cleaned, re.I):
@@ -1015,26 +1025,74 @@ class RemoteAccessManager:
                 raise ValueError("地址格式无效，请输入完整域名或 IP（如 https://aether.example.com 或 http://100.x.y.z:18766）")
         with self._lock:
             self._custom_public_url = cleaned
+            if not cleaned:
+                self._custom_enabled = False
+            elif auto_enable or self._enabled:
+                self._custom_enabled = True
             self._save_config_locked()
+        if cleaned and auto_enable:
+            self._ensure_listener_running()
+        elif not cleaned:
+            self._shutdown_listener_if_all_off()
         return self.get_status()
 
-    def enable_public_tunnel(self, provider: str = "auto") -> dict[str, Any]:
-        if not self._enabled:
-            self.enable_lan_access()
-        self._tunnel.start(self._lan_port, provider=provider)
+    def enable_custom_access(self, raw_url: str | None = None) -> dict[str, Any]:
+        if raw_url is not None and raw_url.strip():
+            return self.set_custom_public_url(raw_url, auto_enable=True)
+        with self._lock:
+            if not self._custom_public_url:
+                raise ValueError("请先填写组网 IP（如 Tailscale 100.x.y.z）或自定义域名后再开启")
+            self._custom_enabled = True
+        self._ensure_listener_running()
+        return self.get_status()
+
+    def disable_custom_access(self) -> dict[str, Any]:
+        with self._lock:
+            self._custom_enabled = False
+        self._shutdown_listener_if_all_off()
+        return self.get_status()
+
+    def enable_public_tunnel(self, provider: str = "auto", *, force_restart: bool = False) -> dict[str, Any]:
+        self._ensure_listener_running()
+        try:
+            self._tunnel.start(self._lan_port, provider=provider, force_restart=force_restart)
+        except Exception:
+            self._shutdown_listener_if_all_off()
+            raise
         return self.get_status()
 
     def disable_public_tunnel(self) -> dict[str, Any]:
         self._tunnel.stop()
+        self._shutdown_listener_if_all_off()
         return self.get_status()
+
+    def disable_lan_direct(self) -> dict[str, Any]:
+        with self._lock:
+            self._lan_direct_enabled = False
+        self._shutdown_listener_if_all_off()
+        return self.get_status()
+
+    def _shutdown_listener_if_all_off(self) -> None:
+        with self._lock:
+            if self._headless_mode:
+                return
+            if self._lan_direct_enabled or self._custom_enabled or self._tunnel.is_running:
+                return
+        self.disable_lan_access()
 
     def enable_lan_access(self, port: int | None = None) -> dict[str, Any]:
         with self._lock:
+            self._lan_direct_enabled = True
+        self._ensure_listener_running(port)
+        return self.get_status()
+
+    def _ensure_listener_running(self, port: int | None = None) -> None:
+        with self._lock:
             if self._headless_mode:
                 self._enabled = True
-                return self.get_status()
+                return
             if self._enabled and self._lan_server is not None:
-                return self.get_status()
+                return
             if self._app_ref is None:
                 raise RuntimeError("FastAPI app not attached")
 
@@ -1073,7 +1131,7 @@ class RemoteAccessManager:
                     running_here = False
                 if running_here:
                     _spawn_on_main_loop()
-                    return self.get_status()
+                    return
                 main_loop.call_soon_threadsafe(_spawn_on_main_loop)
             else:
                 def _run() -> None:
@@ -1094,8 +1152,6 @@ class RemoteAccessManager:
                         break
                 time.sleep(0.05)
 
-            return self.get_status()
-
     def disable_lan_access(self) -> dict[str, Any]:
         self._tunnel.stop()
         task_to_wait = None
@@ -1104,6 +1160,8 @@ class RemoteAccessManager:
             if self._headless_mode:
                 return self.get_status()
             self._enabled = False
+            self._lan_direct_enabled = False
+            self._custom_enabled = False
             # Keep persisted paired_sessions so previously paired devices don't need to re-scan
             # when remote access is turned back ON later (only `rotate_token()` revokes devices!).
             srv = self._lan_server
@@ -1146,7 +1204,8 @@ class RemoteAccessManager:
             primary_ip = lan_ips[0] if lan_ips else "127.0.0.1"
             base_url = f"http://{primary_ip}:{self._lan_port}"
             pair_url = f"{base_url}/p/{self._token}"
-            qr_svg = render_qr_svg(pair_url) if (include_qr and self._enabled) else ""
+            lan_on = bool(self._enabled and (self._lan_direct_enabled or self._headless_mode))
+            qr_svg = render_qr_svg(pair_url) if (include_qr and lan_on) else ""
 
             tunnel_info = self._tunnel.get_state()
             pub_base = str(tunnel_info.get("public_url") or "").rstrip("/")
@@ -1156,7 +1215,8 @@ class RemoteAccessManager:
             tunnel_info["qr_svg"] = pub_qr_svg
 
             custom_base = self._custom_public_url.rstrip("/")
-            custom_pair_url = f"{custom_base}/p/{self._token}" if (self._enabled and custom_base) else ""
+            custom_on = bool(self._enabled and self._custom_enabled and custom_base)
+            custom_pair_url = f"{custom_base}/p/{self._token}" if custom_on else ""
             custom_qr_svg = render_qr_svg(custom_pair_url) if (include_qr and custom_pair_url) else ""
 
             apk_path = get_frontend_dir() / "Aether-Android.apk"
@@ -1188,6 +1248,8 @@ class RemoteAccessManager:
             online_count = sum(1 for d in devices if d["online"])
             return {
                 "enabled": self._enabled,
+                "lan_enabled": lan_on,
+                "custom_enabled": custom_on,
                 "headless": self._headless_mode,
                 "host_id": self._host_id,
                 "host_name": self._host_name,
