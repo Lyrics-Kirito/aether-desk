@@ -214,8 +214,58 @@ function getStoredRemoteSid() {
   }
 }
 
+function getOrCreateClientUid() {
+  try {
+    if (window.AetherNative && typeof window.AetherNative.getClientId === "function") {
+      const nid = String(window.AetherNative.getClientId() || "").trim();
+      if (nid) return nid;
+    }
+  } catch {}
+  try {
+    let cid = localStorage.getItem("aether_device_uid") || "";
+    if (!cid) {
+      cid = "dev_" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+      localStorage.setItem("aether_device_uid", cid);
+    }
+    return cid;
+  } catch {
+    return "";
+  }
+}
+
+function classifyHostUrlTransport(rawUrl) {
+  try {
+    const s = String(rawUrl || "").trim();
+    if (!s) return "lan";
+    const u = new URL(/^https?:\/\//i.test(s) ? s : `http://${s}`);
+    const h = (u.hostname || "").toLowerCase();
+    if (/\.(serveo\.net|serveousercontent\.com|trycloudflare\.com|lhr\.life|pinggy\.link)$/.test(h)) {
+      return "tunnel";
+    }
+    if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h)) {
+      return "mesh";
+    }
+    if (/^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|localhost$)/.test(h)) {
+      return "lan";
+    }
+    return "mesh";
+  } catch {
+    return "lan";
+  }
+}
+
+function transportBadgeHtml(mode) {
+  if (mode === "tunnel") return `<span class="dev-mode-tag tunnel">🌐 公网穿透</span>`;
+  if (mode === "mesh") return `<span class="dev-mode-tag mesh">🔗 异地组网</span>`;
+  return `<span class="dev-mode-tag lan">🏠 局域网</span>`;
+}
+
 async function api(path, opts = {}) {
   const baseHeaders = opts.body instanceof FormData ? {} : { "Content-Type": "application/json" };
+  const cid = getOrCreateClientUid();
+  if (cid) {
+    baseHeaders["X-Aether-Client-Id"] = cid;
+  }
   const sid = getStoredRemoteSid();
   if (sid && isRemoteWebClient()) {
     baseHeaders["X-Aether-Session"] = sid;
@@ -424,7 +474,7 @@ window.__aetherOnSystemThemeChange = function (isLight) {
   applyTheme(isLight ? "light" : "dark", { manual: false });
 };
 
-function notifyRemoteDisconnected(reasonText) {
+function notifyRemoteDisconnected(reasonText, opts = {}) {
   if (state.remoteDisconnectedHandled) return;
   state.remoteDisconnectedHandled = true;
   state.remoteKicked = true;
@@ -434,7 +484,40 @@ function notifyRemoteDisconnected(reasonText) {
       state.ws.close();
     }
   } catch {}
-  const msg = reasonText || "电脑端已关闭远程连接，已自动断开。";
+  const st = state.remoteStatus || {};
+  const hostName = st.host_name || location.host;
+  const curTransport = classifyHostUrlTransport(location.origin);
+  const isEphemeralTunnel = curTransport === "tunnel";
+  const wasRemoved = Boolean(opts.removed || opts.reason === "device_removed" || opts.reason === "unpaired_self");
+
+  // Smart host list handling:
+  // - Ephemeral public tunnel (domain changes next time) -> auto-clean dead entry from client directory!
+  // - Fixed LAN / Tailscale / Mesh IP -> keep entry cleanly & prompt user so 1-tap reconnect works next time!
+  let autoCleanedTunnel = false;
+  if (isRemoteWebClient() && !hasNativeMultiHost() && (isEphemeralTunnel || wasRemoved)) {
+    try {
+      const curOrigin = location.origin.toLowerCase();
+      const curHid = st.host_id || "";
+      const prev = loadClientBrowserHosts();
+      const next = prev.filter((x) => {
+        const matchOrigin = (x.base_url || _extractOrigin(x.url || "")).toLowerCase() === curOrigin;
+        const matchHid = curHid && x.host_id === curHid && classifyHostUrlTransport(x.url || x.base_url) === "tunnel";
+        return !(matchOrigin || matchHid);
+      });
+      if (next.length !== prev.length) {
+        saveClientBrowserHosts(next);
+        autoCleanedTunnel = isEphemeralTunnel && !wasRemoved;
+      }
+    } catch {}
+  }
+
+  let msg = reasonText || `主电脑「${hostName}」已关闭远程连接，已自动断开。`;
+  if (autoCleanedTunnel) {
+    msg += "\n\n（由于免费公网穿透链接下次开启会变化，已自动清理该失效公网记录；若需固定保留，推荐改用局域网或 Tailscale/ZeroTier 组网地址。）";
+  } else if (!wasRemoved && !isEphemeralTunnel) {
+    msg += "\n\n（固定局域网 / 组网地址已保留在列表中，主电脑重新开启远程连入后可直接点下方重新连接。）";
+  }
+
   try { localStorage.setItem("aether_remote_disconnected", msg); } catch {}
   try {
     if (window.AetherNative && typeof window.AetherNative.onHostDisconnected === "function") {
@@ -442,6 +525,19 @@ function notifyRemoteDisconnected(reasonText) {
       return;
     }
   } catch {}
+
+  const otherHosts = loadClientBrowserHosts().filter(
+    (x) => (x.base_url || _extractOrigin(x.url || "")).toLowerCase() !== location.origin.toLowerCase()
+  );
+  const otherHtml = otherHosts.length
+    ? `<div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border-hairline);display:flex;flex-direction:column;gap:6px">` +
+      `<div style="font-size:12px;font-weight:600;color:var(--text-secondary)">切换到其他已登录的主电脑：</div>` +
+      otherHosts.slice(0, 5).map((h, i) =>
+        `<button type="button" data-disc-switch="${i}" style="width:100%;height:38px;border:1px solid var(--border-subtle);border-radius:10px;background:var(--bg-surface);color:var(--text-primary);font-size:13px;font-weight:600;cursor:pointer;text-align:left;padding:0 12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">🚀 ${escapeHtml(h.name || h.base_url)}</button>`
+      ).join("") +
+      `</div>`
+    : "";
+
   // Stationary disconnect screen for iOS / iPadOS WebClip & remote web browsers
   let ov = document.getElementById("aether-remote-disconnect-overlay");
   if (!ov) {
@@ -451,16 +547,27 @@ function notifyRemoteDisconnected(reasonText) {
       "position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;padding:22px;" +
       "background:var(--bg-chrome);color:var(--text-primary);";
     ov.innerHTML =
-      `<div style="width:100%;max-width:360px;background:var(--bg-elevated);border:1px solid var(--border-subtle);border-radius:20px;padding:24px;box-shadow:var(--shadow-popover);">` +
+      `<div style="width:100%;max-width:380px;background:var(--bg-elevated);border:1px solid var(--border-subtle);border-radius:20px;padding:24px;box-shadow:var(--shadow-popover);">` +
       `<div style="font-size:18px;font-weight:700;margin-bottom:8px;">星屿 · 远程连接已断开</div>` +
-      `<div id="aether-remote-disconnect-msg" style="font-size:13px;color:var(--text-secondary);line-height:1.55;margin-bottom:18px;"></div>` +
-      `<button id="aether-remote-reconnect-btn" type="button" style="width:100%;height:42px;border:none;border-radius:12px;background:var(--accent-primary);color:var(--accent-primary-ink);font-size:14px;font-weight:600;cursor:pointer;">重新连接主机</button>` +
+      `<div id="aether-remote-disconnect-msg" style="font-size:13px;color:var(--text-secondary);line-height:1.6;margin-bottom:16px;white-space:pre-line;"></div>` +
+      `${!isEphemeralTunnel && !wasRemoved ? `<button id="aether-remote-reconnect-btn" type="button" style="width:100%;height:42px;border:none;border-radius:12px;background:var(--accent-primary);color:var(--accent-primary-ink);font-size:14px;font-weight:600;cursor:pointer;">重新连接主机</button>` : `<button id="aether-remote-reconnect-btn" type="button" style="width:100%;height:42px;border:1px solid var(--border-subtle);border-radius:12px;background:var(--bg-surface);color:var(--text-primary);font-size:13.5px;font-weight:600;cursor:pointer;">刷新重试</button>`}` +
+      `${otherHtml}` +
       `</div>`;
     document.body.appendChild(ov);
     ov.querySelector("#aether-remote-reconnect-btn").onclick = () => {
       try { localStorage.removeItem("aether_remote_disconnected"); } catch {}
       location.reload();
     };
+    ov.querySelectorAll("[data-disc-switch]").forEach((b) => {
+      b.onclick = () => {
+        const tgt = otherHosts[Number(b.dataset.discSwitch)];
+        if (!tgt) return;
+        try { localStorage.removeItem("aether_remote_disconnected"); } catch {}
+        const enc = _encodeHostsHash(loadClientBrowserHosts());
+        const clean = String(tgt.url || tgt.base_url || "").split("#")[0];
+        location.href = enc ? `${clean}#aether_hosts=${enc}` : clean;
+      };
+    });
   }
   const msgEl = ov.querySelector("#aether-remote-disconnect-msg");
   if (msgEl) msgEl.textContent = msg;
@@ -507,8 +614,14 @@ async function probeRemoteAlive(timeoutMs) {
 function connectWS() {
   if (state.remoteKicked) return;
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  const sid = isRemoteWebClient() ? getStoredRemoteSid() : "";
-  const wsQuery = sid ? `?sid=${encodeURIComponent(sid)}` : "";
+  const qs = [];
+  if (isRemoteWebClient()) {
+    const sid = getStoredRemoteSid();
+    if (sid) qs.push(`sid=${encodeURIComponent(sid)}`);
+  }
+  const cid = getOrCreateClientUid();
+  if (cid) qs.push(`cid=${encodeURIComponent(cid)}`);
+  const wsQuery = qs.length ? `?${qs.join("&")}` : "";
   const ws = new WebSocket(`${proto}://${location.host}/ws${wsQuery}`);
   state.ws = ws;
   ws.onopen = () => {
@@ -523,13 +636,16 @@ function connectWS() {
     if (isRemoteWebClient()) {
       if (ev && ev.code === 4403) {
         const reason = ev.reason === "tunnel_disabled"
-          ? "电脑端已关闭公网穿透，已自动断开并返回登录界面。"
+          ? "电脑端已关闭公网穿透，已自动断开。"
           : "电脑端已关闭远程连接，已自动断开。";
-        notifyRemoteDisconnected(reason);
+        notifyRemoteDisconnected(reason, { reason: ev.reason });
         return;
       }
       if (ev && ev.code === 4401) {
-        notifyRemoteDisconnected("远程连接授权已失效，请重新扫码或粘贴配对链接。");
+        const rMsg = ev.reason === "device_removed"
+          ? "主电脑已将本设备从已配对列表中移除，连接已断开。"
+          : "远程连接授权已失效，请重新扫码或粘贴配对链接。";
+        notifyRemoteDisconnected(rMsg, { reason: ev.reason, removed: ev.reason === "device_removed" });
         return;
       }
       state.wsFailStreak = (state.wsFailStreak || 0) + 1;
@@ -549,10 +665,12 @@ function handleWsEvent(evt) {
       if (isRemoteWebClient()) {
         const msg = evt.reason === "rotated"
           ? "电脑端已重置配对令牌，请重新扫码或粘贴新配对链接。"
-          : evt.reason === "tunnel_disabled"
-            ? "电脑端已关闭公网穿透，已自动断开并返回登录界面。"
-            : "电脑端已关闭远程连接，已自动断开。";
-        notifyRemoteDisconnected(msg);
+          : evt.reason === "device_removed"
+            ? "主电脑已将本设备从已配对列表中移除，连接已断开。"
+            : evt.reason === "tunnel_disabled"
+              ? "电脑端已关闭公网穿透，已自动断开。"
+              : "电脑端已关闭远程连接，已自动断开。";
+        notifyRemoteDisconnected(msg, { reason: evt.reason, removed: evt.reason === "device_removed" });
       }
       break;
     case "rooms_updated":
@@ -759,7 +877,9 @@ function handleWsEvent(evt) {
       if (evt.status) {
         state.remoteStatus = evt.status;
         renderRemoteButton();
-        if (state.remoteModalOpen && document.activeElement?.id !== "remote-custom-url") {
+        renderHostSwitcherPill();
+        const focusId = document.activeElement?.id || "";
+        if (state.remoteModalOpen && !["remote-custom-url", "remote-host-name-inp"].includes(focusId)) {
           openRemoteAccessModal(true);
         }
       }
@@ -2587,6 +2707,12 @@ async function copyTextToClipboard(text) {
   const s = String(text || "");
   if (!s) return false;
   try {
+    if (window.pywebview?.api?.clipboard_write) {
+      const ok = await window.pywebview.api.clipboard_write(s);
+      if (ok) return true;
+    }
+  } catch {}
+  try {
     if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(s);
       return true;
@@ -2605,6 +2731,210 @@ async function copyTextToClipboard(text) {
   } catch {
     return false;
   }
+}
+
+async function readTextFromClipboard() {
+  try {
+    if (window.pywebview?.api?.clipboard_read) {
+      const txt = await window.pywebview.api.clipboard_read();
+      return String(txt || "");
+    }
+  } catch {}
+  try {
+    if (navigator.clipboard?.readText) {
+      return String((await navigator.clipboard.readText()) || "");
+    }
+  } catch {}
+  return null;
+}
+
+// ---------- Antigravity-Style Input Right-Click Context Menu (Cut / Copy / Paste / Select All) ----------
+
+let _activeCtxMenu = null;
+
+function closeInputContextMenu() {
+  if (_activeCtxMenu) {
+    _activeCtxMenu.remove();
+    _activeCtxMenu = null;
+  }
+}
+
+function _isEditableTextControl(el) {
+  if (!el || el.nodeType !== 1) return false;
+  const tag = el.tagName;
+  if (tag === "TEXTAREA") return true;
+  if (tag === "INPUT") {
+    const t = (el.type || "text").toLowerCase();
+    return ["text", "search", "url", "email", "password", "tel", "number"].includes(t);
+  }
+  return Boolean(el.isContentEditable);
+}
+
+function _insertTextIntoEditable(el, text) {
+  if (!el || text == null) return;
+  el.focus();
+  if (el.isContentEditable) {
+    document.execCommand("insertText", false, text);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    return;
+  }
+  const start = typeof el.selectionStart === "number" ? el.selectionStart : el.value.length;
+  const end = typeof el.selectionEnd === "number" ? el.selectionEnd : el.value.length;
+  try {
+    el.setRangeText(text, start, end, "end");
+  } catch {
+    el.value = el.value.slice(0, start) + text + el.value.slice(end);
+    const pos = start + text.length;
+    el.setSelectionRange?.(pos, pos);
+  }
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+  el.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+function installInputContextMenu() {
+  if (window.__aetherCtxMenuInstalled) return;
+  window.__aetherCtxMenuInstalled = true;
+  const isMac = /mac/i.test(navigator.platform || navigator.userAgent || "");
+  const mod = isMac ? "⌘" : "Ctrl+";
+
+  const showMenuAt = (x, y, items) => {
+    closeInputContextMenu();
+    const menu = document.createElement("div");
+    menu.className = "aether-ctx-menu";
+    menu.setAttribute("role", "menu");
+    for (const it of items) {
+      if (it.sep) {
+        const sep = document.createElement("div");
+        sep.className = "aether-ctx-sep";
+        menu.appendChild(sep);
+        continue;
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "aether-ctx-item";
+      btn.disabled = Boolean(it.disabled);
+      btn.innerHTML = `<span>${escapeHtml(it.label)}</span>${it.kbd ? `<span class="aether-ctx-kbd">${escapeHtml(it.kbd)}</span>` : ""}`;
+      btn.addEventListener("mousedown", (ev) => ev.preventDefault());
+      btn.addEventListener("click", async () => {
+        closeInputContextMenu();
+        await it.action?.();
+      });
+      menu.appendChild(btn);
+    }
+    document.body.appendChild(menu);
+    const rect = menu.getBoundingClientRect();
+    const left = Math.max(8, Math.min(x, window.innerWidth - rect.width - 8));
+    const top = Math.max(8, Math.min(y, window.innerHeight - rect.height - 8));
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+    _activeCtxMenu = menu;
+  };
+
+  document.addEventListener("contextmenu", (e) => {
+    const rawTarget = e.target;
+    const editable = rawTarget?.closest?.('input, textarea, [contenteditable="true"]');
+    if (editable && _isEditableTextControl(editable)) {
+      e.preventDefault();
+      editable.focus();
+      const readOnly = Boolean(editable.readOnly || editable.disabled);
+      let selText = "";
+      let selStart = 0;
+      let selEnd = 0;
+      if (editable.isContentEditable) {
+        selText = String(window.getSelection()?.toString() || "");
+      } else {
+        selStart = typeof editable.selectionStart === "number" ? editable.selectionStart : 0;
+        selEnd = typeof editable.selectionEnd === "number" ? editable.selectionEnd : 0;
+        selText = (editable.value || "").slice(selStart, selEnd);
+      }
+      const hasSel = selText.length > 0;
+      const hasVal = editable.isContentEditable ? Boolean((editable.textContent || "").length) : Boolean((editable.value || "").length);
+
+      showMenuAt(e.clientX, e.clientY, [
+        {
+          label: "剪切",
+          kbd: `${mod}X`,
+          disabled: !hasSel || readOnly,
+          action: async () => {
+            await copyTextToClipboard(selText);
+            if (!editable.isContentEditable) {
+              editable.setSelectionRange?.(selStart, selEnd);
+            }
+            _insertTextIntoEditable(editable, "");
+          },
+        },
+        {
+          label: "复制",
+          kbd: `${mod}C`,
+          disabled: !hasSel,
+          action: async () => {
+            await copyTextToClipboard(selText);
+          },
+        },
+        {
+          label: "粘贴",
+          kbd: `${mod}V`,
+          disabled: readOnly,
+          action: async () => {
+            const clip = await readTextFromClipboard();
+            if (clip === null) {
+              showToast(`浏览器安全限制无法直接读取剪贴板，请按 ${mod}V 粘贴`);
+              return;
+            }
+            if (!editable.isContentEditable) {
+              editable.setSelectionRange?.(selStart, selEnd);
+            }
+            _insertTextIntoEditable(editable, clip);
+          },
+        },
+        { sep: true },
+        {
+          label: "全选",
+          kbd: `${mod}A`,
+          disabled: !hasVal,
+          action: () => {
+            editable.focus();
+            if (editable.isContentEditable) {
+              const range = document.createRange();
+              range.selectNodeContents(editable);
+              const sel = window.getSelection();
+              sel?.removeAllRanges();
+              sel?.addRange(range);
+            } else {
+              editable.select?.();
+            }
+          },
+        },
+      ]);
+      return;
+    }
+
+    // Outside inputs: if user right-clicked selected text (and not a path-chip which has its own menu), offer Copy
+    if (rawTarget?.closest?.(".path-chip")) return;
+    const pageSel = String(window.getSelection()?.toString() || "");
+    if (pageSel.trim()) {
+      e.preventDefault();
+      showMenuAt(e.clientX, e.clientY, [
+        {
+          label: "复制选中内容",
+          kbd: `${mod}C`,
+          action: async () => {
+            await copyTextToClipboard(pageSel);
+            showToast("已复制到剪贴板");
+          },
+        },
+      ]);
+    }
+  });
+
+  document.addEventListener("mousedown", (e) => {
+    if (_activeCtxMenu && !_activeCtxMenu.contains(e.target)) closeInputContextMenu();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeInputContextMenu();
+  });
+  window.addEventListener("scroll", closeInputContextMenu, true);
+  window.addEventListener("blur", closeInputContextMenu);
 }
 
 function hideSelectionToolbar() {
@@ -7212,6 +7542,22 @@ async function openRemoteAccessModal(silentRefresh = false) {
     return n >= 1024 * 1024 ? `${(n / (1024 * 1024)).toFixed(1)} MB/s` : `${(n / 1024).toFixed(0)} KB/s`;
   };
 
+  const renderPairedDevicesBlock = () => {
+    const devs = st.devices || [];
+    const allowKick = !isRemoteWebClient();
+    const header = `<div class="muted-text">当前已配对设备：<strong>${st.active_devices || 0}</strong> 台${tab === "lan" ? ` · 监听端口 <code>${st.port}</code>${(st.lan_ips || []).length > 1 ? ` · 可用局域网 IP：${escapeHtml(st.lan_ips.join(", "))}` : ""}` : " · 数据 100% 保留在本机"}</div>`;
+    if (!devs.length) return header;
+    const chips = devs.map((d) => {
+      const mode = d.connection_mode || "lan";
+      const ipHint = d.ip ? ` · ${escapeHtml(d.ip)}` : "";
+      const kickBtn = allowKick && d.sid_id
+        ? `<button type="button" class="dev-kick-btn" data-kick-dev="${escapeHtml(d.sid_id)}" data-kick-label="${escapeHtml((d.label || "远程设备") + " · " + (d.connection_label || "局域网"))}" title="移除该已配对设备">×</button>`
+        : "";
+      return `<span class="device-chip" title="${escapeHtml((d.label || "远程设备") + (d.ip ? ` (${d.ip})` : ""))}">${transportBadgeHtml(mode)}<span>${escapeHtml(d.label || "远程设备")}<span class="muted-text" style="font-size:10.5px">${ipHint}</span></span>${kickBtn}</span>`;
+    }).join("");
+    return `${header}<div class="device-chip-list">${chips}</div>`;
+  };
+
   let tabContent = "";
   if (st.enabled) {
     if (tab === "lan") {
@@ -7226,8 +7572,7 @@ async function openRemoteAccessModal(silentRefresh = false) {
             <input id="remote-pair-url" class="auth-input" type="text" readonly value="${escapeHtml(st.pair_url || "")}" />
             <button type="button" id="btn-remote-copy" class="mini-btn ghost">复制链接</button>
           </div>
-          <div class="muted-text">当前已配对设备：<strong>${st.active_devices || 0}</strong> 台 · 监听端口 <code>${st.port}</code>${(st.lan_ips || []).length > 1 ? ` · 可用局域网 IP：${escapeHtml(st.lan_ips.join(", "))}` : ""}</div>
-          ${(st.devices || []).length ? `<div class="device-chip-list">${st.devices.map((d) => `<span class="device-chip">${escapeHtml(d.label || d.ip)}</span>`).join("")}</div>` : ""}
+          ${renderPairedDevicesBlock()}
         </div>`;
     } else if (tab === "public") {
       if (tunnel.running && tunnel.pair_url) {
@@ -7248,8 +7593,7 @@ async function openRemoteAccessModal(silentRefresh = false) {
               <input id="remote-pub-pair-url" class="auth-input" type="text" readonly value="${escapeHtml(tunnel.pair_url || "")}" />
               <button type="button" id="btn-remote-copy-pub" class="mini-btn">复制公网链接</button>
             </div>
-            <div class="muted-text">当前已配对设备：<strong>${st.active_devices || 0}</strong> 台 · 数据 100% 保留在本机</div>
-            ${(st.devices || []).length ? `<div class="device-chip-list">${st.devices.map((d) => `<span class="device-chip">${escapeHtml(d.label || d.ip)}</span>`).join("")}</div>` : ""}
+            ${renderPairedDevicesBlock()}
           </div>`;
       } else if (tunnel.state === "downloading" || tunnel.state === "starting") {
         const dl = tunnel.download || {};
@@ -7317,7 +7661,8 @@ async function openRemoteAccessModal(silentRefresh = false) {
                 <input id="remote-custom-pair-url" class="auth-input" type="text" readonly value="${escapeHtml(st.custom_pair_url)}" />
                 <button type="button" id="btn-remote-copy-custom" class="mini-btn ghost">复制链接</button>
               </div>
-            </div>` : ""}
+              ${renderPairedDevicesBlock()}
+            </div>` : renderPairedDevicesBlock()}
         </div>`;
     }
   }
@@ -7341,7 +7686,7 @@ async function openRemoteAccessModal(silentRefresh = false) {
 
   const fsScopeBlock = st.enabled && !isRemoteWebClient()
     ? `
-      <div class="auth-panel" style="margin-top:10px;gap:8px">
+      <div class="auth-panel" style="margin-top:10px;gap:10px">
         <div style="display:flex;align-items:center;gap:6px">
           <span class="muted-text" style="font-size:12px;white-space:nowrap">本机名称</span>
           <input id="remote-host-name-inp" class="auth-input" value="${escapeHtml(st.host_name || "")}" placeholder="如：家里台式机 / 实验室工作站" />
@@ -7352,6 +7697,13 @@ async function openRemoteAccessModal(silentRefresh = false) {
           <div style="font-size:12.2px;line-height:1.5">
             <strong>允许手机 / 其他设备浏览主电脑全部盘符与本地文件夹（只读预览 / 下载）</strong>
             <div class="muted-text" style="font-size:11.5px">默认关闭（推荐）：远程设备仅可访问当前工作区及对话内提及的文件；开启后可随时跨设备调取主电脑任意文件夹内容（不开放远程删除）。</div>
+          </div>
+        </label>
+        <label style="display:flex;align-items:flex-start;gap:9px;cursor:pointer;padding-top:6px;border-top:1px solid var(--border-hairline)">
+          <input type="checkbox" id="chk-remote-relay" ${st.allow_remote_relay ? "checked" : ""} style="margin-top:3px;accent-color:var(--err-dot)" />
+          <div style="font-size:12.2px;line-height:1.5">
+            <strong>允许远程设备嵌套操控本机已连接的其他电脑（级联套娃权限）${st.allow_remote_relay ? ` <span class="dev-mode-tag" style="background:rgba(214,76,76,0.14);color:var(--err-dot);margin-left:4px">⚠️ 已开启</span>` : ""}</strong>
+            <div class="muted-text" style="font-size:11.5px">默认关闭（仅本机可设置）：关闭时，远程连入本机的设备（如电脑 A）<strong>完全无法知晓</strong>本机所连接的其他远端电脑（如电脑 C）的存在，也无法借由本机套娃操控其他电脑。</div>
           </div>
         </label>
       </div>`
@@ -7543,6 +7895,90 @@ async function openRemoteAccessModal(silentRefresh = false) {
       e.target.checked = !allowed;
       showToast(`设置失败：${err.message || err}`, 3600);
     }
+  });
+
+  $("chk-remote-relay")?.addEventListener("change", async (e) => {
+    const wantEnable = Boolean(e.target.checked);
+    if (!wantEnable) {
+      try {
+        state.remoteStatus = await api("/api/remote/relay-permission", {
+          method: "POST",
+          body: JSON.stringify({ allow_remote_relay: false }),
+        });
+        openRemoteAccessModal(true);
+        showToast("🔒 已关闭嵌套远程操控权限：远程设备已完全无法知晓或操作本机关联的其他电脑");
+      } catch (err) {
+        e.target.checked = true;
+        showToast(`设置失败：${err.message || err}`, 3600);
+      }
+      return;
+    }
+    // Enabling nested remote control (A -> B -> C) MUST require explicit red high-risk confirmation!
+    e.target.checked = false;
+    openModal("⚠️ 高风险安全警告：开启嵌套远程操控", `
+      <div class="danger-warn-box">
+        <div class="danger-warn-title">⚠️ 正在为本机开启「嵌套远程操控 / 级联套娃」权限</div>
+        <div>请仔细阅读以下安全风险，确认后再启用：</div>
+        <div>1. <strong>暴露下游主机存在与地址</strong>：远程连入本机的设备（例如电脑 A）将能够看到本机保存的所有其他远端电脑（例如电脑 C）及其配对连接；</div>
+        <div>2. <strong>允许链式嵌套操控（A → B → C）</strong>：远程设备可借由本机继续测活、添加、编辑并级联操控其他远端电脑；</div>
+        <div>3. <strong>安全边界扩散风险</strong>：一旦本机远程会话或配对链接意外泄露，风险将扩散至所有本机关联的下游电脑。</div>
+        <div class="muted-text" style="font-size:11.8px">建议仅在完全信任当前全部远程设备且确需跨机级联时临时开启，使用完毕后立即关闭。</div>
+      </div>
+      <div class="modal-footer" style="justify-content:flex-end;gap:8px">
+        <button type="button" id="btn-relay-warn-cancel" class="mini-btn ghost">取消</button>
+        <button type="button" id="btn-relay-warn-confirm" class="mini-btn danger">⚠️ 已知晓风险，确认开启</button>
+      </div>
+    `);
+    $("btn-relay-warn-cancel").onclick = () => openRemoteAccessModal(true);
+    $("btn-relay-warn-confirm").onclick = async () => {
+      const btn = $("btn-relay-warn-confirm");
+      const restore = setBtnLoading(btn, "开启中…");
+      try {
+        state.remoteStatus = await api("/api/remote/relay-permission", {
+          method: "POST",
+          body: JSON.stringify({ allow_remote_relay: true }),
+        });
+        openRemoteAccessModal(true);
+        showToast("⚠️ 已开启嵌套远程操控权限（仅限受信任远程设备使用）", 4200);
+      } catch (err) {
+        openRemoteAccessModal(true);
+        showToast(`开启失败：${err.message || err}`, 3800);
+      } finally {
+        restore();
+      }
+    };
+  });
+
+  document.querySelectorAll("[data-kick-dev]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sidId = btn.dataset.kickDev;
+      const label = btn.dataset.kickLabel || "该设备";
+      openModal("移除已配对设备", `
+        <div style="font-size:13px;line-height:1.6">
+          确定要移除已配对设备 <strong>${escapeHtml(label)}</strong> 吗？<br/>
+          <span class="muted-text">移除后该设备的会话将立即失效并断开连接，主电脑列表会即时更新。</span>
+        </div>
+        <div class="modal-footer" style="justify-content:flex-end;gap:8px">
+          <button type="button" id="btn-kick-cancel" class="mini-btn ghost">取消</button>
+          <button type="button" id="btn-kick-confirm" class="mini-btn danger">确认移除</button>
+        </div>
+      `);
+      $("btn-kick-cancel").onclick = () => openRemoteAccessModal(true);
+      $("btn-kick-confirm").onclick = async () => {
+        const cbtn = $("btn-kick-confirm");
+        const restore = setBtnLoading(cbtn, "移除中…");
+        try {
+          state.remoteStatus = await api(`/api/remote/devices/${encodeURIComponent(sidId)}`, { method: "DELETE" });
+          openRemoteAccessModal(true);
+          showToast(`已移除设备「${label}」并断开其连接`);
+        } catch (err) {
+          openRemoteAccessModal(true);
+          showToast(`移除失败：${err.message || err}`, 3600);
+        } finally {
+          restore();
+        }
+      };
+    });
   });
 }
 
@@ -7978,7 +8414,8 @@ function _encodeHostsHash(hosts) {
       url: h.url || h.pair_url || "",
       base_url: h.base_url || "",
     }));
-    const bytes = new TextEncoder().encode(JSON.stringify(slim));
+    const payload = { cid: getOrCreateClientUid(), hosts: slim };
+    const bytes = new TextEncoder().encode(JSON.stringify(payload));
     let bin = "";
     for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
     return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -7995,9 +8432,16 @@ function _decodeHostsHash(b64u) {
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     const parsed = JSON.parse(new TextDecoder().decode(bytes));
-    return Array.isArray(parsed) ? parsed : [];
+    if (Array.isArray(parsed)) return { cid: "", hosts: parsed };
+    if (parsed && typeof parsed === "object") {
+      return {
+        cid: String(parsed.cid || "").trim(),
+        hosts: Array.isArray(parsed.hosts) ? parsed.hosts : [],
+      };
+    }
+    return { cid: "", hosts: [] };
   } catch {
-    return [];
+    return { cid: "", hosts: [] };
   }
 }
 
@@ -8007,6 +8451,18 @@ function _extractOrigin(rawUrl) {
     return `${u.protocol}//${u.host}`;
   } catch {
     return String(rawUrl || "").split("?")[0].replace(/\/p\/[^/]+$/, "").replace(/\/+$/, "");
+  }
+}
+
+function _extractPairTokenFromUrl(rawUrl) {
+  try {
+    const u = new URL(/^https?:\/\//i.test(rawUrl) ? rawUrl : `http://${rawUrl}`);
+    if (u.pathname.startsWith("/p/")) {
+      return u.pathname.slice(3).replace(/^\/+|\/+$/g, "").split("/")[0] || "";
+    }
+    return u.searchParams.get("pair") || u.searchParams.get("token") || "";
+  } catch {
+    return "";
   }
 }
 
@@ -8032,7 +8488,13 @@ function upsertClientBrowserHost(entry) {
   if (!base) return;
   const list = loadClientBrowserHosts();
   const hid = String(entry.host_id || "").trim();
-  let idx = list.findIndex((x) => (hid && x.host_id === hid) || (x.base_url || "").toLowerCase() === base.toLowerCase());
+  const eid = String(entry.id || "").trim();
+  let idx = list.findIndex(
+    (x) =>
+      (eid && x.id === eid)
+      || (hid && x.host_id === hid)
+      || (x.base_url || "").toLowerCase() === base.toLowerCase()
+  );
   if (idx >= 0) {
     const cur = list[idx];
     if (hid) cur.host_id = hid;
@@ -8042,7 +8504,7 @@ function upsertClientBrowserHost(entry) {
     cur.updated_at = Date.now();
   } else {
     list.push({
-      id: entry.id || ("h_" + Math.random().toString(36).slice(2, 10)),
+      id: eid || ("h_" + Math.random().toString(36).slice(2, 10)),
       host_id: hid,
       name: entry.name || base.replace(/^https?:\/\//, ""),
       url: cleanUrl,
@@ -8057,8 +8519,11 @@ function absorbIncomingHostsHash() {
   try {
     const m = String(location.hash || "").match(/aether_hosts=([A-Za-z0-9_-]+)/);
     if (!m) return;
-    const incoming = _decodeHostsHash(m[1]);
-    for (const h of incoming) {
+    const decoded = _decodeHostsHash(m[1]);
+    if (decoded.cid) {
+      try { localStorage.setItem("aether_device_uid", decoded.cid); } catch {}
+    }
+    for (const h of decoded.hosts || []) {
       if (h && (h.url || h.base_url)) upsertClientBrowserHost(h);
     }
     history.replaceState(null, "", location.pathname + location.search);
@@ -8076,6 +8541,68 @@ function syncCurrentRemoteHostIntoDirectory() {
     url: pairUrl,
     base_url: location.origin,
   });
+}
+
+function _openExternalOrPopupUrl(targetUrl, title, newWindow = false, slotKey = "") {
+  const cleanUrl = String(targetUrl || "").trim();
+  if (!cleanUrl) return;
+  if (window.pywebview?.api?.open_remote_host_window) {
+    window.pywebview.api.open_remote_host_window(cleanUrl, title || "星屿 · 远端主机", Boolean(newWindow), slotKey || "");
+    return;
+  }
+  if (window.pywebview?.api?.open_browser_window) {
+    window.pywebview.api.open_browser_window(cleanUrl);
+    return;
+  }
+  if (!newWindow) {
+    location.href = cleanUrl;
+    return;
+  }
+  const win = window.open(cleanUrl, "_blank", "noopener");
+  if (!win) {
+    const a = document.createElement("a");
+    a.href = cleanUrl;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+}
+
+async function _notifyRemoteHostUnpairDirect(rawUrl) {
+  const origin = _extractOrigin(rawUrl);
+  if (!origin) return false;
+  const tok = _extractPairTokenFromUrl(rawUrl);
+  const cid = getOrCreateClientUid();
+  const isSameOrigin = origin.toLowerCase() === location.origin.toLowerCase();
+  const headers = {
+    "Content-Type": "application/json",
+    "serveo-skip-browser-warning": "true",
+    ...(cid ? { "X-Aether-Client-Id": cid } : {}),
+    ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
+  };
+  if (isSameOrigin) {
+    const sid = getStoredRemoteSid();
+    if (sid) headers["X-Aether-Session"] = sid;
+  }
+  try {
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 3500) : null;
+    const res = await fetch(`${origin}/api/remote/unpair-self?serveo-skip-browser-warning=true`, {
+      method: "POST",
+      mode: isSameOrigin ? "same-origin" : "cors",
+      credentials: isSameOrigin ? "same-origin" : "omit",
+      headers,
+      body: JSON.stringify({ token: tok, client_id: cid }),
+      signal: ctrl ? ctrl.signal : undefined,
+    });
+    if (timer) clearTimeout(timer);
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 function renderHostSwitcherPill() {
@@ -8116,8 +8643,10 @@ async function openMultiHostModal(fromRemote = false) {
   const st = state.remoteStatus || {};
   const curHostId = st.host_id || "";
   const curOrigin = location.origin;
+  const canSeeRelay = isRemote && Boolean(st.allow_remote_relay);
 
   let hosts = [];
+  let relayHosts = [];
   let activeNativeId = "";
   if (isNative) {
     try {
@@ -8138,7 +8667,7 @@ async function openMultiHostModal(fromRemote = false) {
     const res = await api("/api/hosts").catch(() => ({ hosts: [] }));
     hosts = (res.hosts || []).map((h) => ({
       id: h.id,
-      host_id: h.host_id || "",
+      host_id: h.remote_host_id || h.host_id || "",
       name: h.name,
       url: h.url,
       base_url: _extractOrigin(h.url),
@@ -8146,6 +8675,23 @@ async function openMultiHostModal(fromRemote = false) {
     }));
     state.savedHostsCount = hosts.length;
     renderHostSwitcherPill();
+  }
+
+  // Strictly zero-knowledge nested relay: ONLY query Host B's saved hosts when Host B explicitly granted relay permission!
+  if (canSeeRelay) {
+    try {
+      const rRes = await api("/api/hosts");
+      relayHosts = (rRes.hosts || []).map((h) => ({
+        id: h.id,
+        host_id: h.remote_host_id || h.host_id || "",
+        name: h.name,
+        url: h.url,
+        base_url: _extractOrigin(h.url),
+        note: h.note || "",
+      }));
+    } catch {
+      relayHosts = [];
+    }
   }
 
   const localSelfCard = !isRemote
@@ -8159,29 +8705,51 @@ async function openMultiHostModal(fromRemote = false) {
       </div>`
     : "";
 
+  const renderHostCardHtml = (h, opts = {}) => {
+    const scope = opts.relay ? "relay" : "own";
+    const probeKey = `${scope}-${h.id}`;
+    const isCurrent = !opts.relay && (isNative
+      ? (h.id === activeNativeId)
+      : (isRemote && ((curHostId && h.host_id === curHostId) || (h.base_url || "").toLowerCase() === curOrigin.toLowerCase())));
+    const transport = classifyHostUrlTransport(h.url || h.base_url);
+    const cleanAddr = (h.base_url || _extractOrigin(h.url || "")).replace(/^https?:\/\//, "");
+    const switchLabel = opts.relay ? "🚀 级联进入" : "🚀 切换进入";
+    return `
+      <div class="host-card ${isCurrent ? "current-host-card" : ""}">
+        <div style="flex:1;min-width:0">
+          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;font-size:13.5px;font-weight:650">
+            <span>🖥️ ${escapeHtml(h.name)}</span>
+            ${transportBadgeHtml(transport)}
+            ${isCurrent ? `<span class="dot-pill ok">当前使用</span>` : ""}
+          </div>
+          <div class="muted-text" style="font-size:11.2px;word-break:break-all;margin-top:2px">${escapeHtml(cleanAddr)}${h.note ? ` · ${escapeHtml(h.note)}` : ""}</div>
+          <div class="muted-text" id="host-probe-${escapeHtml(probeKey)}" style="font-size:11.2px;margin-top:3px">${isCurrent ? "🟢 已连接并保持登录" : "检测在线状态中…"}</div>
+        </div>
+        <div style="display:flex;gap:5px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end">
+          ${isCurrent ? "" : `<button type="button" class="mini-btn" data-switch-host="${escapeHtml(h.id)}" data-switch-scope="${scope}" data-switch-name="${escapeHtml(h.name)}" data-switch-url="${escapeHtml(h.url)}">${switchLabel}</button>`}
+          ${!isNative && !isCurrent ? `<button type="button" class="mini-btn ghost" data-newtab-host="${escapeHtml(h.url)}" data-newtab-name="${escapeHtml(h.name)}" title="在新窗口并排同时操控">↗ 并排开</button>` : ""}
+          <button type="button" class="mini-btn ghost" data-edit-host="${escapeHtml(h.id)}" data-edit-scope="${scope}" data-edit-name="${escapeHtml(h.name)}" data-edit-url="${escapeHtml(h.url)}">编辑</button>
+          <button type="button" class="mini-btn ghost" data-copy-host="${escapeHtml(h.url)}">复制</button>
+          <button type="button" class="mini-btn ghost" data-del-host="${escapeHtml(h.id)}" data-del-scope="${scope}" data-del-name="${escapeHtml(h.name)}" data-del-url="${escapeHtml(h.url)}" style="color:var(--err-dot)">删</button>
+        </div>
+      </div>`;
+  };
+
   const listHtml = hosts.length
-    ? hosts.map((h) => {
-        const isCurrent = isNative
-          ? (h.id === activeNativeId)
-          : (isRemote && ((curHostId && h.host_id === curHostId) || (h.base_url || "").toLowerCase() === curOrigin.toLowerCase()));
-        const cleanAddr = (h.base_url || _extractOrigin(h.url || "")).replace(/^https?:\/\//, "");
-        return `
-          <div class="host-card ${isCurrent ? "current-host-card" : ""}">
-            <div style="flex:1;min-width:0">
-              <div style="font-size:13.5px;font-weight:650">🖥️ ${escapeHtml(h.name)}${isCurrent ? ` <span class="dot-pill ok" style="margin-left:4px">当前使用</span>` : ""}</div>
-              <div class="muted-text" style="font-size:11.2px;word-break:break-all">${escapeHtml(cleanAddr)}${h.note ? ` · ${escapeHtml(h.note)}` : ""}</div>
-              <div class="muted-text" id="host-probe-${escapeHtml(h.id)}" style="font-size:11px;margin-top:2px">${isCurrent ? "🟢 已连接并保持登录" : "检测在线状态中…"}</div>
-            </div>
-            <div style="display:flex;gap:5px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end">
-              ${isCurrent ? "" : `<button type="button" class="mini-btn" data-switch-host="${escapeHtml(h.id)}" data-switch-url="${escapeHtml(h.url)}">🚀 切换进入</button>`}
-              ${!isNative && !isCurrent ? `<button type="button" class="mini-btn ghost" data-newtab-host="${escapeHtml(h.url)}" title="在新窗口并排同时操控">↗ 并排开</button>` : ""}
-              <button type="button" class="mini-btn ghost" data-rename-host="${escapeHtml(h.id)}" data-rename-cur="${escapeHtml(h.name)}">改名</button>
-              <button type="button" class="mini-btn ghost" data-copy-host="${escapeHtml(h.url)}">复制</button>
-              <button type="button" class="mini-btn ghost" data-del-host="${escapeHtml(h.id)}" style="color:var(--err-dot)">删</button>
-            </div>
-          </div>`;
-      }).join("")
+    ? hosts.map((h) => renderHostCardHtml(h, { relay: false })).join("")
     : `<div class="muted-text" style="padding:14px;text-align:center">暂未添加其他主电脑。${isNative ? "点上方「📷 扫码添加新主电脑」或在下方粘贴配对链接，即可在同一台手机上同时管理多台电脑！" : "在下方粘贴目标电脑的配对链接并保存，即可同时保持多台主电脑登录、一键随时切换！"}</div>`;
+
+  const relaySectionHtml = canSeeRelay
+    ? `
+      <div class="mh-section-head">
+        <span>🔗 经由「${escapeHtml(st.host_name || location.host)}」授权的级联主机（嵌套套娃 · ${relayHosts.length} 台）</span>
+      </div>
+      <div class="host-list">
+        ${relayHosts.length
+          ? relayHosts.map((h) => renderHostCardHtml(h, { relay: true })).join("")
+          : `<div class="muted-text" style="padding:10px;text-align:center;font-size:12px">该主电脑已授权嵌套操控，但暂未保存其他下游电脑，可在下方选择「添加到当前主电脑的级联列表」。</div>`}
+      </div>`
+    : "";
 
   const topScanBtn = isNative
     ? `<button type="button" id="btn-mh-scan-qr" class="mini-btn" style="width:100%;height:40px;margin-bottom:10px">📷 扫码添加 / 登录新主电脑（不影响已登录电脑）</button>`
@@ -8189,16 +8757,23 @@ async function openMultiHostModal(fromRemote = false) {
 
   openModal("多主电脑同时登录与切换中心", `
     ${topScanBtn}
-    <div class="auth-panel" style="margin-bottom:10px;gap:4px;font-size:12px;line-height:1.55">
-      <div style="font-weight:600">✨ 一台设备同时管理多台主电脑（独立 30 天免密会话，互不踢下线）</div>
-      <div class="muted-text">每台主电脑各自保持独立登录态；切换至其他主电脑时无需重新验证，随时一点即回。</div>
+    <div class="auth-panel" style="margin-bottom:8px;gap:4px;font-size:12px;line-height:1.55">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <div style="font-weight:600">✨ 一台设备同时管理多台主电脑（独立 30 天免密会话，互不踢下线）</div>
+        <button type="button" id="btn-mh-refresh-all" class="mini-btn ghost" style="padding:3px 9px;font-size:11.5px">↻ 刷新在线状态</button>
+      </div>
+      <div class="muted-text">每台主电脑各自保持独立登录态；切换或并排打开后可同时操控多台主机，若公网地址变更可点卡片「编辑」即时更新。</div>
     </div>
     <div class="host-list">${localSelfCard}${listHtml}</div>
+    ${relaySectionHtml}
     <div class="auth-panel" style="margin-top:10px;display:flex;flex-direction:column;gap:7px">
       <strong>+ 添加新主电脑</strong>
       <input id="host-name" class="auth-input" placeholder="主机名称（如：家里台式机 / 办公室主力机 / 云主机）" />
       <input id="host-url" class="auth-input" placeholder="粘贴配对链接（如 http://192.168.x.x:18766/p/... 或 https://.../p/...）" />
-      <div style="display:flex;justify-content:flex-end;gap:6px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap">
+        ${canSeeRelay
+          ? `<label style="display:flex;align-items:center;gap:5px;font-size:11.8px;cursor:pointer"><input type="checkbox" id="host-add-as-relay" /> <span>保存到「${escapeHtml(st.host_name || "主电脑")}」的级联列表</span></label>`
+          : `<span></span>`}
         <button type="button" id="btn-host-add" class="mini-btn">保存并加入列表</button>
       </div>
     </div>
@@ -8212,36 +8787,96 @@ async function openMultiHostModal(fromRemote = false) {
     try { window.AetherNative?.openQrScanner?.(); } catch {}
   });
 
-  // Auto-probe non-current hosts in background for instant online/offline & latency badges
-  hosts.forEach((h) => {
-    const slot = $(`host-probe-${h.id}`);
-    if (!slot || slot.textContent.includes("已连接")) return;
-    if (!isRemote) {
-      api("/api/hosts/probe", { method: "POST", body: JSON.stringify({ url: h.url }) })
-        .then((p) => {
-          if (!$(`host-probe-${h.id}`)) return;
-          slot.textContent = p.online
-            ? `🟢 在线 · ${p.latency_ms}ms${p.host_name ? ` · ${p.host_name}` : ""}`
-            : `⚪ 未开启远程 / 离线`;
-        })
-        .catch(() => { if ($(`host-probe-${h.id}`)) slot.textContent = "⚪ 离线"; });
-    } else {
-      const origin = _extractOrigin(h.url || h.base_url);
-      const t0 = performance.now();
-      fetch(`${origin}/api/remote/ping?t=${Date.now()}`, { mode: "cors", cache: "no-store" })
-        .then((r) => r.ok ? r.json() : null)
-        .then((j) => {
-          if (!$(`host-probe-${h.id}`)) return;
-          const ms = Math.round(performance.now() - t0);
-          slot.textContent = j && j.ok && j.enabled !== false ? `🟢 在线 · ${ms}ms` : "⚪ 未开启远程 / 离线";
-        })
-        .catch(() => { if ($(`host-probe-${h.id}`)) slot.textContent = "⚪ 未开启远程或跨网不可达"; });
+  const probeOneHostCard = async (h, scope) => {
+    const probeKey = `${scope}-${h.id}`;
+    const slot = $(`host-probe-${probeKey}`);
+    if (!slot || slot.textContent.includes("已连接并保持登录")) return;
+    slot.textContent = "检测在线状态中…";
+    const transport = classifyHostUrlTransport(h.url || h.base_url);
+
+    // Desktop (!isRemote) or Authorized Relay (scope === "relay") uses backend server-side probe (zero CORS, bypasses Serveo interstitial!)
+    if (!isRemote || scope === "relay") {
+      try {
+        const p = await api("/api/hosts/probe", { method: "POST", body: JSON.stringify({ url: h.url }) });
+        const el = $(`host-probe-${probeKey}`);
+        if (!el) return;
+        if (p.online) {
+          el.innerHTML = `<span style="color:var(--ok-dot,#1d9a64);font-weight:600">🟢 在线 · ${p.latency_ms}ms</span>${p.host_name ? ` · ${escapeHtml(p.host_name)}` : ""}`;
+        } else if (p.ephemeral_dead && transport === "tunnel") {
+          el.innerHTML = `<span style="color:var(--err-dot)">⚠️ 临时公网穿透已失效（可点「编辑」换新链接或「删」清理）</span>`;
+        } else {
+          el.textContent = `⚪ ${p.error || "未开启远程 / 离线"}`;
+        }
+      } catch {
+        const el = $(`host-probe-${probeKey}`);
+        if (el) el.textContent = "⚪ 离线";
+      }
+      return;
+    }
+
+    // Remote browser probing its own directly paired hosts
+    const origin = _extractOrigin(h.url || h.base_url);
+    const t0 = performance.now();
+    try {
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), 5000) : null;
+      const r = await fetch(`${origin}/api/remote/ping?serveo-skip-browser-warning=true&t=${Date.now()}`, {
+        mode: "cors",
+        cache: "no-store",
+        headers: { "serveo-skip-browser-warning": "true", Accept: "application/json" },
+        signal: ctrl ? ctrl.signal : undefined,
+      });
+      if (timer) clearTimeout(timer);
+      const el = $(`host-probe-${probeKey}`);
+      if (!el) return;
+      const ms = Math.round(performance.now() - t0);
+      if (r.ok) {
+        const j = await r.json().catch(() => null);
+        if (j && j.ok && j.enabled !== false) {
+          el.innerHTML = `<span style="color:var(--ok-dot,#1d9a64);font-weight:600">🟢 在线 · ${ms}ms</span>${j.host_name ? ` · ${escapeHtml(j.host_name)}` : ""}`;
+          return;
+        }
+      }
+      if (r.status === 403 || (transport === "tunnel" && [404, 502, 503, 504].includes(r.status))) {
+        el.innerHTML = transport === "tunnel"
+          ? `<span style="color:var(--err-dot)">⚠️ 临时公网穿透已失效（可点「编辑」换新链接或「删」清理）</span>`
+          : `⚪ 主电脑已关闭远程接入（固定地址已保留）`;
+        return;
+      }
+      el.textContent = "⚪ 未开启远程 / 离线";
+    } catch {
+      const el = $(`host-probe-${probeKey}`);
+      if (!el) return;
+      el.textContent = transport === "tunnel"
+        ? "🌐 公网通道（受跨域安全页限制，点「切换进入」直连验证）"
+        : "⚪ 未开启远程或跨网不可达";
+    }
+  };
+
+  const runAllProbes = async () => {
+    const tasks = [
+      ...hosts.map((h) => probeOneHostCard(h, "own")),
+      ...relayHosts.map((h) => probeOneHostCard(h, "relay")),
+    ];
+    await Promise.allSettled(tasks);
+  };
+
+  runAllProbes();
+
+  $("btn-mh-refresh-all")?.addEventListener("click", async (e) => {
+    const restore = setBtnLoading(e.currentTarget, "刷新中…");
+    try {
+      await runAllProbes();
+      showToast("✅ 已完成全部主电脑在线状态检测");
+    } finally {
+      restore();
     }
   });
 
-  const buildSyncedTargetUrl = (rawUrl) => {
+  // Only carry client's OWN direct hosts (NEVER leak Host B's private relay list into another origin's storage!)
+  const buildSyncedTargetUrl = (rawUrl, includeSelf = true) => {
     const allToCarry = [...hosts];
-    if (!isRemote && st.enabled && st.pair_url) {
+    if (includeSelf && !isRemote && st.enabled && st.pair_url) {
       allToCarry.unshift({
         id: "self_" + (st.host_id || "local"),
         host_id: st.host_id || "",
@@ -8265,75 +8900,138 @@ async function openMultiHostModal(fromRemote = false) {
   document.querySelectorAll("[data-switch-host]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const hid = btn.dataset.switchHost;
+      const scope = btn.dataset.switchScope;
+      const hName = btn.dataset.switchName || "远端主机";
       const rawUrl = btn.dataset.switchUrl;
       closeModal();
-      if (isNative) {
+      if (isNative && scope !== "relay") {
         window.AetherNative.switchToHost(hid);
-      } else if (isRemote) {
-        location.href = buildSyncedTargetUrl(rawUrl);
-      } else if (window.pywebview?.api?.open_browser_window) {
-        window.pywebview.api.open_browser_window(buildSyncedTargetUrl(rawUrl));
+      } else if (isNative && scope === "relay") {
+        window.AetherNative.connectUrl(rawUrl);
       } else {
-        window.open(buildSyncedTargetUrl(rawUrl), "_blank");
+        const target = buildSyncedTargetUrl(rawUrl, scope !== "relay");
+        _openExternalOrPopupUrl(target, `星屿 · ${hName}`, false, `${scope}_${hid}`);
       }
     });
   });
 
   document.querySelectorAll("[data-newtab-host]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const target = buildSyncedTargetUrl(btn.dataset.newtabHost);
-      if (window.pywebview?.api?.open_browser_window) {
-        window.pywebview.api.open_browser_window(target);
-      } else {
-        window.open(target, "_blank");
-      }
+      const hName = btn.dataset.newtabName || "远端主机";
+      const target = buildSyncedTargetUrl(btn.dataset.newtabHost, true);
       closeModal();
+      _openExternalOrPopupUrl(target, `星屿 · ${hName}`, true, "");
     });
   });
 
-  document.querySelectorAll("[data-rename-host]").forEach((btn) => {
+  document.querySelectorAll("[data-edit-host]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const hid = btn.dataset.renameHost;
-      const curName = btn.dataset.renameCur || "";
-      openModal("修改主电脑名称", `
-        <input id="mh-rename-inp" class="field-input" value="${escapeHtml(curName)}" placeholder="输入新名称…" />
+      const hid = btn.dataset.editHost;
+      const scope = btn.dataset.editScope;
+      const curName = btn.dataset.editName || "";
+      const curUrl = btn.dataset.editUrl || "";
+      openModal("编辑主电脑名称与连接地址", `
+        <div style="display:flex;flex-direction:column;gap:10px">
+          <label class="field-label">主机名称
+            <input id="mh-edit-name" class="auth-input" value="${escapeHtml(curName)}" placeholder="输入主机名称…" />
+          </label>
+          <label class="field-label">配对 / 访问链接（公网隧道更新后直接粘贴替换即可）
+            <input id="mh-edit-url" class="auth-input" value="${escapeHtml(curUrl)}" placeholder="http://... 或 https://.../p/..." />
+          </label>
+        </div>
         <div class="modal-footer">
-          <button type="button" id="mh-rename-cancel" class="mini-btn ghost">取消</button>
-          <button type="button" id="mh-rename-ok" class="mini-btn">保存</button>
+          <button type="button" id="mh-edit-cancel" class="mini-btn ghost">取消</button>
+          <button type="button" id="mh-edit-ok" class="mini-btn">保存并重新检测</button>
         </div>
       `);
-      $("mh-rename-cancel").onclick = () => openMultiHostModal(fromRemote);
-      $("mh-rename-ok").onclick = async () => {
-        const nv = ($("mh-rename-inp")?.value || "").trim();
-        if (!nv) return;
-        if (isNative) {
-          window.AetherNative.renameHost(hid, nv);
-        } else if (isRemote) {
-          const list = loadClientBrowserHosts();
-          const it = list.find((x) => x.id === hid);
-          if (it) { it.name = nv; saveClientBrowserHosts(list); }
-        } else {
-          const it = hosts.find((x) => x.id === hid);
-          if (it) await api("/api/hosts", { method: "POST", body: JSON.stringify({ id: hid, name: nv, url: it.url }) });
+      $("mh-edit-cancel").onclick = () => openMultiHostModal(fromRemote);
+      $("mh-edit-ok").onclick = async () => {
+        const nv = ($("mh-edit-name")?.value || "").trim();
+        const uv = ($("mh-edit-url")?.value || "").trim();
+        if (!uv) { showToast("访问链接不能为空"); return; }
+        const finalName = nv || _extractOrigin(uv).replace(/^https?:\/\//, "");
+        const restore = setBtnLoading($("mh-edit-ok"), "保存中…");
+        try {
+          if (scope === "relay" || !isRemote) {
+            await api("/api/hosts", { method: "POST", body: JSON.stringify({ id: hid, name: finalName, url: uv }) });
+          } else if (isNative) {
+            if (typeof window.AetherNative.updateHost === "function") {
+              window.AetherNative.updateHost(hid, finalName, uv);
+            } else {
+              window.AetherNative.deleteHost(hid);
+              window.AetherNative.saveOrUpdateHost(finalName, uv);
+            }
+          } else {
+            const list = loadClientBrowserHosts();
+            const it = list.find((x) => x.id === hid);
+            if (it) {
+              it.name = finalName;
+              it.url = uv;
+              it.base_url = _extractOrigin(uv);
+              it.updated_at = Date.now();
+              saveClientBrowserHosts(list);
+            }
+          }
+          renderHostSwitcherPill();
+          showToast("✅ 已更新主机信息，正在重新检测在线状态…");
+          openMultiHostModal(fromRemote);
+        } catch (err) {
+          showToast(`更新失败：${err.message || err}`, 3800);
+        } finally {
+          restore();
         }
-        renderHostSwitcherPill();
-        openMultiHostModal(fromRemote);
       };
     });
   });
 
   document.querySelectorAll("[data-del-host]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
+    btn.addEventListener("click", () => {
       const hid = btn.dataset.delHost;
-      if (isNative) {
-        window.AetherNative.deleteHost(hid);
-      } else if (isRemote) {
-        saveClientBrowserHosts(loadClientBrowserHosts().filter((x) => x.id !== hid));
-      } else {
-        await api(`/api/hosts/${encodeURIComponent(hid)}`, { method: "DELETE" });
-      }
-      renderHostSwitcherPill();
-      openMultiHostModal(fromRemote);
+      const scope = btn.dataset.delScope;
+      const hName = btn.dataset.delName || "该主电脑";
+      const hUrl = btn.dataset.delUrl || "";
+      const isDeletingCurrentRemote = isRemote && scope === "own" && _extractOrigin(hUrl).toLowerCase() === curOrigin.toLowerCase();
+
+      openModal("确认移除主电脑配对", `
+        <div style="font-size:13px;line-height:1.65">
+          确定要删除主电脑 <strong>${escapeHtml(hName)}</strong> 的配对信息吗？<br/>
+          <span class="muted-text">删除后，将同步通知该主电脑从「已配对设备」中动态清除本设备${isDeletingCurrentRemote ? "，并断开当前远程连接" : ""}。</span>
+        </div>
+        <div class="modal-footer" style="justify-content:flex-end;gap:8px">
+          <button type="button" id="mh-del-cancel" class="mini-btn ghost">取消</button>
+          <button type="button" id="mh-del-confirm" class="mini-btn danger">确认删除</button>
+        </div>
+      `);
+      $("mh-del-cancel").onclick = () => openMultiHostModal(fromRemote);
+      $("mh-del-confirm").onclick = async () => {
+        const cbtn = $("mh-del-confirm");
+        const restore = setBtnLoading(cbtn, "移除中…");
+        try {
+          if (scope === "relay" || !isRemote) {
+            const cid = encodeURIComponent(getOrCreateClientUid());
+            await api(`/api/hosts/${encodeURIComponent(hid)}?notify_remote=true&client_id=${cid}`, { method: "DELETE" });
+          } else if (isNative) {
+            await _notifyRemoteHostUnpairDirect(hUrl);
+            window.AetherNative.deleteHost(hid);
+          } else {
+            await _notifyRemoteHostUnpairDirect(hUrl);
+            saveClientBrowserHosts(loadClientBrowserHosts().filter((x) => x.id !== hid));
+          }
+          renderHostSwitcherPill();
+          showToast(`已移除主电脑「${hName}」并同步清除配对状态`);
+          if (isDeletingCurrentRemote) {
+            closeModal();
+            notifyRemoteDisconnected(`已主动移除主电脑「${hName}」并解除配对。`, { removed: true, reason: "unpaired_self" });
+            return;
+          }
+          openMultiHostModal(fromRemote);
+        } catch (err) {
+          showToast(`移除失败：${err.message || err}`, 3800);
+          openMultiHostModal(fromRemote);
+        } finally {
+          restore();
+        }
+      };
     });
   });
 
@@ -8341,18 +9039,32 @@ async function openMultiHostModal(fromRemote = false) {
     const btn = $("btn-host-add");
     const nameVal = ($("host-name")?.value || "").trim();
     const urlVal = ($("host-url")?.value || "").trim();
+    const saveAsRelay = Boolean($("host-add-as-relay")?.checked) && canSeeRelay;
     if (!urlVal) { showToast("请先粘贴目标主电脑的配对链接"); return; }
     const restore = setBtnLoading(btn, "保存中…");
     try {
-      if (isNative) {
-        window.AetherNative.saveOrUpdateHost(nameVal, urlVal);
-      } else if (isRemote) {
-        upsertClientBrowserHost({ name: nameVal || _extractOrigin(urlVal).replace(/^https?:\/\//, ""), url: urlVal, forceName: Boolean(nameVal) });
-      } else {
+      const cleanName = nameVal || _extractOrigin(urlVal).replace(/^https?:\/\//, "");
+      if (saveAsRelay || !isRemote) {
+        // Probe first to learn stable remote_host_id so updating a renewed public tunnel URL deduplicates cleanly!
+        let rhid = "";
+        let probedName = "";
+        try {
+          const p = await api("/api/hosts/probe", { method: "POST", body: JSON.stringify({ url: urlVal }) });
+          if (p && p.host_id) rhid = p.host_id;
+          if (p && p.host_name) probedName = p.host_name;
+        } catch {}
         await api("/api/hosts", {
           method: "POST",
-          body: JSON.stringify({ name: nameVal || _extractOrigin(urlVal).replace(/^https?:\/\//, ""), url: urlVal }),
+          body: JSON.stringify({
+            name: nameVal || probedName || cleanName,
+            url: urlVal,
+            remote_host_id: rhid,
+          }),
         });
+      } else if (isNative) {
+        window.AetherNative.saveOrUpdateHost(nameVal, urlVal);
+      } else {
+        upsertClientBrowserHost({ name: cleanName, url: urlVal, forceName: Boolean(nameVal) });
       }
       renderHostSwitcherPill();
       showToast("✅ 主电脑已加入多主机列表（可随时切换）");
@@ -8374,6 +9086,9 @@ async function loadPlatformInfo() {
 // ---------- Wiring Events ----------
 
 function wireEvents() {
+  // Antigravity-style right-click context menu (Cut / Copy / Paste / Select All) on all inputs & textareas
+  installInputContextMenu();
+
   // Frameless custom titlebar drag across entire blank bar, double-click maximize, & 8-edge resize
   const tb = $("titlebar");
   tb.addEventListener("mousedown", (e) => {

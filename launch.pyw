@@ -746,6 +746,173 @@ def _apply_native_window_chrome(dark: bool = False) -> None:
         pass
 
 
+def _win32_clipboard_read() -> str:
+    """Fast zero-subprocess UTF-16 Unicode clipboard read on Windows."""
+    if not IS_WIN:
+        return ""
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.OpenClipboard.restype = ctypes.c_bool
+    user32.GetClipboardData.argtypes = [ctypes.c_uint]
+    user32.GetClipboardData.restype = ctypes.c_void_p
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = ctypes.c_bool
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalUnlock.restype = ctypes.c_bool
+    CF_UNICODETEXT = 13
+    for _ in range(5):
+        if user32.OpenClipboard(None):
+            try:
+                h = user32.GetClipboardData(CF_UNICODETEXT)
+                if not h:
+                    return ""
+                ptr = kernel32.GlobalLock(h)
+                if not ptr:
+                    return ""
+                try:
+                    return ctypes.wstring_at(ptr) or ""
+                finally:
+                    kernel32.GlobalUnlock(h)
+            finally:
+                user32.CloseClipboard()
+        time.sleep(0.01)
+    return ""
+
+
+def _win32_clipboard_write(text: str) -> bool:
+    """Fast zero-subprocess UTF-16 Unicode clipboard write on Windows."""
+    if not IS_WIN:
+        return False
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.OpenClipboard.restype = ctypes.c_bool
+    user32.EmptyClipboard.argtypes = []
+    user32.EmptyClipboard.restype = ctypes.c_bool
+    user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    user32.SetClipboardData.restype = ctypes.c_void_p
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = ctypes.c_bool
+    kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalUnlock.restype = ctypes.c_bool
+    CF_UNICODETEXT = 13
+    GMEM_MOVEABLE = 0x0002
+    data = (text or "").encode("utf-16le") + b"\x00\x00"
+    for _ in range(5):
+        if user32.OpenClipboard(None):
+            try:
+                user32.EmptyClipboard()
+                h = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+                if not h:
+                    return False
+                ptr = kernel32.GlobalLock(h)
+                if not ptr:
+                    return False
+                try:
+                    ctypes.memmove(ptr, data, len(data))
+                finally:
+                    kernel32.GlobalUnlock(h)
+                return bool(user32.SetClipboardData(CF_UNICODETEXT, h))
+            finally:
+                user32.CloseClipboard()
+        time.sleep(0.01)
+    return False
+
+
+def _posix_clipboard_read() -> str:
+    cmds = [["pbpaste"]] if IS_MAC else [["wl-paste", "--no-newline"], ["xclip", "-o", "-selection", "clipboard"], ["xsel", "-ob"]]
+    for cmd in cmds:
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=2)
+            if r.returncode == 0:
+                return r.stdout or ""
+        except Exception:
+            continue
+    return ""
+
+
+def _posix_clipboard_write(text: str) -> bool:
+    cmds = [["pbcopy"]] if IS_MAC else [["wl-copy"], ["xclip", "-i", "-selection", "clipboard"], ["xsel", "-ib"]]
+    for cmd in cmds:
+        try:
+            r = subprocess.run(cmd, input=text or "", text=True, capture_output=True, timeout=2)
+            if r.returncode == 0:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _is_webview_window_alive(win: Any) -> bool:
+    if win is None:
+        return False
+    try:
+        import webview
+        if win not in getattr(webview, "windows", []):
+            return False
+    except Exception:
+        pass
+    try:
+        native = getattr(win, "native", None)
+        if native is not None:
+            if bool(getattr(native, "IsDisposed", False)):
+                return False
+            handle = getattr(native, "Handle", None)
+            if IS_WIN and handle is not None:
+                h = int(handle.ToInt32())
+                if not h or not ctypes.windll.user32.IsWindow(h):
+                    return False
+        return True
+    except Exception:
+        return False
+
+
+def _focus_webview_window(win: Any) -> None:
+    if not win:
+        return
+    try:
+        native = getattr(win, "native", None)
+        if IS_WIN and native is not None and getattr(native, "Handle", None) is not None:
+            h = int(native.Handle.ToInt32())
+            if h:
+                _focus_hwnd(h)
+                return
+    except Exception:
+        pass
+    try:
+        win.restore()
+    except Exception:
+        pass
+
+
+class _ChildHostBridge:
+    """Safe bridge for spawned remote-host child windows (clipboard + nested window open only)."""
+
+    def __init__(self, parent: "DesktopBridge") -> None:
+        self._parent = parent
+
+    def clipboard_read(self) -> str:
+        return self._parent.clipboard_read()
+
+    def clipboard_write(self, text: str = "") -> bool:
+        return self._parent.clipboard_write(text)
+
+    def open_browser_window(self, url: str = "https://www.google.com") -> bool:
+        return self._parent.open_browser_window(url)
+
+    def open_remote_host_window(
+        self, url: str = "", title: str = "星屿 · 远端主机", new_window: bool = False, slot_key: str = ""
+    ) -> bool:
+        return self._parent.open_remote_host_window(url, title, new_window, slot_key)
+
+
 class DesktopBridge:
     """Exposed as `window.pywebview.api` inside WebView2.
     Keep internal handles prefixed with `_` so pywebview never serializes WinForms objects.
@@ -754,8 +921,16 @@ class DesktopBridge:
     def __init__(self, on_request_close=None) -> None:
         self._main_window: Any = None
         self._browser_win: Any = None
+        self._remote_windows: dict[str, Any] = {}
+        self._remote_seq: int = 0
         self._drag_lock = threading.Lock()
         self._on_request_close = on_request_close
+
+    def clipboard_read(self) -> str:
+        return _win32_clipboard_read() if IS_WIN else _posix_clipboard_read()
+
+    def clipboard_write(self, text: str = "") -> bool:
+        return _win32_clipboard_write(text) if IS_WIN else _posix_clipboard_write(text)
 
     def set_titlebar_theme(self, dark: bool = False) -> bool:
         _apply_native_window_chrome(dark=bool(dark))
@@ -930,26 +1105,110 @@ class DesktopBridge:
     def open_browser_window(self, url: str = "https://www.google.com") -> bool:
         import webview
 
-        target = url.strip() or "about:blank"
+        target = (url or "").strip() or "about:blank"
         if not target.startswith(("http://", "https://", "about:")):
             target = "https://" + target
         try:
-            if self._browser_win is not None:
+            if _is_webview_window_alive(self._browser_win):
                 try:
                     self._browser_win.load_url(target)
+                    _focus_webview_window(self._browser_win)
                     return True
                 except Exception:
                     self._browser_win = None
-            self._browser_win = webview.create_window(
+            else:
+                self._browser_win = None
+
+            w = webview.create_window(
                 "星屿 · 共享视窗",
                 url=target,
+                js_api=_ChildHostBridge(self),
                 width=1180,
                 height=780,
                 resizable=True,
             )
+            self._browser_win = w
+
+            def _on_closed() -> None:
+                if self._browser_win is w:
+                    self._browser_win = None
+
+            try:
+                w.events.closed += _on_closed
+            except Exception:
+                pass
             return True
         except Exception:
+            try:
+                webbrowser.open(target)
+                return True
+            except Exception:
+                return False
+
+    def open_remote_host_window(
+        self,
+        url: str = "",
+        title: str = "星屿 · 远端主机",
+        new_window: bool = False,
+        slot_key: str = "",
+    ) -> bool:
+        """Open a remote Aether host cleanly in a dedicated native window.
+        - `new_window=True` (并排开): ALWAYS spawns a brand-new independent window so multiple hosts run side-by-side.
+        - `new_window=False` (切换进入): reuses & focuses a still-alive window for `slot_key`, or recreates cleanly if closed."""
+        import webview
+
+        target = (url or "").strip()
+        if not target:
             return False
+        if not target.startswith(("http://", "https://")):
+            target = "http://" + target
+        win_title = (title or "星屿 · 远端主机").strip()[:64]
+        key = (slot_key or "").strip()
+
+        try:
+            # Prune any closed/disposed child windows first
+            for k in list(self._remote_windows.keys()):
+                if not _is_webview_window_alive(self._remote_windows.get(k)):
+                    self._remote_windows.pop(k, None)
+
+            if not new_window and key and key in self._remote_windows:
+                existing = self._remote_windows[key]
+                if _is_webview_window_alive(existing):
+                    try:
+                        existing.load_url(target)
+                        _focus_webview_window(existing)
+                        return True
+                    except Exception:
+                        self._remote_windows.pop(key, None)
+
+            self._remote_seq += 1
+            store_key = key if (not new_window and key) else f"side_{self._remote_seq}"
+            w = webview.create_window(
+                win_title,
+                url=target,
+                js_api=_ChildHostBridge(self),
+                width=1280,
+                height=840,
+                min_size=(720, 520),
+                resizable=True,
+            )
+            self._remote_windows[store_key] = w
+
+            def _on_closed(k=store_key, ref=w) -> None:
+                if self._remote_windows.get(k) is ref:
+                    self._remote_windows.pop(k, None)
+
+            try:
+                w.events.closed += _on_closed
+            except Exception:
+                pass
+            return True
+        except Exception:
+            try:
+                webbrowser.open(target)
+                return True
+            except Exception:
+                return False
 
     def notify_windows(self, title: str, body: str, flash: bool = True) -> bool:
         if flash:
@@ -1062,6 +1321,14 @@ def _run_posix_desktop() -> None:
         class _PosixBridge:
             def __init__(self) -> None:
                 self._main_window: Any = None
+                self._remote_windows: dict[str, Any] = {}
+                self._remote_seq: int = 0
+
+            def clipboard_read(self) -> str:
+                return _posix_clipboard_read()
+
+            def clipboard_write(self, text: str = "") -> bool:
+                return _posix_clipboard_write(text)
 
             def pick_files(self) -> list[str]:
                 if not self._main_window:
@@ -1078,6 +1345,44 @@ def _run_posix_desktop() -> None:
             def open_browser_window(self, target_url: str) -> bool:
                 webbrowser.open(target_url)
                 return True
+
+            def open_remote_host_window(
+                self, url: str = "", title: str = "星屿 · 远端主机", new_window: bool = False, slot_key: str = ""
+            ) -> bool:
+                target = (url or "").strip()
+                if not target:
+                    return False
+                if not target.startswith(("http://", "https://")):
+                    target = "http://" + target
+                try:
+                    for k in list(self._remote_windows.keys()):
+                        if not _is_webview_window_alive(self._remote_windows.get(k)):
+                            self._remote_windows.pop(k, None)
+                    key = (slot_key or "").strip()
+                    if not new_window and key and key in self._remote_windows:
+                        existing = self._remote_windows[key]
+                        if _is_webview_window_alive(existing):
+                            existing.load_url(target)
+                            return True
+                    self._remote_seq += 1
+                    store_key = key if (not new_window and key) else f"side_{self._remote_seq}"
+                    w = webview.create_window(
+                        (title or "星屿 · 远端主机").strip()[:64],
+                        url=target,
+                        js_api=self,
+                        width=1280,
+                        height=840,
+                        resizable=True,
+                    )
+                    self._remote_windows[store_key] = w
+                    try:
+                        w.events.closed += lambda k=store_key, ref=w: self._remote_windows.pop(k, None) if self._remote_windows.get(k) is ref else None
+                    except Exception:
+                        pass
+                    return True
+                except Exception:
+                    webbrowser.open(target)
+                    return True
 
         bridge = _PosixBridge()
         win = webview.create_window(

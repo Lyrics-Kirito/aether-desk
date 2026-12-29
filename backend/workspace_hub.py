@@ -319,6 +319,27 @@ class HostRegistryManager:
             saved = self.store.get_setting(HOSTS_SETTINGS_KEY, [])
             return list(saved) if isinstance(saved, list) else []
 
+    @staticmethod
+    def classify_transport(url: str) -> str:
+        from urllib.parse import urlsplit
+
+        raw = (url or "").strip()
+        if not raw:
+            return "lan"
+        if not re.match(r"^https?://", raw, re.I):
+            raw = "http://" + raw
+        host = (urlsplit(raw).hostname or "").strip().lower()
+        if any(
+            host.endswith(sfx)
+            for sfx in (".serveo.net", ".serveousercontent.com", ".trycloudflare.com", ".lhr.life", ".pinggy.link")
+        ):
+            return "tunnel"
+        if re.match(r"^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.", host):
+            return "mesh"
+        if re.match(r"^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|localhost$)", host):
+            return "lan"
+        return "mesh"
+
     def save_host(
         self,
         *,
@@ -326,6 +347,7 @@ class HostRegistryManager:
         url: str,
         note: str = "",
         host_id: str | None = None,
+        remote_host_id: str = "",
     ) -> dict[str, Any]:
         clean_name = (name or "").strip()
         clean_url = (url or "").strip()
@@ -333,6 +355,8 @@ class HostRegistryManager:
             raise ValueError("主机名称与访问地址不能为空")
         if not re.match(r"^https?://", clean_url, re.I):
             clean_url = "http://" + clean_url
+        clean_rhid = (remote_host_id or "").strip()
+        transport = self.classify_transport(clean_url)
         with self._lock:
             items = self.list_hosts()
             if host_id:
@@ -341,14 +365,31 @@ class HostRegistryManager:
                         it["name"] = clean_name
                         it["url"] = clean_url
                         it["note"] = (note or "").strip()
+                        it["transport"] = transport
+                        if clean_rhid:
+                            it["remote_host_id"] = clean_rhid
+                        it["updated_at"] = time.time()
+                        self.store.set_setting(HOSTS_SETTINGS_KEY, items)
+                        return it
+            # Deduplicate by remote_host_id if saving an updated URL (e.g. renewed public tunnel) for the same PC!
+            if clean_rhid:
+                for it in items:
+                    if it.get("remote_host_id") == clean_rhid:
+                        it["name"] = clean_name
+                        it["url"] = clean_url
+                        if note:
+                            it["note"] = note.strip()
+                        it["transport"] = transport
                         it["updated_at"] = time.time()
                         self.store.set_setting(HOSTS_SETTINGS_KEY, items)
                         return it
             rec = {
                 "id": uuid.uuid4().hex[:8],
+                "remote_host_id": clean_rhid,
                 "name": clean_name,
                 "url": clean_url,
                 "note": (note or "").strip(),
+                "transport": transport,
                 "created_at": time.time(),
             }
             items.append(rec)
@@ -376,47 +417,107 @@ class HostRegistryManager:
             base = "http://" + base
         parsed = urlsplit(base)
         probe_root = f"{parsed.scheme}://{parsed.netloc}".rstrip("/") if parsed.netloc else base.split("?", 1)[0].rstrip("/")
+        transport = HostRegistryManager.classify_transport(probe_root)
         is_private = bool(
             re.match(r"^https?://(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|localhost)", probe_root, re.I)
         )
-        client_kwargs: dict[str, Any] = {"timeout": 5.5, "follow_redirects": False, "trust_env": False}
-        if not is_private:
-            proxy = get_system_proxy_url()
-            if proxy:
-                client_kwargs["proxy"] = proxy
-        t0 = time.monotonic()
-        try:
-            async with httpx.AsyncClient(**client_kwargs) as cli:
-                r = await cli.get(f"{probe_root}/api/remote/ping")
-                ms = int((time.monotonic() - t0) * 1000)
-                if r.status_code == 200:
-                    j = r.json()
-                    if j.get("enabled") is False:
-                        return {"online": False, "latency_ms": ms, "error": "主机已关闭远程接入"}
-                    return {
-                        "online": True,
-                        "latency_ms": ms,
-                        "version": j.get("version", ""),
-                        "host_id": j.get("host_id", ""),
-                        "host_name": j.get("host_name", ""),
-                        "needs_pair": not bool(j.get("authorized")),
-                    }
-                if r.status_code == 403:
-                    return {"online": False, "latency_ms": ms, "error": "主机已关闭远程接入"}
-                # Fallback for older hosts without /api/remote/ping
-                r2 = await cli.get(f"{probe_root}/api/system/platform")
-                ms2 = int((time.monotonic() - t0) * 1000)
-                if r2.status_code == 200:
-                    j2 = r2.json()
-                    return {
-                        "online": True,
+        probe_headers = {
+            "Accept": "application/json",
+            "serveo-skip-browser-warning": "true",
+            "Bypass-Tunnel-Reminder": "true",
+            "User-Agent": "AetherHostProbe/2.8",
+        }
+        proxy = None if is_private else get_system_proxy_url()
+        # Try direct first (fastest for LAN, Tailscale, & Serveo direct), then fallback to system proxy if configured!
+        proxy_attempts: list[str | None] = [None, proxy] if proxy else [None]
+
+        last_result: dict[str, Any] = {"online": False, "transport": transport, "error": "连接超时"}
+        for px in proxy_attempts:
+            client_kwargs: dict[str, Any] = {
+                "timeout": 4.5 if is_private else 6.5,
+                "follow_redirects": False,
+                "trust_env": False,
+            }
+            if px:
+                client_kwargs["proxy"] = px
+            t0 = time.monotonic()
+            try:
+                async with httpx.AsyncClient(**client_kwargs) as cli:
+                    r = await cli.get(
+                        f"{probe_root}/api/remote/ping",
+                        params={"serveo-skip-browser-warning": "true"},
+                        headers=probe_headers,
+                    )
+                    ms = int((time.monotonic() - t0) * 1000)
+                    ctype = (r.headers.get("content-type") or "").lower()
+                    if r.status_code == 200 and "json" in ctype:
+                        j = r.json()
+                        if j.get("enabled") is False:
+                            return {
+                                "online": False,
+                                "latency_ms": ms,
+                                "transport": transport,
+                                "host_disabled": True,
+                                "ephemeral_dead": transport == "tunnel",
+                                "error": "主机已关闭远程接入",
+                            }
+                        return {
+                            "online": True,
+                            "latency_ms": ms,
+                            "transport": transport,
+                            "version": j.get("version", ""),
+                            "host_id": j.get("host_id", ""),
+                            "host_name": j.get("host_name", ""),
+                            "needs_pair": not bool(j.get("authorized")),
+                        }
+                    if r.status_code == 403:
+                        return {
+                            "online": False,
+                            "latency_ms": ms,
+                            "transport": transport,
+                            "host_disabled": True,
+                            "ephemeral_dead": transport == "tunnel",
+                            "error": "主机已关闭远程接入",
+                        }
+                    if r.status_code in (404, 502, 503, 504) and transport == "tunnel":
+                        return {
+                            "online": False,
+                            "latency_ms": ms,
+                            "transport": transport,
+                            "host_disabled": True,
+                            "ephemeral_dead": True,
+                            "error": f"公网穿透通道已关闭或失效（HTTP {r.status_code}）",
+                        }
+                    # Fallback for older hosts without /api/remote/ping
+                    r2 = await cli.get(
+                        f"{probe_root}/api/system/platform",
+                        params={"serveo-skip-browser-warning": "true"},
+                        headers=probe_headers,
+                    )
+                    ms2 = int((time.monotonic() - t0) * 1000)
+                    if r2.status_code == 200 and "json" in (r2.headers.get("content-type") or "").lower():
+                        j2 = r2.json()
+                        return {
+                            "online": True,
+                            "latency_ms": ms2,
+                            "transport": transport,
+                            "os": j2.get("os", ""),
+                            "version": j2.get("version", ""),
+                            "needs_pair": False,
+                        }
+                    if r2.status_code == 401:
+                        return {"online": True, "latency_ms": ms2, "transport": transport, "needs_pair": True}
+                    last_result = {
+                        "online": False,
                         "latency_ms": ms2,
-                        "os": j2.get("os", ""),
-                        "version": j2.get("version", ""),
-                        "needs_pair": False,
+                        "transport": transport,
+                        "ephemeral_dead": transport == "tunnel" and r2.status_code in (404, 502, 503, 504),
+                        "error": f"HTTP {r2.status_code}",
                     }
-                if r2.status_code == 401:
-                    return {"online": True, "latency_ms": ms2, "needs_pair": True}
-                return {"online": False, "latency_ms": ms2, "error": f"HTTP {r2.status_code}"}
-        except Exception as exc:
-            return {"online": False, "error": str(exc)[:120]}
+            except Exception as exc:
+                last_result = {
+                    "online": False,
+                    "transport": transport,
+                    "error": str(exc)[:120],
+                }
+        return last_result

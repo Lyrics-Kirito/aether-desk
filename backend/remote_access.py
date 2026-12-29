@@ -401,9 +401,22 @@ def _strip_host_port(host_header: str | None) -> str:
     return h
 
 
-def _normalize_device_signature(client_ip: str, user_agent: str) -> tuple[str, str]:
-    """Return `(device_key, friendly_label)` so the same phone/tablet never counts twice."""
-    ip = (client_ip or "").strip() or "unknown"
+_MODE_LABELS = {
+    "lan": "局域网",
+    "tunnel": "公网穿透",
+    "mesh": "异地组网",
+}
+
+
+def _sid_public_id(sid: str) -> str:
+    return hashlib.sha256((sid or "").encode("utf-8")).hexdigest()[:12]
+
+
+def _normalize_device_signature(
+    client_ip: str, user_agent: str, client_id: str = ""
+) -> tuple[str, str, str, str]:
+    """Return `(device_key, friendly_label, kind, ua_fp)` so the same device never duplicates
+    across LAN / Public Tunnel / Mesh IP changes or repeated QR pairings."""
     ua = (user_agent or "").strip()
     low = ua.lower()
     if "aethermobileapp" in low:
@@ -434,7 +447,10 @@ def _normalize_device_signature(client_ip: str, user_agent: str) -> tuple[str, s
     else:
         kind = "web_client"
         label = "远程设备"
-    return f"{ip}|{kind}", f"{label} ({ip})"
+    ua_fp = hashlib.sha256(f"{kind}|{ua}".encode("utf-8")).hexdigest()[:16]
+    cid = re.sub(r"[^a-zA-Z0-9_-]", "", (client_id or "").strip())[:48]
+    dev_key = f"cid:{cid}" if cid else f"ua:{ua_fp}"
+    return dev_key, label, kind, ua_fp
 
 
 class RemoteAccessManager:
@@ -477,16 +493,42 @@ class RemoteAccessManager:
         self._preferred_port: int = int(saved.get("preferred_port") or 18766)
         self._custom_public_url: str = str(saved.get("custom_public_url") or "").strip()
         self._allow_full_fs: bool = bool(saved.get("allow_full_fs", False))
+        # Nested remote control / cascading relay permission (A -> B -> C): STRICTLY default OFF!
+        self._allow_remote_relay: bool = bool(saved.get("allow_remote_relay", False))
         if need_save:
             self._save_config_locked()
 
-        # Restore persisted paired sessions so PC restarts/updates never force mobile re-login!
+        # Restore persisted paired sessions & auto-deduplicate legacy IP-based duplicates cleanly
         raw_sessions = self.store.get_setting(REMOTE_SESSIONS_KEY, {}) or {}
         if isinstance(raw_sessions, dict):
             cutoff = time.time() - SESSION_TTL_SECONDS
+            loaded: list[tuple[str, dict[str, Any]]] = []
             for sid, rec in raw_sessions.items():
                 if isinstance(sid, str) and isinstance(rec, dict) and float(rec.get("last_seen") or 0) >= cutoff:
-                    self._paired_sessions[sid] = dict(rec)
+                    loaded.append((sid, dict(rec)))
+            loaded.sort(key=lambda kv: float(kv[1].get("last_seen") or 0), reverse=True)
+            seen_keys: set[str] = set()
+            deduped = False
+            for sid, rec in loaded:
+                ip = str(rec.get("ip") or "")
+                ua = str(rec.get("ua") or "")
+                cid = str(rec.get("client_id") or "")
+                dev_key, label, kind, ua_fp = _normalize_device_signature(ip, ua, cid)
+                dedup_bucket = f"cid:{cid}" if cid else f"ua:{ua_fp}"
+                if dedup_bucket in seen_keys:
+                    deduped = True
+                    continue
+                seen_keys.add(dedup_bucket)
+                rec["device_key"] = dev_key
+                rec["kind"] = kind
+                rec["ua_fp"] = ua_fp
+                rec["label"] = label
+                if not rec.get("connection_mode"):
+                    mode = "mesh" if _is_mesh_cgnat_ip(ip) else ("lan" if ip.startswith(("192.168.", "10.", "172.")) else "tunnel")
+                    rec["connection_mode"] = mode
+                self._paired_sessions[sid] = rec
+            if deduped:
+                self._save_sessions_locked()
 
     def set_tunnel_change_callback(self, cb: Callable[[], None] | None) -> None:
         self._tunnel.set_on_change(cb)
@@ -501,6 +543,7 @@ class RemoteAccessManager:
                 "preferred_port": self._preferred_port,
                 "custom_public_url": self._custom_public_url,
                 "allow_full_fs": self._allow_full_fs,
+                "allow_remote_relay": self._allow_remote_relay,
             },
         )
 
@@ -536,6 +579,47 @@ class RemoteAccessManager:
             self._allow_full_fs = bool(enabled)
             self._save_config_locked()
         return self.get_status()
+
+    @property
+    def allow_remote_relay(self) -> bool:
+        return self._allow_remote_relay
+
+    def set_allow_remote_relay(self, enabled: bool) -> dict[str, Any]:
+        with self._lock:
+            self._allow_remote_relay = bool(enabled)
+            self._save_config_locked()
+        return self.get_status()
+
+    def detect_connection_mode(
+        self,
+        *,
+        real_ip: str = "",
+        headers: Any = None,
+    ) -> tuple[str, str]:
+        """Classify a remote request transport into `tunnel` (公网穿透), `mesh` (异地组网), or `lan` (局域网)."""
+        if self.is_tunneled_request(headers):
+            return "tunnel", _MODE_LABELS["tunnel"]
+        hdr_map: dict[str, str] = {}
+        if headers is not None:
+            try:
+                for k, v in headers.items():
+                    hdr_map[str(k).lower()] = str(v)
+            except Exception:
+                pass
+        host_only = _strip_host_port(hdr_map.get("host"))
+        if _is_mesh_cgnat_ip(real_ip) or _is_mesh_cgnat_ip(host_only):
+            return "mesh", _MODE_LABELS["mesh"]
+        custom_host = ""
+        if self._custom_public_url:
+            try:
+                from urllib.parse import urlsplit
+                custom_host = (urlsplit(self._custom_public_url).hostname or "").strip().lower()
+            except Exception:
+                custom_host = ""
+        if custom_host and host_only and host_only == custom_host:
+            if not host_only.startswith(("192.168.", "10.", "172.")):
+                return "mesh", _MODE_LABELS["mesh"]
+        return "lan", _MODE_LABELS["lan"]
 
     def classify_request(
         self,
@@ -631,36 +715,57 @@ class RemoteAccessManager:
         client_ip: str = "",
         user_agent: str = "",
         existing_sid: str | None = None,
+        client_id: str = "",
+        connection_mode: str = "lan",
     ) -> str:
         now = time.time()
-        dev_key, dev_label = _normalize_device_signature(client_ip, user_agent)
+        clean_cid = re.sub(r"[^a-zA-Z0-9_-]", "", (client_id or "").strip())[:48]
+        mode = connection_mode if connection_mode in _MODE_LABELS else "lan"
+        dev_key, dev_label, kind, ua_fp = _normalize_device_signature(client_ip, user_agent, clean_cid)
         with self._lock:
             # 1. Reuse existing valid session cookie from the same client (zero duplication!)
             if existing_sid and existing_sid in self._paired_sessions:
                 rec = self._paired_sessions[existing_sid]
                 rec["last_seen"] = now
                 rec["ip"] = client_ip or rec.get("ip", "")
-                if dev_label:
-                    rec["label"] = dev_label
+                rec["ua"] = (user_agent or rec.get("ua", ""))[:180]
+                rec["label"] = dev_label
+                rec["kind"] = kind
+                rec["ua_fp"] = ua_fp
+                rec["connection_mode"] = mode
+                if clean_cid:
+                    rec["client_id"] = clean_cid
+                    rec["device_key"] = f"cid:{clean_cid}"
+                else:
                     rec["device_key"] = dev_key
                 self._save_sessions_locked()
                 return existing_sid
 
-            # 2. Deduplicate by (IP + device family): re-pairing from the same phone/app replaces its old entry
-            dup_sids = [
-                k
-                for k, v in self._paired_sessions.items()
-                if v.get("device_key") == dev_key
-            ]
+            # 2. Deduplicate across repeated pairings / LAN<->Tunnel switches:
+            #    Match by persistent `client_id` OR exact browser `ua_fp` (eliminates duplicate Windows/Mac entries!)
+            dup_sids: list[str] = []
+            for k, v in self._paired_sessions.items():
+                v_cid = str(v.get("client_id") or "")
+                v_ufp = str(v.get("ua_fp") or "")
+                if clean_cid and v_cid and v_cid == clean_cid:
+                    dup_sids.append(k)
+                elif (not clean_cid or not v_cid) and v_ufp and v_ufp == ua_fp:
+                    dup_sids.append(k)
+                elif v.get("device_key") == dev_key:
+                    dup_sids.append(k)
             for old_sid in dup_sids:
                 self._paired_sessions.pop(old_sid, None)
 
             sid = secrets.token_urlsafe(24)
             self._paired_sessions[sid] = {
                 "ip": client_ip,
-                "ua": (user_agent or "")[:120],
+                "ua": (user_agent or "")[:180],
+                "client_id": clean_cid,
+                "kind": kind,
+                "ua_fp": ua_fp,
                 "device_key": dev_key,
                 "label": dev_label,
+                "connection_mode": mode,
                 "paired_at": now,
                 "last_seen": now,
             }
@@ -671,6 +776,92 @@ class RemoteAccessManager:
                 self._paired_sessions.pop(oldest, None)
             self._save_sessions_locked()
         return sid
+
+    def touch_session(
+        self,
+        sid: str | None,
+        *,
+        client_ip: str = "",
+        connection_mode: str = "",
+        client_id: str = "",
+    ) -> bool:
+        """Update live transport mode / client_id on an active session; returns True if UI-visible fields changed."""
+        if not sid:
+            return False
+        clean_cid = re.sub(r"[^a-zA-Z0-9_-]", "", (client_id or "").strip())[:48]
+        changed = False
+        with self._lock:
+            rec = self._paired_sessions.get(sid)
+            if not rec:
+                return False
+            rec["last_seen"] = time.time()
+            if client_ip and rec.get("ip") != client_ip:
+                rec["ip"] = client_ip
+                changed = True
+            if connection_mode in _MODE_LABELS and rec.get("connection_mode") != connection_mode:
+                rec["connection_mode"] = connection_mode
+                changed = True
+            if clean_cid and rec.get("client_id") != clean_cid:
+                rec["client_id"] = clean_cid
+                rec["device_key"] = f"cid:{clean_cid}"
+                # Also merge any older session belonging to the exact same client_id
+                dups = [k for k, v in self._paired_sessions.items() if k != sid and v.get("client_id") == clean_cid]
+                for old_k in dups:
+                    self._paired_sessions.pop(old_k, None)
+                    changed = True
+            if changed:
+                self._save_sessions_locked()
+        return changed
+
+    def revoke_session_by_sid(self, sid: str | None) -> bool:
+        if not sid:
+            return False
+        with self._lock:
+            if sid in self._paired_sessions:
+                self._paired_sessions.pop(sid, None)
+                self._save_sessions_locked()
+                return True
+        return False
+
+    def revoke_session_by_public_id(self, sid_id: str) -> str | None:
+        target = (sid_id or "").strip()
+        if not target:
+            return None
+        with self._lock:
+            for sid in list(self._paired_sessions.keys()):
+                if _sid_public_id(sid) == target:
+                    self._paired_sessions.pop(sid, None)
+                    self._save_sessions_locked()
+                    return sid
+        return None
+
+    def revoke_sessions_for_client(
+        self,
+        *,
+        sid: str | None = None,
+        client_id: str = "",
+        user_agent: str = "",
+    ) -> list[str]:
+        """Revoke all sessions belonging to the calling remote client (used when client deletes host)."""
+        clean_cid = re.sub(r"[^a-zA-Z0-9_-]", "", (client_id or "").strip())[:48]
+        _, _, _, ua_fp = _normalize_device_signature("", user_agent, clean_cid)
+        removed: list[str] = []
+        with self._lock:
+            for k in list(self._paired_sessions.keys()):
+                v = self._paired_sessions.get(k) or {}
+                hit = False
+                if sid and k == sid:
+                    hit = True
+                elif clean_cid and v.get("client_id") == clean_cid:
+                    hit = True
+                elif not sid and not clean_cid and user_agent and v.get("ua_fp") == ua_fp:
+                    hit = True
+                if hit:
+                    self._paired_sessions.pop(k, None)
+                    removed.append(k)
+            if removed:
+                self._save_sessions_locked()
+        return removed
 
     def _prune_expired_sessions_locked(self) -> None:
         cutoff = time.time() - SESSION_TTL_SECONDS
@@ -895,13 +1086,16 @@ class RemoteAccessManager:
             apk_ver = get_embedded_android_apk_version(apk_path) if apk_ok else APP_VERSION
             devices = [
                 {
+                    "sid_id": _sid_public_id(sid),
                     "label": str(v.get("label") or v.get("ip") or "远程设备"),
                     "ip": str(v.get("ip") or ""),
+                    "connection_mode": str(v.get("connection_mode") or "lan"),
+                    "connection_label": _MODE_LABELS.get(str(v.get("connection_mode") or "lan"), "局域网"),
                     "last_seen": float(v.get("last_seen") or 0),
                 }
-                for v in sorted(
-                    self._paired_sessions.values(),
-                    key=lambda x: x.get("last_seen", 0),
+                for sid, v in sorted(
+                    self._paired_sessions.items(),
+                    key=lambda kv: kv[1].get("last_seen", 0),
                     reverse=True,
                 )
             ]
@@ -925,6 +1119,7 @@ class RemoteAccessManager:
                 "custom_pair_url": custom_pair_url,
                 "custom_qr_svg": custom_qr_svg,
                 "allow_full_fs": self._allow_full_fs,
+                "allow_remote_relay": self._allow_remote_relay,
                 "android_apk_available": apk_ok,
                 "android_apk_size": apk_size,
                 "android_apk_version": apk_ver,

@@ -285,6 +285,10 @@ def _render_index_html(boot_sid: str = "", *, include_bootstrap: bool = True) ->
 
 @app.middleware("http")
 async def remote_auth_and_cache_middleware(request: Request, call_next):
+    # Let CORS preflight pass cleanly through to CORSMiddleware
+    if request.method == "OPTIONS":
+        return await call_next(request)
+
     p = request.url.path
     raw_host = request.client.host if request.client else "127.0.0.1"
     srv_scope = request.scope.get("server")
@@ -295,6 +299,12 @@ async def remote_auth_and_cache_middleware(request: Request, call_next):
         server_port=srv_port,
         url_scheme=request.url.scheme,
     )
+    req_cid = (
+        request.headers.get("x-aether-client-id")
+        or request.query_params.get("cid")
+        or ""
+    ).strip()
+    conn_mode, _ = remote_access.detect_connection_mode(real_ip=real_ip, headers=request.headers)
 
     # Handle one-click QR pairing URLs:
     # - Path-based `/p/<token>` (PRIMARY: preserved across third-party GET interstitial forms like Serveo!)
@@ -323,6 +333,8 @@ async def remote_auth_and_cache_middleware(request: Request, call_next):
                 client_ip=real_ip,
                 user_agent=request.headers.get("user-agent", ""),
                 existing_sid=existing_sid,
+                client_id=req_cid,
+                connection_mode=conn_mode,
             )
             asyncio.create_task(
                 hub.broadcast({"type": "remote_status_updated", "status": remote_access.get_status()})
@@ -350,6 +362,7 @@ async def remote_auth_and_cache_middleware(request: Request, call_next):
     if p not in (
         "/api/remote/pair",
         "/api/remote/ping",
+        "/api/remote/unpair-self",
         "/api/remote/download/android",
         "/static/manifest.json",
         "/static/favicon.svg",
@@ -369,19 +382,32 @@ async def remote_auth_and_cache_middleware(request: Request, call_next):
             is_trusted_local=is_local,
         )
         if not authed:
+            cors_hdr = {"Access-Control-Allow-Origin": "*"} if request.headers.get("origin") else {}
             if not is_local and not remote_access.is_enabled:
                 if p.startswith("/api/"):
                     return JSONResponse(
                         {"detail": "宿主机已关闭远程访问", "reason": "remote_disabled"},
                         status_code=403,
+                        headers=cors_hdr,
                     )
                 return HTMLResponse(_REMOTE_PAIR_HTML, status_code=403)
             if p.startswith("/api/"):
                 return JSONResponse(
                     {"detail": "远程访问未授权，请先扫描桌面端二维码或输入配对令牌"},
                     status_code=401,
+                    headers=cors_hdr,
                 )
             return HTMLResponse(_REMOTE_PAIR_HTML, status_code=401)
+        if not is_local and sess_sid:
+            if remote_access.touch_session(
+                sess_sid,
+                client_ip=real_ip,
+                connection_mode=conn_mode,
+                client_id=req_cid,
+            ):
+                asyncio.create_task(
+                    hub.broadcast({"type": "remote_status_updated", "status": remote_access.get_status()})
+                )
 
     resp = await call_next(request)
     if p == "/":
@@ -406,9 +432,17 @@ class ConnectionHub:
         self._sockets: set[WebSocket] = set()
         self._remote_sockets: set[WebSocket] = set()
         self._tunneled_sockets: set[WebSocket] = set()
+        self._socket_sids: dict[WebSocket, str] = {}
         self._lock = asyncio.Lock()
 
-    async def connect(self, ws: WebSocket, *, is_remote: bool = False, is_tunneled: bool = False) -> None:
+    async def connect(
+        self,
+        ws: WebSocket,
+        *,
+        is_remote: bool = False,
+        is_tunneled: bool = False,
+        sid: str = "",
+    ) -> None:
         await ws.accept()
         async with self._lock:
             self._sockets.add(ws)
@@ -416,12 +450,42 @@ class ConnectionHub:
                 self._remote_sockets.add(ws)
             if is_tunneled:
                 self._tunneled_sockets.add(ws)
+            if sid:
+                self._socket_sids[ws] = sid
 
     async def disconnect(self, ws: WebSocket) -> None:
         async with self._lock:
             self._sockets.discard(ws)
             self._remote_sockets.discard(ws)
             self._tunneled_sockets.discard(ws)
+            self._socket_sids.pop(ws, None)
+
+    async def disconnect_sids(
+        self, sids: list[str], *, reason: str = "device_removed", code: int = 4401
+    ) -> int:
+        sid_set = {s for s in (sids or []) if s}
+        if not sid_set:
+            return 0
+        async with self._lock:
+            targets = [ws for ws, s in list(self._socket_sids.items()) if s in sid_set]
+            for ws in targets:
+                self._socket_sids.pop(ws, None)
+                self._tunneled_sockets.discard(ws)
+                self._remote_sockets.discard(ws)
+                self._sockets.discard(ws)
+        if not targets:
+            return 0
+        payload = json.dumps({"type": "remote_disconnected", "reason": reason}, ensure_ascii=False)
+        for ws in targets:
+            try:
+                await asyncio.wait_for(ws.send_text(payload), timeout=0.6)
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(ws.close(code=code, reason=reason), timeout=0.6)
+            except Exception:
+                pass
+        return len(targets)
 
     async def disconnect_remote(
         self, *, reason: str = "disabled", code: int = 4403, tunneled_only: bool = False
@@ -433,6 +497,7 @@ class ConnectionHub:
                 self._tunneled_sockets.discard(ws)
                 self._remote_sockets.discard(ws)
                 self._sockets.discard(ws)
+                self._socket_sids.pop(ws, None)
         if not targets:
             return 0
         payload = json.dumps({"type": "remote_disconnected", "reason": reason}, ensure_ascii=False)
@@ -465,6 +530,7 @@ class ConnectionHub:
                     self._sockets.discard(ws)
                     self._remote_sockets.discard(ws)
                     self._tunneled_sockets.discard(ws)
+                    self._socket_sids.pop(ws, None)
 
 
 hub = ConnectionHub()
@@ -705,20 +771,31 @@ async def ws_endpoint(ws: WebSocket) -> None:
     if is_remote and not remote_access.is_enabled:
         await ws.close(code=4403, reason="remote_disabled")
         return
+    sess_sid = (
+        ws.cookies.get(REMOTE_COOKIE_NAME)
+        or ws.headers.get("x-aether-session")
+        or ws.query_params.get("sid")
+        or ""
+    )
     if not remote_access.is_request_authorized(
         client_host=real_ip,
-        cookie_sid=(
-            ws.cookies.get(REMOTE_COOKIE_NAME)
-            or ws.headers.get("x-aether-session")
-            or ws.query_params.get("sid")
-        ),
+        cookie_sid=sess_sid,
         auth_header=ws.headers.get("authorization"),
         query_token=ws.query_params.get("token"),
         is_trusted_local=is_local,
     ):
         await ws.close(code=4401, reason="unauthorized")
         return
-    await hub.connect(ws, is_remote=is_remote, is_tunneled=is_tunneled)
+    if is_remote and sess_sid:
+        conn_mode, _ = remote_access.detect_connection_mode(real_ip=real_ip, headers=ws.headers)
+        ws_cid = (ws.headers.get("x-aether-client-id") or ws.query_params.get("cid") or "").strip()
+        if remote_access.touch_session(
+            sess_sid, client_ip=real_ip, connection_mode=conn_mode, client_id=ws_cid
+        ):
+            asyncio.create_task(
+                hub.broadcast({"type": "remote_status_updated", "status": remote_access.get_status()})
+            )
+    await hub.connect(ws, is_remote=is_remote, is_tunneled=is_tunneled, sid=sess_sid)
     try:
         while True:
             await ws.receive_text()
@@ -1896,7 +1973,7 @@ class RemoteToggleRequest(BaseModel):
 
 @app.get("/api/remote/ping")
 async def api_remote_ping(request: Request) -> JSONResponse:
-    """Fast unauthenticated liveness & session-validity probe for mobile clients."""
+    """Fast unauthenticated liveness & session-validity probe for mobile/multi-host clients."""
     raw_host = request.client.host if request.client else "127.0.0.1"
     srv_scope = request.scope.get("server")
     srv_port = int(srv_scope[1]) if (srv_scope and len(srv_scope) > 1 and srv_scope[1]) else None
@@ -1906,12 +1983,17 @@ async def api_remote_ping(request: Request) -> JSONResponse:
         server_port=srv_port,
         url_scheme=request.url.scheme,
     )
+    cors_headers = {
+        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Headers": "*",
+    }
     enabled = bool(remote_access.is_enabled or is_local)
     if not enabled:
         return JSONResponse(
             {"ok": False, "enabled": False, "authorized": False, "reason": "remote_disabled"},
             status_code=403,
-            headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+            headers=cors_headers,
         )
     authed = remote_access.is_request_authorized(
         client_host=real_ip,
@@ -1924,6 +2006,7 @@ async def api_remote_ping(request: Request) -> JSONResponse:
         query_token=request.query_params.get("token"),
         is_trusted_local=is_local,
     )
+    conn_mode, conn_label = remote_access.detect_connection_mode(real_ip=real_ip, headers=request.headers)
     return JSONResponse(
         {
             "ok": True,
@@ -1932,9 +2015,12 @@ async def api_remote_ping(request: Request) -> JSONResponse:
             "version": APP_VERSION,
             "host_id": remote_access.host_id,
             "host_name": remote_access.host_name,
+            "allow_remote_relay": bool(remote_access.allow_remote_relay),
+            "connection_mode": conn_mode,
+            "connection_label": conn_label,
         },
         status_code=200,
-        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+        headers=cors_headers,
     )
 
 
@@ -2016,6 +2102,91 @@ async def api_remote_fs_scope(request: Request, req: RemoteFsScopeRequest) -> di
     return st
 
 
+class RemoteRelayPermissionRequest(BaseModel):
+    allow_remote_relay: bool = False
+
+
+@app.post("/api/remote/relay-permission")
+async def api_remote_relay_permission(
+    request: Request, req: RemoteRelayPermissionRequest
+) -> dict[str, Any]:
+    """Host-local-only toggle controlling whether remote visitors (A) can see or cascade-control
+    other remote hosts managed by this PC (B -> C)."""
+    if not _is_req_local(request):
+        raise HTTPException(403, "安全限制：仅主电脑本机可更改嵌套远程操控（级联套娃）权限")
+    st = remote_access.set_allow_remote_relay(req.allow_remote_relay)
+    await hub.broadcast({"type": "remote_status_updated", "status": st})
+    return st
+
+
+@app.delete("/api/remote/devices/{sid_id}")
+async def api_remote_kick_device(request: Request, sid_id: str) -> dict[str, Any]:
+    """Host-local-only endpoint to remove a single paired device and disconnect it immediately."""
+    if not _is_req_local(request):
+        raise HTTPException(403, "安全限制：仅主电脑本机可移除已配对设备")
+    revoked_sid = remote_access.revoke_session_by_public_id(sid_id)
+    if revoked_sid:
+        await hub.disconnect_sids([revoked_sid], reason="device_removed", code=4401)
+    st = remote_access.get_status()
+    await hub.broadcast({"type": "remote_status_updated", "status": st})
+    return st
+
+
+class RemoteUnpairSelfRequest(BaseModel):
+    token: str = ""
+    client_id: str = ""
+
+
+@app.post("/api/remote/unpair-self")
+async def api_remote_unpair_self(
+    request: Request, req: RemoteUnpairSelfRequest | None = None
+) -> JSONResponse:
+    """Called by a paired remote device when it removes this host from its saved list, so the
+    host PC's paired-device list dynamically removes it in real time."""
+    raw_host = request.client.host if request.client else ""
+    srv_scope = request.scope.get("server")
+    srv_port = int(srv_scope[1]) if (srv_scope and len(srv_scope) > 1 and srv_scope[1]) else None
+    is_local, real_ip, _ = remote_access.classify_request(
+        client_host=raw_host,
+        headers=request.headers,
+        server_port=srv_port,
+        url_scheme=request.url.scheme,
+    )
+    sess_sid = (
+        request.cookies.get(REMOTE_COOKIE_NAME)
+        or request.headers.get("x-aether-session")
+        or request.query_params.get("sid")
+        or ""
+    )
+    body_tok = (req.token if req else "") or ""
+    body_cid = (req.client_id if req else "") or ""
+    req_cid = (body_cid or request.headers.get("x-aether-client-id") or request.query_params.get("cid") or "").strip()
+
+    authed = remote_access.is_request_authorized(
+        client_host=real_ip,
+        cookie_sid=sess_sid,
+        auth_header=request.headers.get("authorization"),
+        query_token=body_tok or request.query_params.get("token"),
+        is_trusted_local=is_local,
+    )
+    cors_headers = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "*"}
+    if not authed:
+        return JSONResponse({"ok": False, "detail": "未授权的解绑请求"}, status_code=401, headers=cors_headers)
+
+    removed = remote_access.revoke_sessions_for_client(
+        sid=sess_sid or None,
+        client_id=req_cid,
+        user_agent=request.headers.get("user-agent", ""),
+    )
+    if removed:
+        await hub.disconnect_sids(removed, reason="unpaired_self", code=4401)
+    st = remote_access.get_status()
+    await hub.broadcast({"type": "remote_status_updated", "status": st})
+    resp = JSONResponse({"ok": True, "removed": len(removed)}, status_code=200, headers=cors_headers)
+    resp.delete_cookie(REMOTE_COOKIE_NAME)
+    return resp
+
+
 class RemoteHostNameRequest(BaseModel):
     host_name: str
 
@@ -2043,6 +2214,7 @@ async def api_remote_rotate() -> dict[str, Any]:
 
 class RemotePairRequest(BaseModel):
     token: str
+    client_id: str = ""
 
 
 @app.post("/api/remote/pair")
@@ -2060,10 +2232,14 @@ async def api_remote_pair(request: Request, req: RemotePairRequest) -> JSONRespo
         server_port=srv_port,
         url_scheme=request.url.scheme,
     )
+    conn_mode, _ = remote_access.detect_connection_mode(real_ip=real_ip, headers=request.headers)
+    req_cid = (req.client_id or request.headers.get("x-aether-client-id") or "").strip()
     sid = remote_access.create_session(
         client_ip=real_ip,
         user_agent=request.headers.get("user-agent", ""),
         existing_sid=request.cookies.get(REMOTE_COOKIE_NAME),
+        client_id=req_cid,
+        connection_mode=conn_mode,
     )
     await hub.broadcast({"type": "remote_status_updated", "status": remote_access.get_status()})
     resp = JSONResponse({"ok": True, "sid": sid})
@@ -2375,9 +2551,77 @@ def api_delete_skill(scope: str, slug: str, room_id: str = "") -> dict[str, Any]
     return {"ok": ok, "skills": skills_mgr.list_skills(ws)}
 
 
+def _require_host_registry_access(request: Request) -> None:
+    """Enforce zero-knowledge isolation when a remote visitor (PC A) accesses this host (PC B):
+    unless PC B explicitly enabled `allow_remote_relay` locally, PC A gets 403 and can NEVER
+    discover, probe, add, or cascade into PC B's saved hosts (e.g. PC C)."""
+    if not _is_req_local(request) and not remote_access.allow_remote_relay:
+        raise HTTPException(403, "主电脑未开启嵌套远程操控（级联）权限，禁止读取或操作其远端主机列表")
+
+
+async def _notify_remote_host_unpair(host_url: str, client_id: str = "", user_agent: str = "") -> bool:
+    """Best-effort notify a remote host's `/api/remote/unpair-self` when this PC deletes its saved pairing."""
+    import re
+    from urllib.parse import parse_qs, urlsplit
+    import httpx
+    from .platform_compat import get_system_proxy_url
+
+    raw = (host_url or "").strip()
+    if not raw:
+        return False
+    if not re.match(r"^https?://", raw, re.I):
+        raw = "http://" + raw
+    parsed = urlsplit(raw)
+    if not parsed.netloc:
+        return False
+    origin = f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
+    tok = ""
+    if parsed.path.startswith("/p/"):
+        tok = parsed.path[3:].strip("/").split("/")[0]
+    if not tok:
+        qs = parse_qs(parsed.query)
+        tok = (qs.get("pair") or qs.get("token") or [""])[0]
+    is_private = bool(
+        re.match(r"^https?://(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|localhost)", origin, re.I)
+    )
+    hdrs = {
+        "serveo-skip-browser-warning": "true",
+        "Bypass-Tunnel-Reminder": "true",
+        "Content-Type": "application/json",
+    }
+    if tok:
+        hdrs["Authorization"] = f"Bearer {tok}"
+    if client_id:
+        hdrs["X-Aether-Client-Id"] = client_id
+    if user_agent:
+        hdrs["User-Agent"] = user_agent
+    proxy = None if is_private else get_system_proxy_url()
+    for px in ([None, proxy] if proxy else [None]):
+        kw: dict[str, Any] = {"timeout": 3.5, "follow_redirects": False, "trust_env": False}
+        if px:
+            kw["proxy"] = px
+        try:
+            async with httpx.AsyncClient(**kw) as cli:
+                r = await cli.post(
+                    f"{origin}/api/remote/unpair-self",
+                    params={"serveo-skip-browser-warning": "true"},
+                    headers=hdrs,
+                    json={"token": tok, "client_id": client_id},
+                )
+                if r.status_code == 200:
+                    return True
+        except Exception:
+            continue
+    return False
+
+
 @app.get("/api/hosts")
-def api_list_hosts() -> dict[str, Any]:
-    return {"hosts": hosts_mgr.list_hosts()}
+def api_list_hosts(request: Request) -> dict[str, Any]:
+    _require_host_registry_access(request)
+    return {
+        "hosts": hosts_mgr.list_hosts(),
+        "relay_authorized": (not _is_req_local(request)) and remote_access.allow_remote_relay,
+    }
 
 
 class HostSaveRequest(BaseModel):
@@ -2385,21 +2629,44 @@ class HostSaveRequest(BaseModel):
     name: str
     url: str
     note: str = ""
+    remote_host_id: str = ""
 
 
 @app.post("/api/hosts")
-def api_save_host(req: HostSaveRequest) -> dict[str, Any]:
+def api_save_host(request: Request, req: HostSaveRequest) -> dict[str, Any]:
+    _require_host_registry_access(request)
     try:
-        rec = hosts_mgr.save_host(name=req.name, url=req.url, note=req.note, host_id=req.id)
+        rec = hosts_mgr.save_host(
+            name=req.name,
+            url=req.url,
+            note=req.note,
+            host_id=req.id,
+            remote_host_id=req.remote_host_id,
+        )
         return {"ok": True, "host": rec, "hosts": hosts_mgr.list_hosts()}
     except Exception as exc:
         raise HTTPException(400, str(exc))
 
 
 @app.delete("/api/hosts/{host_id}")
-def api_delete_host(host_id: str) -> dict[str, Any]:
+async def api_delete_host(
+    request: Request,
+    host_id: str,
+    notify_remote: bool = True,
+    client_id: str = "",
+) -> dict[str, Any]:
+    _require_host_registry_access(request)
+    target = next((h for h in hosts_mgr.list_hosts() if h.get("id") == host_id), None)
     ok = hosts_mgr.delete_host(host_id)
-    return {"ok": ok, "hosts": hosts_mgr.list_hosts()}
+    notified = False
+    if ok and notify_remote and target and target.get("url"):
+        cid = (client_id or request.headers.get("x-aether-client-id") or "").strip()
+        notified = await _notify_remote_host_unpair(
+            str(target.get("url") or ""),
+            client_id=cid,
+            user_agent=request.headers.get("user-agent", ""),
+        )
+    return {"ok": ok, "notified_remote": notified, "hosts": hosts_mgr.list_hosts()}
 
 
 class HostProbeRequest(BaseModel):
@@ -2407,7 +2674,8 @@ class HostProbeRequest(BaseModel):
 
 
 @app.post("/api/hosts/probe")
-async def api_probe_host(req: HostProbeRequest) -> dict[str, Any]:
+async def api_probe_host(request: Request, req: HostProbeRequest) -> dict[str, Any]:
+    _require_host_registry_access(request)
     return await hosts_mgr.probe_host(req.url)
 
 
