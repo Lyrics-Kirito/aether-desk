@@ -4429,6 +4429,22 @@ body:not(.light) .dev-mode-tag.tunnel { color: #8ea8ff; }
   color: #b45309;
 }
 body:not(.light) .dev-mode-tag.mesh { color: #fbbf24; }
+.device-chip.is-offline {
+  opacity: 0.68;
+}
+.dev-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.dev-live-dot.on {
+  background: #1d9a64;
+  box-shadow: 0 0 0 2px rgba(29, 154, 100, 0.24);
+}
+.dev-live-dot.off {
+  background: #9ca3af;
+}
 .dev-kick-btn {
   display: inline-flex;
   align-items: center;
@@ -4807,7 +4823,14 @@ body:not(.light) .dev-mode-tag.mesh { color: #fbbf24; }
     display: none !important;
   }
 
-  /* Full-Height Native Edge-to-Edge Left & Right Swipe Drawers */
+  /* Silky-Smooth 60/120fps Mobile Drawers, Bottom Sheets & Tap Feedback */
+  .mobile-sidebar-backdrop {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    background: rgba(10, 12, 18, 0.36);
+    transition: opacity 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+    will-change: opacity;
+  }
   .app-shell .sidebar {
     position: fixed;
     top: 0;
@@ -4822,13 +4845,56 @@ body:not(.light) .dev-mode-tag.mesh { color: #fbbf24; }
     border-right: 1px solid var(--border-hairline) !important;
     border-radius: 0 22px 22px 0;
     background: var(--bg-sidebar);
-    box-shadow: 10px 0 36px rgba(15, 23, 42, 0.18);
+    box-shadow: 10px 0 32px rgba(15, 23, 42, 0.16);
     transform: translate3d(-104%, 0, 0);
-    transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+    transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
     will-change: transform;
+    contain: layout style;
+    -webkit-overflow-scrolling: touch;
   }
   .app-shell.mobile-drawer-open .sidebar {
     transform: translate3d(0, 0, 0);
+  }
+  .sidebar .room-item,
+  .sidebar .engine-row,
+  .mob-drawer-foot-btn,
+  .mob-sheet-btn,
+  .mini-btn {
+    transition: transform 0.14s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.15s ease, opacity 0.15s ease;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .sidebar .room-item:active,
+  .sidebar .engine-row:active,
+  .mob-drawer-foot-btn:active,
+  .mob-sheet-btn:active,
+  .mini-btn:active {
+    transform: scale(0.975);
+  }
+  .message-list {
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-y: contain;
+  }
+  .msg-row {
+    animation: aetherMobMsgIn 0.18s cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  @keyframes aetherMobMsgIn {
+    from { opacity: 0; transform: translate3d(0, 6px, 0); }
+    to { opacity: 1; transform: translate3d(0, 0, 0); }
+  }
+  .modal-backdrop:not(.hidden) {
+    animation: aetherFadeIn 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .modal-backdrop:not(.hidden) .modal-card {
+    animation: aetherSheetUp 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
+    will-change: transform, opacity;
+  }
+  @keyframes aetherFadeIn {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  @keyframes aetherSheetUp {
+    from { opacity: 0.4; transform: translate3d(0, 32px, 0); }
+    to { opacity: 1; transform: translate3d(0, 0, 0); }
   }
   .mob-drawer-head {
     display: flex !important;

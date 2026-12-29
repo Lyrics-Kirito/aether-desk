@@ -460,6 +460,10 @@ class ConnectionHub:
             self._tunneled_sockets.discard(ws)
             self._socket_sids.pop(ws, None)
 
+    def get_active_sids(self) -> set[str]:
+        """Thread-safe snapshot of currently connected WebSocket session IDs."""
+        return {s for s in list(self._socket_sids.values()) if s}
+
     async def disconnect_sids(
         self, sids: list[str], *, reason: str = "device_removed", code: int = 4401
     ) -> int:
@@ -545,6 +549,7 @@ skills_mgr = SkillsRegistryManager()
 hosts_mgr = HostRegistryManager(store)
 remote_access = RemoteAccessManager(store)
 remote_access.attach_app(app)
+remote_access.set_active_sids_provider(hub.get_active_sids)
 coordinator = Coordinator(
     store,
     codex,
@@ -796,6 +801,10 @@ async def ws_endpoint(ws: WebSocket) -> None:
                 hub.broadcast({"type": "remote_status_updated", "status": remote_access.get_status()})
             )
     await hub.connect(ws, is_remote=is_remote, is_tunneled=is_tunneled, sid=sess_sid)
+    if is_remote:
+        asyncio.create_task(
+            hub.broadcast({"type": "remote_status_updated", "status": remote_access.get_status(include_qr=False)})
+        )
     try:
         while True:
             await ws.receive_text()
@@ -803,6 +812,14 @@ async def ws_endpoint(ws: WebSocket) -> None:
         await hub.disconnect(ws)
     except Exception:
         await hub.disconnect(ws)
+    finally:
+        if is_remote:
+            async def _broadcast_presence_after_close() -> None:
+                await asyncio.sleep(0.35)
+                await hub.broadcast(
+                    {"type": "remote_status_updated", "status": remote_access.get_status(include_qr=False)}
+                )
+            asyncio.create_task(_broadcast_presence_after_close())
 
 
 # ---------- Engine Status & Native Auth ----------
@@ -2007,18 +2024,33 @@ async def api_remote_ping(request: Request) -> JSONResponse:
         is_trusted_local=is_local,
     )
     conn_mode, conn_label = remote_access.detect_connection_mode(real_ip=real_ip, headers=request.headers)
+    apk_path = FRONTEND_DIR / "Aether-Android.apk"
+    apk_ver = get_embedded_android_apk_version(apk_path) if apk_path.is_file() else APP_VERSION
+    payload: dict[str, Any] = {
+        "ok": True,
+        "enabled": True,
+        "authorized": bool(authed),
+        "version": APP_VERSION,
+        "android_apk_version": apk_ver,
+        "host_id": remote_access.host_id,
+        "host_name": remote_access.host_name,
+        "allow_remote_relay": bool(remote_access.allow_remote_relay),
+        "connection_mode": conn_mode,
+        "connection_label": conn_label,
+    }
+    # ONLY for already-authorized paired devices: return current active endpoint URLs so devices
+    # reconnecting via LAN / Mesh / Live session automatically follow auto-healed public tunnel URLs!
+    if authed:
+        st_lite = remote_access.get_status(include_qr=False)
+        pub_info = st_lite.get("public_tunnel") or {}
+        payload["endpoints"] = {
+            "lan_pair_url": st_lite.get("pair_url") or "",
+            "public_pair_url": pub_info.get("pair_url") or "",
+            "public_base_url": pub_info.get("public_url") or "",
+            "custom_pair_url": st_lite.get("custom_pair_url") or "",
+        }
     return JSONResponse(
-        {
-            "ok": True,
-            "enabled": True,
-            "authorized": bool(authed),
-            "version": APP_VERSION,
-            "host_id": remote_access.host_id,
-            "host_name": remote_access.host_name,
-            "allow_remote_relay": bool(remote_access.allow_remote_relay),
-            "connection_mode": conn_mode,
-            "connection_label": conn_label,
-        },
+        payload,
         status_code=200,
         headers=cors_headers,
     )
@@ -2060,7 +2092,32 @@ async def api_remote_tunnel_toggle(req: RemoteTunnelToggleRequest) -> dict[str, 
         except Exception:
             pass
 
+    def _on_tunnel_auto_healed(new_public_url: str) -> None:
+        """Broadcast ONLY on automatic self-heal URL rotation (never on manual token reset/close!)
+        so paired clients seamlessly follow the new public tunnel URL without re-scanning."""
+        try:
+            st_now = remote_access.get_status(include_qr=False)
+            pub = st_now.get("public_tunnel") or {}
+            asyncio.run_coroutine_threadsafe(
+                hub.broadcast(
+                    {
+                        "type": "tunnel_url_rotated",
+                        "auto_healed": True,
+                        "host_id": remote_access.host_id,
+                        "host_name": remote_access.host_name,
+                        "public_url": new_public_url,
+                        "pair_url": pub.get("pair_url") or f"{new_public_url.rstrip('/')}/p/{remote_access.token}",
+                        "lan_pair_url": st_now.get("pair_url") or "",
+                        "custom_pair_url": st_now.get("custom_pair_url") or "",
+                    }
+                ),
+                loop,
+            )
+        except Exception:
+            pass
+
     remote_access.set_tunnel_change_callback(_on_tunnel_change)
+    remote_access.set_tunnel_auto_healed_callback(_on_tunnel_auto_healed)
     try:
         if req.enabled:
             st = await asyncio.to_thread(remote_access.enable_public_tunnel, req.provider)
@@ -2117,6 +2174,39 @@ async def api_remote_relay_permission(
     st = remote_access.set_allow_remote_relay(req.allow_remote_relay)
     await hub.broadcast({"type": "remote_status_updated", "status": st})
     return st
+
+
+class RemoteTunnelConfigRequest(BaseModel):
+    serveo_subdomain: str | None = None
+    cf_tunnel_token: str | None = None
+    cf_fixed_url: str | None = None
+
+
+@app.post("/api/remote/tunnel/config")
+async def api_remote_tunnel_config(
+    request: Request, req: RemoteTunnelConfigRequest
+) -> dict[str, Any]:
+    """Host-local-only persistent 24h tunnel settings (Serveo fixed subdomain / Cloudflare Named Tunnel Token)."""
+    if not _is_req_local(request):
+        raise HTTPException(403, "安全限制：仅主电脑本机可配置永久公网穿透参数")
+    st = remote_access.set_tunnel_persistent_config(
+        serveo_subdomain=req.serveo_subdomain,
+        cf_tunnel_token=req.cf_tunnel_token,
+        cf_fixed_url=req.cf_fixed_url,
+    )
+    await hub.broadcast({"type": "remote_status_updated", "status": st})
+    return st
+
+
+@app.delete("/api/remote/devices/offline")
+async def api_remote_clear_offline_devices(request: Request) -> dict[str, Any]:
+    """Host-local-only: clear all currently disconnected remembered paired sessions in 1 click."""
+    if not _is_req_local(request):
+        raise HTTPException(403, "安全限制：仅主电脑本机可清理离线配对设备")
+    removed = remote_access.clear_offline_sessions()
+    st = remote_access.get_status()
+    await hub.broadcast({"type": "remote_status_updated", "status": st})
+    return {"ok": True, "removed": removed, "status": st}
 
 
 @app.delete("/api/remote/devices/{sid_id}")

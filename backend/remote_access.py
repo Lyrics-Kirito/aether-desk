@@ -468,6 +468,7 @@ class RemoteAccessManager:
         self._main_loop: asyncio.AbstractEventLoop | None = None
         self._app_ref: Any = None
         self._paired_sessions: dict[str, dict[str, Any]] = {}
+        self._active_sids_provider: Callable[[], set[str]] | None = None
         self._tunnel = PublicTunnelManager()
 
         saved = self.store.get_setting(REMOTE_SETTINGS_KEY, {}) or {}
@@ -492,9 +493,17 @@ class RemoteAccessManager:
         self._host_name: str = host_name
         self._preferred_port: int = int(saved.get("preferred_port") or 18766)
         self._custom_public_url: str = str(saved.get("custom_public_url") or "").strip()
+        self._serveo_subdomain: str = str(saved.get("serveo_subdomain") or "").strip()
+        self._cf_tunnel_token: str = str(saved.get("cf_tunnel_token") or "").strip()
+        self._cf_fixed_url: str = str(saved.get("cf_fixed_url") or "").strip()
         self._allow_full_fs: bool = bool(saved.get("allow_full_fs", False))
         # Nested remote control / cascading relay permission (A -> B -> C): STRICTLY default OFF!
         self._allow_remote_relay: bool = bool(saved.get("allow_remote_relay", False))
+        self._tunnel.configure_persistent(
+            serveo_subdomain=self._serveo_subdomain,
+            cf_tunnel_token=self._cf_tunnel_token,
+            cf_fixed_url=self._cf_fixed_url,
+        )
         if need_save:
             self._save_config_locked()
 
@@ -533,6 +542,12 @@ class RemoteAccessManager:
     def set_tunnel_change_callback(self, cb: Callable[[], None] | None) -> None:
         self._tunnel.set_on_change(cb)
 
+    def set_tunnel_auto_healed_callback(self, cb: Callable[[str], None] | None) -> None:
+        self._tunnel.set_on_auto_healed(cb)
+
+    def set_active_sids_provider(self, cb: Callable[[], set[str]] | None) -> None:
+        self._active_sids_provider = cb
+
     def _save_config_locked(self) -> None:
         self.store.set_setting(
             REMOTE_SETTINGS_KEY,
@@ -542,10 +557,54 @@ class RemoteAccessManager:
                 "host_name": self._host_name,
                 "preferred_port": self._preferred_port,
                 "custom_public_url": self._custom_public_url,
+                "serveo_subdomain": self._serveo_subdomain,
+                "cf_tunnel_token": self._cf_tunnel_token,
+                "cf_fixed_url": self._cf_fixed_url,
                 "allow_full_fs": self._allow_full_fs,
                 "allow_remote_relay": self._allow_remote_relay,
             },
         )
+
+    def set_tunnel_persistent_config(
+        self,
+        *,
+        serveo_subdomain: str | None = None,
+        cf_tunnel_token: str | None = None,
+        cf_fixed_url: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if serveo_subdomain is not None:
+                self._serveo_subdomain = re.sub(r"[^a-zA-Z0-9-]", "", serveo_subdomain.strip().lower())[:32]
+            if cf_tunnel_token is not None:
+                self._cf_tunnel_token = cf_tunnel_token.strip()
+            if cf_fixed_url is not None:
+                u = cf_fixed_url.strip().rstrip("/")
+                if u and not re.match(r"^https?://", u, re.I):
+                    u = "https://" + u
+                self._cf_fixed_url = u
+            self._tunnel.configure_persistent(
+                serveo_subdomain=self._serveo_subdomain,
+                cf_tunnel_token=self._cf_tunnel_token,
+                cf_fixed_url=self._cf_fixed_url,
+            )
+            self._save_config_locked()
+        return self.get_status()
+
+    def clear_offline_sessions(self) -> int:
+        """Remove all remembered sessions that do NOT currently have an active live WebSocket."""
+        active_sids: set[str] = set()
+        if self._active_sids_provider:
+            try:
+                active_sids = set(self._active_sids_provider() or set())
+            except Exception:
+                pass
+        with self._lock:
+            to_del = [sid for sid in self._paired_sessions if sid not in active_sids]
+            for sid in to_del:
+                self._paired_sessions.pop(sid, None)
+            if to_del:
+                self._save_sessions_locked()
+            return len(to_del)
 
     @property
     def host_id(self) -> str:
@@ -1084,6 +1143,12 @@ class RemoteAccessManager:
             apk_ok = apk_path.is_file() and apk_path.stat().st_size > 4096
             apk_size = apk_path.stat().st_size if apk_ok else 0
             apk_ver = get_embedded_android_apk_version(apk_path) if apk_ok else APP_VERSION
+            active_sids: set[str] = set()
+            if self._active_sids_provider:
+                try:
+                    active_sids = set(self._active_sids_provider() or set())
+                except Exception:
+                    pass
             devices = [
                 {
                     "sid_id": _sid_public_id(sid),
@@ -1091,14 +1156,16 @@ class RemoteAccessManager:
                     "ip": str(v.get("ip") or ""),
                     "connection_mode": str(v.get("connection_mode") or "lan"),
                     "connection_label": _MODE_LABELS.get(str(v.get("connection_mode") or "lan"), "局域网"),
+                    "online": sid in active_sids,
                     "last_seen": float(v.get("last_seen") or 0),
                 }
                 for sid, v in sorted(
                     self._paired_sessions.items(),
-                    key=lambda kv: kv[1].get("last_seen", 0),
+                    key=lambda kv: (1 if kv[0] in active_sids else 0, kv[1].get("last_seen", 0)),
                     reverse=True,
                 )
             ]
+            online_count = sum(1 for d in devices if d["online"])
             return {
                 "enabled": self._enabled,
                 "headless": self._headless_mode,
@@ -1111,6 +1178,7 @@ class RemoteAccessManager:
                 "base_url": base_url,
                 "pair_url": pair_url,
                 "token_preview": self._token[:6] + "…" + self._token[-4:],
+                "online_devices": online_count,
                 "active_devices": len(self._paired_sessions),
                 "devices": devices,
                 "qr_svg": qr_svg,

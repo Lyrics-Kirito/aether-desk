@@ -53,6 +53,7 @@ PROVIDER_LABELS = {
     "auto": "智能自动多线路（优先 Serveo 高速直连）",
     "serveo": "Serveo（免下载 · 国内 4G/5G 极速直连）",
     "cloudflare": "Cloudflare Quick Tunnel",
+    "cloudflare_token": "Cloudflare 永久固定隧道（24h 零掉线）",
     "localhost_run": "localhost.run（备用）",
 }
 
@@ -108,6 +109,18 @@ def ensure_tunnel_ssh_key() -> Path:
     key_path = tools_dir / "aether_tunnel_ed25519"
     if key_path.is_file() and key_path.stat().st_size > 100:
         return key_path
+
+
+def get_tunnel_ssh_public_key() -> str:
+    """Return the OpenSSH `.pub` string for our dedicated tunnel key (for free fixed Serveo subdomains)."""
+    try:
+        key_path = ensure_tunnel_ssh_key()
+        pub_path = Path(str(key_path) + ".pub")
+        if pub_path.is_file():
+            return pub_path.read_text(encoding="utf-8", errors="ignore").strip()
+    except Exception:
+        pass
+    return ""
     keygen = shutil.which("ssh-keygen")
     if not keygen and is_windows():
         cand = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "OpenSSH" / "ssh-keygen.exe"
@@ -125,6 +138,18 @@ def ensure_tunnel_ssh_key() -> Path:
         except Exception:
             pass
     return key_path
+
+
+def get_tunnel_ssh_public_key() -> str:
+    """Return the OpenSSH `.pub` string for our dedicated tunnel key (for free fixed Serveo subdomains)."""
+    try:
+        key_path = ensure_tunnel_ssh_key()
+        pub_path = Path(str(key_path) + ".pub")
+        if pub_path.is_file():
+            return pub_path.read_text(encoding="utf-8", errors="ignore").strip()
+    except Exception:
+        pass
+    return ""
 
 
 def _extract_meaningful_error(lines: list[str], provider: str) -> str:
@@ -149,13 +174,18 @@ def _extract_meaningful_error(lines: list[str], provider: str) -> str:
 class PublicTunnelManager:
     """Manages on-demand public HTTPS tunnels with multi-provider automatic failover."""
 
-    def __init__(self, on_change: Callable[[], None] | None = None) -> None:
+    def __init__(
+        self,
+        on_change: Callable[[], None] | None = None,
+        on_auto_healed: Callable[[str], None] | None = None,
+    ) -> None:
         self._lock = threading.RLock()
         self._on_change = on_change
+        self._on_auto_healed = on_auto_healed
         self._proc: subprocess.Popen[str] | None = None
         self._reader_thread: threading.Thread | None = None
         self._state: str = "idle"  # idle | downloading | starting | running | error
-        self._provider: str = ""  # active provider: localhost_run | cloudflare | serveo
+        self._provider: str = ""  # active provider: localhost_run | cloudflare | cloudflare_token | serveo
         self._preferred_provider: str = "auto"
         self._public_url: str = ""
         self._local_port: int = 0
@@ -165,14 +195,42 @@ class PublicTunnelManager:
         self._download_speed_bps: float = 0.0
         self._download_stage: str = ""
         self._started_at: float = 0.0
+        self._last_health_ok_at: float = 0.0
+        self._serveo_subdomain: str = ""
+        self._cf_tunnel_token: str = ""
+        self._cf_fixed_url: str = ""
         self._want_running: bool = False
         self._reconnect_attempt: int = 0
         self._reconnect_thread: threading.Thread | None = None
+        self._health_thread: threading.Thread | None = None
+        self._health_stop = threading.Event()
         self._cancel_event = threading.Event()
         atexit.register(self.stop)
 
     def set_on_change(self, cb: Callable[[], None] | None) -> None:
         self._on_change = cb
+
+    def set_on_auto_healed(self, cb: Callable[[str], None] | None) -> None:
+        self._on_auto_healed = cb
+
+    def configure_persistent(
+        self,
+        *,
+        serveo_subdomain: str | None = None,
+        cf_tunnel_token: str | None = None,
+        cf_fixed_url: str | None = None,
+    ) -> None:
+        with self._lock:
+            if serveo_subdomain is not None:
+                clean_sub = re.sub(r"[^a-zA-Z0-9-]", "", serveo_subdomain.strip().lower())[:32]
+                self._serveo_subdomain = clean_sub
+            if cf_tunnel_token is not None:
+                self._cf_tunnel_token = cf_tunnel_token.strip()
+            if cf_fixed_url is not None:
+                u = cf_fixed_url.strip().rstrip("/")
+                if u and not re.match(r"^https?://", u, re.I):
+                    u = "https://" + u
+                self._cf_fixed_url = u
 
     def _emit_change(self) -> None:
         cb = self._on_change
@@ -219,7 +277,12 @@ class PublicTunnelManager:
                 "error": self._error,
                 "bin_installed": bin_path is not None,
                 "ssh_available": ssh_path is not None,
-                "started_at": self._started_at if self._state == "running" else 0.0,
+                "started_at": self._started_at if self.is_running else 0.0,
+                "last_health_ok_at": self._last_health_ok_at if self.is_running else 0.0,
+                "serveo_subdomain": self._serveo_subdomain,
+                "ssh_public_key": get_tunnel_ssh_public_key() if ssh_path is not None else "",
+                "cf_tunnel_configured": bool(self._cf_tunnel_token and self._cf_fixed_url),
+                "cf_fixed_url": self._cf_fixed_url,
                 "download": {
                     "downloaded": self._download_downloaded,
                     "total": self._download_total,
@@ -372,6 +435,11 @@ class PublicTunnelManager:
         key_path = ensure_tunnel_ssh_key()
         null_hosts = "NUL" if is_windows() else "/dev/null"
 
+        serveo_bind = (
+            f"{self._serveo_subdomain}:80:127.0.0.1:{local_port}"
+            if (provider == "serveo" and self._serveo_subdomain)
+            else f"80:127.0.0.1:{local_port}"
+        )
         base_opts = [
             str(ssh),
             "-T",
@@ -384,7 +452,7 @@ class PublicTunnelManager:
             "-o", "ExitOnForwardFailure=yes",
             "-o", "IdentitiesOnly=yes",
             "-i", str(key_path),
-            "-R", f"80:127.0.0.1:{local_port}",
+            "-R", serveo_bind,
         ]
         if provider == "localhost_run":
             cmd = [*base_opts, "nokey@localhost.run", "--", "--output", "json"]
@@ -595,6 +663,183 @@ class PublicTunnelManager:
 
         return None, "", last_tail
 
+    def _spawn_cloudflare_named(
+        self, local_port: int
+    ) -> tuple[subprocess.Popen[str] | None, str, list[str]]:
+        """Run an authenticated Cloudflare Zero Trust Named Tunnel (100% free, 24/7 zero-drop fixed HTTPS URL!)."""
+        token = self._cf_tunnel_token.strip()
+        fixed_url = self._cf_fixed_url.strip().rstrip("/")
+        if not token or not fixed_url:
+            raise RuntimeError("请先填写 Cloudflare 永久固定隧道 Token 与绑定的专属域名")
+        bin_path = self._ensure_cloudflared_binary()
+        with self._lock:
+            self._state = "starting"
+            self._download_stage = "正在启动 Cloudflare 永久固定隧道（24h 零掉线）…"
+        self._emit_change()
+
+        has_proxy = bool(get_system_proxy_url())
+        attempts = [False, True] if has_proxy else [False]
+        last_tail: list[str] = []
+
+        for use_proxy in attempts:
+            if self._cancel_event.is_set():
+                raise RuntimeError("已取消开启公网穿透")
+            cmd = [
+                str(bin_path),
+                "tunnel",
+                "--no-autoupdate",
+                "--protocol",
+                "http2",
+                "run",
+                "--token",
+                token,
+            ]
+            env = os.environ.copy()
+            env["NO_PROXY"] = "127.0.0.1,localhost,::1"
+            env["no_proxy"] = "127.0.0.1,localhost,::1"
+            if use_proxy:
+                sys_proxy = get_system_proxy_url()
+                if sys_proxy:
+                    env["HTTP_PROXY"] = sys_proxy
+                    env["HTTPS_PROXY"] = sys_proxy
+                    env["http_proxy"] = sys_proxy
+                    env["https_proxy"] = sys_proxy
+            else:
+                for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
+                    env.pop(k, None)
+
+            popen_kwargs: dict[str, Any] = {
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "stdin": subprocess.DEVNULL,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "bufsize": 1,
+                "env": env,
+            }
+            if is_windows():
+                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+            ready_evt = threading.Event()
+            tail_lines: list[str] = []
+
+            def _reader(p=proc, lines=tail_lines, evt=ready_evt) -> None:
+                try:
+                    assert p.stdout is not None
+                    for raw in p.stdout:
+                        line = raw.strip()
+                        if line:
+                            lines.append(line)
+                            if len(lines) > 25:
+                                del lines[0]
+                            low = line.lower()
+                            if "registered tunnel connection" in low or "connection registered" in low:
+                                evt.set()
+                except Exception:
+                    pass
+                finally:
+                    evt.set()
+                    should_heal = False
+                    with self._lock:
+                        if self._proc is p and self._state == "running":
+                            self._proc = None
+                            self._public_url = ""
+                            if self._want_running and not self._cancel_event.is_set():
+                                self._state = "starting"
+                                self._error = ""
+                                self._download_stage = "检测到 Cloudflare 固定隧道波动，正在自动重连…"
+                                should_heal = True
+                            else:
+                                self._state = "error"
+                                self._error = "Cloudflare 固定隧道已断开，请重新开启"
+                            self._emit_change()
+                    if should_heal:
+                        self._schedule_auto_reconnect()
+
+            th = threading.Thread(target=_reader, name="aether-cf-named-reader", daemon=True)
+            th.start()
+
+            deadline = time.monotonic() + 16.0
+            while time.monotonic() < deadline:
+                if self._cancel_event.is_set():
+                    self._terminate_proc(proc)
+                    raise RuntimeError("已取消开启公网穿透")
+                if ready_evt.is_set() and proc.poll() is None:
+                    self._reader_thread = th
+                    return proc, fixed_url, tail_lines
+                if proc.poll() is not None:
+                    break
+                ready_evt.wait(0.25)
+
+            self._terminate_proc(proc)
+            last_tail = tail_lines
+        return None, "", last_tail
+
+    def _start_health_monitor(self, proc: subprocess.Popen[str], public_url: str) -> None:
+        """45-second HTTP end-to-end keepalive + zombie-tunnel detector.
+        1. Prevents free reverse-proxy nodes (Serveo / localhost.run) from evicting idle routes after 10-15 min.
+        2. Immediately detects zombie tunnels (SSH process alive while HTTP subdomain was silently dropped)
+           and triggers self-healing auto-reconnect!"""
+        self._health_stop.set()
+        stop_evt = threading.Event()
+        self._health_stop = stop_evt
+        probe_url = f"{public_url.rstrip('/')}/api/remote/ping?serveo-skip-browser-warning=true"
+        headers = {
+            "Accept": "application/json",
+            "serveo-skip-browser-warning": "true",
+            "Bypass-Tunnel-Reminder": "true",
+            "User-Agent": "AetherTunnelKeepalive/2.9",
+        }
+
+        def _monitor() -> None:
+            fail_streak = 0
+            # Initial grace wait 45s so tunnel finishes DNS/TLS propagation
+            while not stop_evt.wait(45.0):
+                with self._lock:
+                    if not self._want_running or self._proc is not proc or self._state != "running":
+                        return
+                alive = False
+                sys_proxy = get_system_proxy_url()
+                for px in ([None, sys_proxy] if sys_proxy else [None]):
+                    kw: dict[str, Any] = {"timeout": 8.0, "follow_redirects": False, "trust_env": False}
+                    if px:
+                        kw["proxy"] = px
+                    try:
+                        with httpx.Client(**kw) as cli:
+                            r = cli.get(probe_url, headers=headers)
+                            if r.status_code == 200 and "json" in (r.headers.get("content-type") or "").lower():
+                                alive = True
+                                break
+                    except Exception:
+                        continue
+                if alive:
+                    fail_streak = 0
+                    with self._lock:
+                        self._last_health_ok_at = time.time()
+                    continue
+                fail_streak += 1
+                if fail_streak >= 2:
+                    # Confirmed zombie tunnel (e.g. Serveo dropped HTTP route while SSH lingered) -> heal!
+                    should_heal = False
+                    with self._lock:
+                        if self._proc is proc and self._want_running and not self._cancel_event.is_set():
+                            self._proc = None
+                            self._public_url = ""
+                            self._state = "starting"
+                            self._download_stage = "检测到公网通道静默失效，正在自动重建连接…"
+                            should_heal = True
+                            self._emit_change()
+                    self._terminate_proc(proc)
+                    if should_heal:
+                        self._schedule_auto_reconnect()
+                    return
+
+        th = threading.Thread(target=_monitor, name="aether-tunnel-health", daemon=True)
+        self._health_thread = th
+        th.start()
+
     def _schedule_auto_reconnect(self) -> None:
         """Self-healing background reconnect watchdog when free tunnel nodes recycle SSH/HTTP2 sockets."""
         with self._lock:
@@ -606,7 +851,7 @@ class PublicTunnelManager:
             pref_prov = self._preferred_provider or "auto"
 
             def _heal() -> None:
-                delays = (2.0, 4.0, 6.0, 10.0, 15.0)
+                delays = (2.0, 4.0, 6.0, 10.0, 15.0, 25.0)
                 for idx, wait_s in enumerate(delays, 1):
                     if self._cancel_event.wait(wait_s):
                         return
@@ -618,7 +863,13 @@ class PublicTunnelManager:
                         self._download_stage = f"公网隧道自动重连中（第 {idx}/{len(delays)} 次）…"
                     self._emit_change()
                     try:
-                        self.start(local_port, provider=pref_prov)
+                        st = self.start(local_port, provider=pref_prov, _auto_heal=True)
+                        new_url = str(st.get("public_url") or "")
+                        if new_url and self._on_auto_healed:
+                            try:
+                                self._on_auto_healed(new_url)
+                            except Exception:
+                                pass
                         return
                     except Exception:
                         continue
@@ -634,29 +885,34 @@ class PublicTunnelManager:
             self._reconnect_thread = th
             th.start()
 
-    def start(self, local_port: int, provider: str = "auto") -> dict[str, Any]:
+    def start(self, local_port: int, provider: str = "auto", *, _auto_heal: bool = False) -> dict[str, Any]:
         req_provider = (provider or "auto").strip().lower()
-        if req_provider not in ("auto", "localhost_run", "cloudflare", "serveo"):
+        if req_provider not in ("auto", "localhost_run", "cloudflare", "cloudflare_token", "serveo"):
             req_provider = "auto"
 
         with self._lock:
             if self.is_running and self._local_port == local_port and (req_provider in ("auto", self._provider)):
                 return self.get_state()
+            self._health_stop.set()
             self._terminate_proc(self._proc)
             self._proc = None
             self._public_url = ""
             self._cancel_event.clear()
             self._want_running = True
-            self._reconnect_attempt = 0
+            if not _auto_heal:
+                self._reconnect_attempt = 0
             self._error = ""
             self._local_port = int(local_port)
             self._preferred_provider = req_provider
 
-        plan = (
-            ["serveo", "cloudflare", "localhost_run"]
-            if req_provider == "auto"
-            else [req_provider]
-        )
+        if req_provider == "auto":
+            plan = (
+                ["cloudflare_token", "serveo", "cloudflare", "localhost_run"]
+                if (self._cf_tunnel_token and self._cf_fixed_url)
+                else ["serveo", "cloudflare", "localhost_run"]
+            )
+        else:
+            plan = [req_provider]
 
         errors: list[str] = []
         try:
@@ -671,6 +927,8 @@ class PublicTunnelManager:
                 try:
                     if cand in ("localhost_run", "serveo"):
                         proc, url, tail = self._spawn_ssh_provider(cand, int(local_port))
+                    elif cand == "cloudflare_token":
+                        proc, url, tail = self._spawn_cloudflare_named(int(local_port))
                     else:
                         proc, url, tail = self._spawn_cloudflare(int(local_port))
                 except Exception as exc:
@@ -690,7 +948,9 @@ class PublicTunnelManager:
                         self._state = "running"
                         self._error = ""
                         self._started_at = time.time()
+                        self._last_health_ok_at = self._started_at
                         self._download_stage = ""
+                    self._start_health_monitor(proc, url)
                     self._emit_change()
                     return self.get_state()
 
@@ -710,6 +970,7 @@ class PublicTunnelManager:
     def stop(self) -> dict[str, Any]:
         self._want_running = False
         self._cancel_event.set()
+        self._health_stop.set()
         with self._lock:
             proc = self._proc
             self._proc = None
@@ -719,6 +980,7 @@ class PublicTunnelManager:
             self._error = ""
             self._download_stage = ""
             self._started_at = 0.0
+            self._last_health_ok_at = 0.0
             self._reconnect_attempt = 0
         self._terminate_proc(proc)
         self._emit_change()

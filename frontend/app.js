@@ -491,10 +491,10 @@ function notifyRemoteDisconnected(reasonText, opts = {}) {
   const wasRemoved = Boolean(opts.removed || opts.reason === "device_removed" || opts.reason === "unpaired_self");
 
   // Smart host list handling:
-  // - Ephemeral public tunnel (domain changes next time) -> auto-clean dead entry from client directory!
+  // - Ephemeral public tunnel: ONLY auto-clean when host EXPLICITLY confirmed shutdown/tunnel dead (never on screen-lock blip!)
   // - Fixed LAN / Tailscale / Mesh IP -> keep entry cleanly & prompt user so 1-tap reconnect works next time!
   let autoCleanedTunnel = false;
-  if (isRemoteWebClient() && !hasNativeMultiHost() && (isEphemeralTunnel || wasRemoved)) {
+  if (isRemoteWebClient() && !hasNativeMultiHost() && (wasRemoved || (isEphemeralTunnel && opts.confirmed))) {
     try {
       const curOrigin = location.origin.toLowerCase();
       const curHid = st.host_id || "";
@@ -574,45 +574,78 @@ function notifyRemoteDisconnected(reasonText, opts = {}) {
 }
 
 async function probeRemoteAlive(timeoutMs) {
-  const effectiveTimeout = timeoutMs || (location.protocol === "https:" ? 4500 : 2400);
+  const effectiveTimeout = timeoutMs || (location.protocol === "https:" ? 5500 : 2800);
   const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), effectiveTimeout) : null;
   try {
     const sid = getStoredRemoteSid();
-    const hdrs = { Accept: "application/json", ...(sid ? { "X-Aether-Session": sid } : {}) };
-    const resp = await fetch("/api/remote/ping?t=" + Date.now(), {
+    const cid = getOrCreateClientUid();
+    const hdrs = {
+      Accept: "application/json",
+      "serveo-skip-browser-warning": "true",
+      ...(sid ? { "X-Aether-Session": sid } : {}),
+      ...(cid ? { "X-Aether-Client-Id": cid } : {}),
+    };
+    const resp = await fetch("/api/remote/ping?serveo-skip-browser-warning=true&t=" + Date.now(), {
       cache: "no-store",
       credentials: "same-origin",
       headers: hdrs,
       signal: ctrl ? ctrl.signal : undefined,
     });
     if (timer) clearTimeout(timer);
-    if (resp.status === 403) return { alive: false, reason: "电脑端已关闭远程连接，已自动断开。" };
-    if (resp.status === 401) return { alive: false, reason: "远程连接授权已失效，请重新配对连接。" };
-    if (resp.status >= 400) {
-      return { alive: false, reason: `电脑端公网穿透已关闭或主机不可达（HTTP ${resp.status}），已自动返回登录界面。` };
+    if (resp.status === 403) {
+      return { alive: false, confirmed: true, reasonCode: "disabled", reason: "电脑端已关闭远程连接，已自动断开。" };
+    }
+    if (resp.status === 401) {
+      return { alive: false, confirmed: true, reasonCode: "unauthorized", reason: "远程连接授权已失效，请重新配对连接。" };
+    }
+    if ([404, 502, 503, 504].includes(resp.status)) {
+      return {
+        alive: false,
+        confirmed: false,
+        tunnelDead: true,
+        reasonCode: "tunnel_dead",
+        reason: `电脑端公网穿透已关闭或通道已失效（HTTP ${resp.status}）。`,
+      };
     }
     if (resp.ok) {
       const data = await resp.json().catch(() => null);
       if (!data || data.ok === false || data.enabled === false) {
-        return { alive: false, reason: "电脑端已关闭远程连接，已自动断开。" };
+        return { alive: false, confirmed: true, reasonCode: "disabled", reason: "电脑端已关闭远程连接，已自动断开。" };
       }
       if (data.authorized === false) {
-        return { alive: false, reason: "远程会话已过期，请重新扫码或粘贴配对链接。" };
+        return { alive: false, confirmed: true, reasonCode: "unauthorized", reason: "远程会话已过期，请重新扫码或粘贴配对链接。" };
       }
-      return { alive: true };
+      // Auto-sync any updated endpoints (e.g. auto-healed public tunnel URL) while authorized!
+      if (data.endpoints && data.host_id) {
+        syncAuthorizedHostEndpoints(data.host_id, data.host_name || "", data.endpoints);
+      }
+      return { alive: true, data };
     }
-    return { alive: false, reason: "远程连接已断开，已自动返回登录界面。" };
+    return { alive: false, confirmed: false, reason: "网络波动，正在尝试重新连接…" };
   } catch {
     if (timer) clearTimeout(timer);
-    return { alive: false, reason: "无法连接到电脑主机（可能已关闭公网穿透 / 远程连入或网络已断开），已自动返回登录界面。" };
+    return { alive: false, confirmed: false, transient: true, reason: "网络正在恢复中，请稍候…" };
   }
 }
 
-// ---------- WebSocket ----------
+// ---------- WebSocket (Screen-Lock / Doze Resilient!) ----------
+
+let _wsReconnectTimer = null;
+
+function _scheduleWsReconnect(delayMs) {
+  if (_wsReconnectTimer) clearTimeout(_wsReconnectTimer);
+  _wsReconnectTimer = setTimeout(() => {
+    _wsReconnectTimer = null;
+    connectWS();
+  }, delayMs);
+}
 
 function connectWS() {
   if (state.remoteKicked) return;
+  if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const qs = [];
   if (isRemoteWebClient()) {
@@ -627,6 +660,11 @@ function connectWS() {
   ws.onopen = () => {
     state.wsEverOpened = true;
     state.wsFailStreak = 0;
+    state.tunnelDeadStreak = 0;
+    if (state._wasReconnectingToast) {
+      state._wasReconnectingToast = false;
+      showToast("✅ 已自动恢复与主电脑的连接", 2200);
+    }
   };
   ws.onmessage = (ev) => {
     try { handleWsEvent(JSON.parse(ev.data)); } catch {}
@@ -634,29 +672,89 @@ function connectWS() {
   ws.onclose = async (ev) => {
     if (state.remoteKicked) return;
     if (isRemoteWebClient()) {
+      // Explicit server-initiated disconnect -> handle immediately!
       if (ev && ev.code === 4403) {
         const reason = ev.reason === "tunnel_disabled"
           ? "电脑端已关闭公网穿透，已自动断开。"
           : "电脑端已关闭远程连接，已自动断开。";
-        notifyRemoteDisconnected(reason, { reason: ev.reason });
+        notifyRemoteDisconnected(reason, { reason: ev.reason, confirmed: true });
         return;
       }
       if (ev && ev.code === 4401) {
         const rMsg = ev.reason === "device_removed"
           ? "主电脑已将本设备从已配对列表中移除，连接已断开。"
           : "远程连接授权已失效，请重新扫码或粘贴配对链接。";
-        notifyRemoteDisconnected(rMsg, { reason: ev.reason, removed: ev.reason === "device_removed" });
+        notifyRemoteDisconnected(rMsg, { reason: ev.reason, removed: ev.reason === "device_removed", confirmed: true });
+        return;
+      }
+      // Screen locked / app backgrounded (Android/iOS Doze): NEVER kick to login screen! Wait for visibility wake!
+      if (document.hidden) {
+        state._wsPausedWhileHidden = true;
         return;
       }
       state.wsFailStreak = (state.wsFailStreak || 0) + 1;
+      // Wait briefly on first drop after screen unlock so Wi-Fi/5G radio finishes waking up!
+      if (state.wsFailStreak === 1) {
+        await new Promise((r) => setTimeout(r, 850));
+      }
       const probe = await probeRemoteAlive();
-      if (!probe.alive) {
-        notifyRemoteDisconnected(probe.reason);
+      if (probe.alive) {
+        state.wsFailStreak = 0;
+        state.tunnelDeadStreak = 0;
+        _scheduleWsReconnect(600);
         return;
       }
+      // Host explicitly confirmed disabled or unauthorized -> disconnect cleanly!
+      if (probe.confirmed) {
+        notifyRemoteDisconnected(probe.reason, { reason: probe.reasonCode, confirmed: true });
+        return;
+      }
+      // Tunnel HTTP 502/503/504/404 -> require 2 consecutive confirmations before declaring dead (survives brief auto-heal!)
+      if (probe.tunnelDead) {
+        state.tunnelDeadStreak = (state.tunnelDeadStreak || 0) + 1;
+        if (state.tunnelDeadStreak >= 2) {
+          // Try switching automatically to a known live alternate endpoint (LAN/Mesh/Custom) for this host first!
+          const jumped = await tryAutoFallbackToLiveHostEndpoint();
+          if (jumped) return;
+          notifyRemoteDisconnected(probe.reason, { reason: "tunnel_dead", confirmed: true });
+          return;
+        }
+        state._wasReconnectingToast = true;
+        _scheduleWsReconnect(2500);
+        return;
+      }
+      // Transient network hiccup (screen wake / Wi-Fi <-> 5G handoff): stay in workspace & retry gracefully!
+      if (state.wsFailStreak <= 4) {
+        if (state.wsFailStreak === 2) {
+          state._wasReconnectingToast = true;
+          showToast("📶 网络波动，正在自动重连主电脑…", 2600);
+        }
+        _scheduleWsReconnect(Math.min(1200 * state.wsFailStreak, 4000));
+        return;
+      }
+      // After 4+ consecutive network failures, try alternate endpoint before showing reconnect card (WITHOUT deleting saved URL!)
+      const jumped = await tryAutoFallbackToLiveHostEndpoint();
+      if (jumped) return;
+      _scheduleWsReconnect(4500);
+      return;
     }
-    setTimeout(connectWS, 1500);
+    _scheduleWsReconnect(1500);
   };
+}
+
+// Instantly resume WebSocket when phone screen wakes up or network comes back online!
+if (!window.__aetherWakeHooksInstalled) {
+  window.__aetherWakeHooksInstalled = true;
+  const _resumeOnWake = () => {
+    if (document.hidden || state.remoteKicked) return;
+    if (state._wsPausedWhileHidden || !state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      state._wsPausedWhileHidden = false;
+      state.wsFailStreak = 0;
+      _scheduleWsReconnect(550);
+    }
+  };
+  document.addEventListener("visibilitychange", _resumeOnWake);
+  window.addEventListener("online", _resumeOnWake);
 }
 
 function handleWsEvent(evt) {
@@ -769,15 +867,51 @@ function handleWsEvent(evt) {
       state.pendingApprovals = state.pendingApprovals.filter((a) => a.id !== evt.id);
       renderApprovals();
       break;
+    case "tunnel_url_rotated": {
+      // ONLY auto-sync when the tunnel rotated automatically (self-heal), NEVER on manual token reset!
+      if (evt.auto_healed && evt.host_id && evt.pair_url) {
+        const endpoints = {
+          public_pair_url: evt.pair_url,
+          public_base_url: evt.public_url || _extractOrigin(evt.pair_url),
+          lan_pair_url: evt.lan_pair_url || "",
+          custom_pair_url: evt.custom_pair_url || "",
+        };
+        syncAuthorizedHostEndpoints(evt.host_id, evt.host_name || "", endpoints, { autoHealed: true });
+        if (isRemoteWebClient()) {
+          showToast("🔄 主电脑公网隧道已自动续期并同步新地址（无需重新扫码）", 3800);
+        }
+      }
+      break;
+    }
     case "inbox_notification": {
+      const n = evt.notification;
+      // WeChat / QQ behavior: if user is ALREADY viewing this exact room in foreground, mark read immediately (zero nag!)
+      const viewingThisRoom = Boolean(
+        n && n.room_id && n.room_id === state.activeRoomId && !document.hidden
+      );
+      if (viewingThisRoom) {
+        api("/api/notifications/read", {
+          method: "POST",
+          body: JSON.stringify({ room_id: n.room_id }),
+        })
+          .then((d) => {
+            if (d) {
+              state.inbox = d;
+              if (d.room_statuses) state.roomStatuses = d.room_statuses;
+              renderInboxBadge();
+              renderRoomList();
+            }
+          })
+          .catch(() => {});
+        break;
+      }
       if (evt.inbox) {
         state.inbox = evt.inbox;
         if (evt.inbox.room_statuses) state.roomStatuses = evt.inbox.room_statuses;
         renderInboxBadge();
         renderRoomList();
       }
-      if (evt.notification) {
-        const n = evt.notification;
+      if (n) {
         try {
           window.AetherNative?.notifyTask?.(n.title || "星屿 · Aether", n.body || "", n.room_id || "", Boolean(n.urgent));
         } catch {}
@@ -879,7 +1013,10 @@ function handleWsEvent(evt) {
         renderRemoteButton();
         renderHostSwitcherPill();
         const focusId = document.activeElement?.id || "";
-        if (state.remoteModalOpen && !["remote-custom-url", "remote-host-name-inp"].includes(focusId)) {
+        if (
+          state.remoteModalOpen
+          && !["remote-custom-url", "remote-host-name-inp", "remote-serveo-sub", "remote-cf-token", "remote-cf-url"].includes(focusId)
+        ) {
           openRemoteAccessModal(true);
         }
       }
@@ -6856,6 +6993,10 @@ function openMobileMoreSheet() {
       <button type="button" class="mob-sheet-btn" id="mob-act-host">
         <div><strong>🔄 手动输入或更换主机地址</strong><div class="mob-sheet-sub">粘贴局域网或公网配对链接</div></div>
         <span>›</span>
+      </button>
+      <button type="button" class="mob-sheet-btn" id="mob-act-app-update">
+        <div><strong>⬇️ 检查手机 App 更新</strong><div class="mob-sheet-sub">有新版时直接在 App 内下载并一键覆盖安装</div></div>
+        <span>›</span>
       </button>` : `
       <button type="button" class="mob-sheet-btn highlight" id="mob-act-pwa">
         <div><strong>📱 下载安装「星屿」手机独立 App</strong><div class="mob-sheet-sub">安卓直装原生 APK / iPhone 全屏桌面图标</div></div>
@@ -6914,6 +7055,16 @@ function openMobileMoreSheet() {
   $("mob-act-host")?.addEventListener("click", () => {
     closeModal();
     try { window.AetherNative?.openHostSetup?.(); } catch {}
+  });
+  $("mob-act-app-update")?.addEventListener("click", () => {
+    closeModal();
+    try {
+      if (window.AetherNative?.checkAppUpdate) {
+        window.AetherNative.checkAppUpdate();
+      } else {
+        showToast("当前旧版 App 暂不支持内置更新，请先通过扫码页升级至 v2.9.0", 4000);
+      }
+    } catch {}
   });
   $("mob-act-pwa")?.addEventListener("click", () => openAddToHomeScreenGuide());
   $("mob-act-inbox")?.addEventListener("click", () => openInboxModal());
@@ -7545,18 +7696,44 @@ async function openRemoteAccessModal(silentRefresh = false) {
   const renderPairedDevicesBlock = () => {
     const devs = st.devices || [];
     const allowKick = !isRemoteWebClient();
-    const header = `<div class="muted-text">当前已配对设备：<strong>${st.active_devices || 0}</strong> 台${tab === "lan" ? ` · 监听端口 <code>${st.port}</code>${(st.lan_ips || []).length > 1 ? ` · 可用局域网 IP：${escapeHtml(st.lan_ips.join(", "))}` : ""}` : " · 数据 100% 保留在本机"}</div>`;
+    const onlineCnt = Number(st.online_devices ?? devs.filter((d) => d.online).length);
+    const totalCnt = Number(st.active_devices || devs.length);
+    const offlineCnt = Math.max(0, totalCnt - onlineCnt);
+    const clearOffBtn = allowKick && offlineCnt > 0
+      ? ` <button type="button" id="btn-clear-offline-devs" class="mini-btn ghost" style="padding:1px 7px;font-size:11px;margin-left:4px">清理离线 (${offlineCnt})</button>`
+      : "";
+    const header = `<div class="muted-text" style="display:flex;align-items:center;justify-content:center;gap:4px;flex-wrap:wrap"><span>实时在线：<strong style="color:${onlineCnt > 0 ? "var(--ok-dot,#1d9a64)" : "inherit"}">${onlineCnt}</strong> 台 · 已记忆免密：<strong>${totalCnt}</strong> 台${tab === "lan" ? ` · 端口 <code>${st.port}</code>${(st.lan_ips || []).length > 1 ? ` · IP：${escapeHtml(st.lan_ips.join(", "))}` : ""}` : ""}</span>${clearOffBtn}</div>`;
     if (!devs.length) return header;
     const chips = devs.map((d) => {
       const mode = d.connection_mode || "lan";
+      const isOnline = Boolean(d.online);
+      const liveDot = isOnline
+        ? `<span class="dev-live-dot on" title="实时在线"></span>`
+        : `<span class="dev-live-dot off" title="当前已离线（30天免密记忆）"></span>`;
       const ipHint = d.ip ? ` · ${escapeHtml(d.ip)}` : "";
       const kickBtn = allowKick && d.sid_id
         ? `<button type="button" class="dev-kick-btn" data-kick-dev="${escapeHtml(d.sid_id)}" data-kick-label="${escapeHtml((d.label || "远程设备") + " · " + (d.connection_label || "局域网"))}" title="移除该已配对设备">×</button>`
         : "";
-      return `<span class="device-chip" title="${escapeHtml((d.label || "远程设备") + (d.ip ? ` (${d.ip})` : ""))}">${transportBadgeHtml(mode)}<span>${escapeHtml(d.label || "远程设备")}<span class="muted-text" style="font-size:10.5px">${ipHint}</span></span>${kickBtn}</span>`;
+      return `<span class="device-chip ${isOnline ? "is-online" : "is-offline"}" title="${escapeHtml((d.label || "远程设备") + (isOnline ? " [实时在线]" : " [已离线]") + (d.ip ? ` (${d.ip})` : ""))}">${liveDot}${transportBadgeHtml(mode)}<span>${escapeHtml(d.label || "远程设备")}<span class="muted-text" style="font-size:10.5px">${ipHint}${isOnline ? "" : " · 离线"}</span></span>${kickBtn}</span>`;
     }).join("");
     return `${header}<div class="device-chip-list">${chips}</div>`;
   };
+
+  const serveoSubBlock = !isRemoteWebClient()
+    ? `
+      <details style="width:100%;margin-top:4px;border:1px solid var(--border-hairline);border-radius:10px;padding:8px 10px;background:var(--bg-surface)">
+        <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--text-primary)">⚡ 进阶 · 24 小时永不改址（Serveo 免费固定子域名）${tunnel.serveo_subdomain ? ` · 已设 ${escapeHtml(tunnel.serveo_subdomain)}.serveo.net` : ""}</summary>
+        <div class="muted-text" style="font-size:11.5px;line-height:1.55;margin-top:6px">
+          1. 点下方复制本机 SSH 公钥，前往免费注册页 <code>console.serveo.net</code> 粘贴一次；<br/>
+          2. 填好你的专属子域名前缀保存并重开公网穿透——之后即使 24 小时内自动重连，<strong>公网链接永远不变</strong>，手机彻底告别反复扫码！
+        </div>
+        <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">
+          <input id="remote-serveo-sub" class="auth-input" style="flex:1;min-width:140px" placeholder="专属子域名前缀（如 myaether）" value="${escapeHtml(tunnel.serveo_subdomain || "")}" />
+          <button type="button" id="btn-copy-ssh-pub" class="mini-btn ghost" ${tunnel.ssh_public_key ? "" : "disabled"}>📋 复制公钥</button>
+          <button type="button" id="btn-save-serveo-sub" class="mini-btn">保存子域名</button>
+        </div>
+      </details>`
+    : "";
 
   let tabContent = "";
   if (st.enabled) {
@@ -7585,15 +7762,15 @@ async function openRemoteAccessModal(silentRefresh = false) {
             </div>
             <div class="remote-qr-svg">${tunnel.qr_svg || ""}</div>
             <div class="muted-text" style="text-align:center;line-height:1.55">
-              出门用手机 <strong>4G / 5G 流量或任意 Wi-Fi</strong> 优先在「星屿」App 内点 <strong>📷 扫码直连</strong>（跳过第三方扫码风控弹窗），或在外地电脑浏览器地址栏直接打开即可操控本机！<br/>
-              全程 HTTPS 加密 + 32 位配对令牌拦截，关闭开关瞬间断网。<br/>
-              <span style="font-size:11.5px;opacity:.88">💡 免费公共穿透域名（如 *.serveousercontent.com）会被手机厂商安全库统一标灰提示风险，首次点「Continue to Site / 继续访问」后即可自动免密直达工作台；如需<strong>零风险提示 + 近似局域网极速</strong>，推荐切至「🔗 组网 / 自定义」使用免费 Tailscale / ZeroTier 或自有服务器。</span>
+              出门用手机 <strong>4G / 5G 流量或任意 Wi-Fi</strong> 优先在「星屿」App 内点 <strong>📷 扫码直连</strong>，已内置 <strong>45 秒 HTTP 保活心跳 + 僵尸隧道自愈 + 自动跟址推送</strong>。<br/>
+              <span style="font-size:11.5px;opacity:.88">💡 如需 <strong>24 小时永不断线且固定网址永不改变</strong>，可展开下方绑定免费 Serveo 固定子域名，或在「🔗 组网 / 自定义」接入免费 Tailscale / Cloudflare 永久固定隧道。</span>
             </div>
             <div class="remote-url-box">
               <input id="remote-pub-pair-url" class="auth-input" type="text" readonly value="${escapeHtml(tunnel.pair_url || "")}" />
               <button type="button" id="btn-remote-copy-pub" class="mini-btn">复制公网链接</button>
             </div>
             ${renderPairedDevicesBlock()}
+            ${serveoSubBlock}
           </div>`;
       } else if (tunnel.state === "downloading" || tunnel.state === "starting") {
         const dl = tunnel.download || {};
@@ -7616,10 +7793,10 @@ async function openRemoteAccessModal(silentRefresh = false) {
         tabContent = `
           <div class="auth-panel" style="display:flex;flex-direction:column;gap:10px;line-height:1.6">
             <div>
-              <strong>🌍 一键公网随身穿透（免注册免费 HTTPS · 多线路自动容灾）</strong><br/>
+              <strong>🌍 一键公网随身穿透（免注册免费 HTTPS · 45s 主动保活 · 自动自愈）</strong><br/>
               <span class="muted-text">
-                无需注册账号、无需买服务器、无需改路由器！优先使用免下载高速直连的 <strong>Serveo（国内 4G/5G 秒连，约 3 秒出码）</strong>，并内置 Cloudflare / localhost.run 自动容灾切换。<br/>
-                若希望外网也达到近似局域网的极速体验，推荐在电脑和手机安装免费 <strong>Tailscale / ZeroTier</strong> 并在「🔗 组网 / 自定义」一键生码。
+                无需注册账号、无需买服务器！优先使用免下载直连的 <strong>Serveo（国内 4G/5G 约 3 秒出码）</strong>，内置 45 秒 HTTP 端到端保活心跳与僵尸通道自愈重连。<br/>
+                若需 <strong>24 小时永不改址 + 永不掉线</strong>，推荐在下方绑定免费 Serveo 固定子域名，或在「🔗 组网 / 自定义」接入 Tailscale / Cloudflare 永久固定隧道。
               </span>
             </div>
             ${tunnel.error ? `<div style="color:var(--err-dot);font-size:12px;padding:8px 10px;border-radius:8px;background:rgba(214,76,76,0.10)">⚠️ ${escapeHtml(tunnel.error)}</div>` : ""}
@@ -7627,7 +7804,8 @@ async function openRemoteAccessModal(silentRefresh = false) {
               <div style="display:flex;align-items:center;gap:6px">
                 <span class="muted-text" style="font-size:12px">穿透线路</span>
                 <select id="remote-tunnel-provider" class="ghost-select" style="font-size:12px">
-                  <option value="auto" ${selProv === "auto" ? "selected" : ""}>智能自动多线路（优先 Serveo 高速直连）</option>
+                  <option value="auto" ${selProv === "auto" ? "selected" : ""}>智能自动多线路（优先已配固定隧道 / Serveo）</option>
+                  ${tunnel.cf_tunnel_configured ? `<option value="cloudflare_token" ${selProv === "cloudflare_token" ? "selected" : ""}>Cloudflare 永久固定隧道（24h 零掉线）</option>` : ""}
                   <option value="serveo" ${selProv === "serveo" ? "selected" : ""}>Serveo（国内 4G/5G 高速直连）</option>
                   <option value="cloudflare" ${selProv === "cloudflare" ? "selected" : ""}>Cloudflare Quick Tunnel</option>
                   <option value="localhost_run" ${selProv === "localhost_run" ? "selected" : ""}>localhost.run（备用）</option>
@@ -7635,18 +7813,36 @@ async function openRemoteAccessModal(silentRefresh = false) {
               </div>
               <button type="button" id="btn-tunnel-start" class="mini-btn">🌍 一键开启公网随身穿透</button>
             </div>
+            ${serveoSubBlock}
           </div>`;
       }
     } else {
       const meshChips = (st.mesh_ips || []).map((ip) =>
         `<button type="button" class="mini-btn ghost" data-fill-mesh="http://${escapeHtml(ip)}:${st.port}">填入组网 IP (${escapeHtml(ip)})</button>`
       ).join("");
+      const cfFixedBlock = !isRemoteWebClient()
+        ? `
+          <details style="border-top:1px solid var(--border-hairline);padding-top:8px;margin-top:4px">
+            <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--text-primary)">☁️ Cloudflare 永久固定隧道 Token（24 小时不掉线 · 免 429 · 零风控）${tunnel.cf_tunnel_configured ? ` <span class="dot-pill ok" style="margin-left:4px">已配置</span>` : ""}</summary>
+            <div class="muted-text" style="font-size:11.5px;line-height:1.55;margin-top:6px">
+              在 Cloudflare Zero Trust（免费计划）创建一个 Tunnel 指向 <code>http://127.0.0.1:${st.port}</code>，填入绑定域名与 Token 后即可 <strong>24/7 永不掉线且网址永久固定</strong>：
+            </div>
+            <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px">
+              <input id="remote-cf-url" class="auth-input" placeholder="绑定的固定 HTTPS 域名（如 https://aether.yourdomain.com）" value="${escapeHtml(tunnel.cf_fixed_url || "")}" />
+              <input id="remote-cf-token" class="auth-input" type="password" placeholder="${tunnel.cf_tunnel_configured ? "已保存 Token（留空保持不变，或粘贴新 Token 覆盖）" : "粘贴 Cloudflare Tunnel Token（eyJ...）"}" />
+              <div style="display:flex;gap:6px;justify-content:flex-end">
+                ${tunnel.cf_tunnel_configured ? `<button type="button" id="btn-cf-token-clear" class="mini-btn ghost">清除</button>` : ""}
+                <button type="button" id="btn-cf-token-save" class="mini-btn">保存并开启 24h 隧道</button>
+              </div>
+            </div>
+          </details>`
+        : "";
       tabContent = `
         <div class="auth-panel" style="display:flex;flex-direction:column;gap:10px">
           <div class="muted-text" style="line-height:1.55">
-            <strong>推荐 · 零风险提示 + 4G/5G 近似局域网极速方案：</strong><br/>
-            • <strong>Tailscale / ZeroTier 免费私密组网</strong>：电脑和手机各装一个并登同一账号后，下方会自动识别 <code>100.x.y.z</code> 专属地址，点一下即可生码（完全不经公共穿透域名，零诈骗拦截、延迟约 30ms）；<br/>
-            • <strong>自有域名 / VPS 反向代理 / SSH 转发</strong>：在你的服务器上执行 <code>ssh -N -R ${st.port}:127.0.0.1:${st.port} user@你的服务器</code>（或配置 Nginx/FRP 反代），填入自有域名或公网地址即可生成专属配对二维码：
+            <strong>最稳推荐 · 24 小时永不掉线 + 网址永不变 + 零风险弹窗：</strong><br/>
+            • <strong>Tailscale / ZeroTier 免费私密组网</strong>：电脑和手机各装一个并登同一账号后，下方会自动识别 <code>100.x.y.z</code> 专属固定 IP，点一下即可生码（完全不经公共中转，延迟 ~30ms、24 小时不断连）；<br/>
+            • <strong>自有域名 / VPS 反向代理 / Cloudflare 固定隧道</strong>：填入固定公网地址即可生成永久有效的配对二维码：
           </div>
           ${meshChips ? `<div style="display:flex;gap:6px;flex-wrap:wrap">${meshChips}</div>` : ""}
           <div style="display:flex;gap:6px">
@@ -7654,6 +7850,7 @@ async function openRemoteAccessModal(silentRefresh = false) {
             <button type="button" id="btn-custom-url-save" class="mini-btn" style="flex-shrink:0">保存生码</button>
             ${st.custom_public_url ? `<button type="button" id="btn-custom-url-clear" class="mini-btn ghost" style="flex-shrink:0">清除</button>` : ""}
           </div>
+          ${cfFixedBlock}
           ${st.custom_pair_url ? `
             <div class="remote-qr-box" style="margin-top:4px">
               <div class="remote-qr-svg">${st.custom_qr_svg || ""}</div>
@@ -7949,6 +8146,80 @@ async function openRemoteAccessModal(silentRefresh = false) {
     };
   });
 
+  $("btn-clear-offline-devs")?.addEventListener("click", async (e) => {
+    const restore = setBtnLoading(e.currentTarget, "清理中…");
+    try {
+      const res = await api("/api/remote/devices/offline", { method: "DELETE" });
+      if (res.status) state.remoteStatus = res.status;
+      openRemoteAccessModal(true);
+      showToast(`已清理 ${res.removed || 0} 台已离线设备记录`);
+    } catch (err) {
+      showToast(`清理失败：${err.message || err}`, 3600);
+    } finally {
+      restore();
+    }
+  });
+
+  $("btn-copy-ssh-pub")?.addEventListener("click", async () => {
+    const pub = tunnel.ssh_public_key || "";
+    if (!pub) { showToast("尚未生成本机 SSH 密钥"); return; }
+    await copyTextToClipboard(pub);
+    showToast("✅ 已复制本机 SSH 公钥，前往 console.serveo.net 粘贴一次即可绑定免费固定子域名！");
+  });
+
+  $("btn-save-serveo-sub")?.addEventListener("click", async (e) => {
+    const sub = ($("remote-serveo-sub")?.value || "").trim();
+    const restore = setBtnLoading(e.currentTarget, "保存中…");
+    try {
+      state.remoteStatus = await api("/api/remote/tunnel/config", {
+        method: "POST",
+        body: JSON.stringify({ serveo_subdomain: sub }),
+      });
+      openRemoteAccessModal(true);
+      showToast(sub ? `✅ 已保存 Serveo 固定子域名「${sub}」，下次开启公网穿透将自动使用该固定网址` : "已清空自定义子域名，恢复随机分配");
+    } catch (err) {
+      showToast(`保存失败：${err.message || err}`, 3600);
+    } finally {
+      restore();
+    }
+  });
+
+  $("btn-cf-token-save")?.addEventListener("click", async (e) => {
+    const cfUrl = ($("remote-cf-url")?.value || "").trim();
+    const cfTok = ($("remote-cf-token")?.value || "").trim();
+    if (!cfUrl) { showToast("请先填写绑定的固定 HTTPS 域名"); return; }
+    const restore = setBtnLoading(e.currentTarget, "启动中…");
+    try {
+      const body = { cf_fixed_url: cfUrl };
+      if (cfTok) body.cf_tunnel_token = cfTok;
+      state.remoteStatus = await api("/api/remote/tunnel/config", {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      state.remoteTab = "public";
+      state.remoteStatus = await api("/api/remote/tunnel/toggle", {
+        method: "POST",
+        body: JSON.stringify({ enabled: true, provider: "cloudflare_token" }),
+      });
+      renderRemoteButton();
+      openRemoteAccessModal(true);
+      showToast("☁️ Cloudflare 永久固定隧道已启动（24 小时稳定不断线）！");
+    } catch (err) {
+      showToast(`启动失败：${cleanErrText(err)}`, 4800);
+    } finally {
+      restore();
+    }
+  });
+
+  $("btn-cf-token-clear")?.addEventListener("click", async () => {
+    state.remoteStatus = await api("/api/remote/tunnel/config", {
+      method: "POST",
+      body: JSON.stringify({ cf_tunnel_token: "", cf_fixed_url: "" }),
+    });
+    openRemoteAccessModal(true);
+    showToast("已清除 Cloudflare 固定隧道配置");
+  });
+
   document.querySelectorAll("[data-kick-dev]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const sidId = btn.dataset.kickDev;
@@ -8008,26 +8279,40 @@ function renderInboxBadge() {
 
 async function openInboxModal() {
   await loadInbox();
-  const items = state.inbox?.items || [];
+  const allItems = state.inbox?.items || [];
+  const unreadItems = allItems.filter((it) => !it.read);
+  const readItems = allItems.filter((it) => Boolean(it.read));
   const kindGlyph = { task_done: "✅", approval: "🔐", account_switch: "⚡", error: "⚠️" };
-  const listHtml = items.length
-    ? items.map((it) => `
-        <div class="inbox-card clickable ${it.read ? "" : "unread"}" data-inbox-room="${escapeHtml(it.room_id || "")}" data-inbox-id="${escapeHtml(it.id)}">
-          <div style="flex:1;min-width:0">
-            <div style="font-size:13px;font-weight:600">${kindGlyph[it.kind] || "🔔"} ${escapeHtml(it.title || "")}</div>
-            <div class="muted-text" style="margin-top:2px;line-height:1.45;word-break:break-word">${escapeHtml(it.body || "")}</div>
-            <div class="muted-text" style="font-size:11px;margin-top:4px">${escapeHtml(it.room_title || "")} · ${new Date((it.created_at || 0) * 1000).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}</div>
-          </div>
-        </div>`).join("")
-    : `<div class="muted-text" style="padding:20px;text-align:center">暂无任务通知，长任务完成、审批请求与自动切号动态会汇总在这里</div>`;
+
+  const renderCard = (it) => `
+    <div class="inbox-card clickable ${it.read ? "is-read" : "unread"}" data-inbox-room="${escapeHtml(it.room_id || "")}" data-inbox-id="${escapeHtml(it.id)}">
+      <div style="flex:1;min-width:0">
+        <div style="font-size:13px;font-weight:${it.read ? "500" : "650"}">${kindGlyph[it.kind] || "🔔"} ${escapeHtml(it.title || "")}</div>
+        <div class="muted-text" style="margin-top:2px;line-height:1.45;word-break:break-word">${escapeHtml(it.body || "")}</div>
+        <div class="muted-text" style="font-size:11px;margin-top:4px">${escapeHtml(it.room_title || "")} · ${new Date((it.created_at || 0) * 1000).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}</div>
+      </div>
+    </div>`;
+
+  const unreadHtml = unreadItems.length
+    ? unreadItems.map(renderCard).join("")
+    : `<div class="muted-text" style="padding:18px 12px;text-align:center">✅ 暂无未读动态（进入对应对话或已读的内容不再重复提醒）</div>`;
+
+  const readHistoryHtml = readItems.length
+    ? `<details style="margin-top:10px;border-top:1px solid var(--border-hairline);padding-top:8px">
+         <summary style="cursor:pointer;font-size:12px;color:var(--text-muted);user-select:none">查看已读历史（${readItems.length} 条）</summary>
+         <div class="inbox-list" style="margin-top:8px;opacity:.76">${readItems.map(renderCard).join("")}</div>
+       </details>`
+    : "";
 
   openModal("任务动态与待办收件箱", `
-    <div class="inbox-list">${listHtml}</div>
+    <div class="inbox-list">${unreadHtml}</div>
+    ${readHistoryHtml}
     <div class="modal-footer" style="justify-content:space-between">
       <button type="button" id="btn-inbox-clear" class="mini-btn ghost">清空全部</button>
-      <button type="button" id="btn-inbox-readall" class="mini-btn">全部标记已读</button>
+      ${unreadItems.length ? `<button type="button" id="btn-inbox-readall" class="mini-btn">全部标记已读 (${unreadItems.length})</button>` : `<button type="button" id="btn-inbox-close" class="mini-btn ghost">关闭</button>`}
     </div>
   `);
+  $("btn-inbox-close")?.addEventListener("click", closeModal);
   document.querySelectorAll("[data-inbox-id]").forEach((el) => {
     el.addEventListener("click", async () => {
       const rid = el.dataset.inboxRoom;
@@ -8413,6 +8698,8 @@ function _encodeHostsHash(hosts) {
       name: h.name || "",
       url: h.url || h.pair_url || "",
       base_url: h.base_url || "",
+      updated_at: Number(h.updated_at || 0),
+      alt_urls: h.alt_urls && typeof h.alt_urls === "object" ? h.alt_urls : undefined,
     }));
     const payload = { cid: getOrCreateClientUid(), hosts: slim };
     const bytes = new TextEncoder().encode(JSON.stringify(payload));
@@ -8481,7 +8768,7 @@ function saveClientBrowserHosts(arr) {
   } catch {}
 }
 
-function upsertClientBrowserHost(entry) {
+function upsertClientBrowserHost(entry, opts = {}) {
   if (!entry || (!entry.url && !entry.base_url)) return;
   const cleanUrl = String(entry.url || entry.base_url).trim();
   const base = String(entry.base_url || _extractOrigin(cleanUrl)).replace(/\/+$/, "");
@@ -8489,6 +8776,8 @@ function upsertClientBrowserHost(entry) {
   const list = loadClientBrowserHosts();
   const hid = String(entry.host_id || "").trim();
   const eid = String(entry.id || "").trim();
+  const tr = classifyHostUrlTransport(cleanUrl);
+  const incomingTs = Number(entry.updated_at || Date.now());
   let idx = list.findIndex(
     (x) =>
       (eid && x.id === eid)
@@ -8497,19 +8786,37 @@ function upsertClientBrowserHost(entry) {
   );
   if (idx >= 0) {
     const cur = list[idx];
+    const curTs = Number(cur.updated_at || 0);
+    // Merge alternate transport URLs so LAN + Mesh + Tunnel NEVER clobber each other!
+    const mergedAlts = { ...(cur.alt_urls || {}), ...(entry.alt_urls || {}) };
+    mergedAlts[tr] = cleanUrl;
+    cur.alt_urls = mergedAlts;
     if (hid) cur.host_id = hid;
     if (entry.name && (!cur.name || entry.forceName)) cur.name = entry.name;
+    // CRITICAL BUG FIX: Never let an older incoming `#aether_hosts=` hash overwrite a NEWER valid URL!
+    if (opts.fromHash && curTs > 0 && incomingTs > 0 && incomingTs < curTs) {
+      saveClientBrowserHosts(list);
+      return;
+    }
+    // Never let an incoming hash overwrite the currently live connected origin either!
+    if (opts.fromHash && (cur.base_url || "").toLowerCase() === location.origin.toLowerCase()) {
+      saveClientBrowserHosts(list);
+      return;
+    }
     cur.url = cleanUrl;
     cur.base_url = base;
-    cur.updated_at = Date.now();
+    cur.updated_at = opts.fromHash ? Math.max(curTs, incomingTs) : Date.now();
   } else {
+    const alts = { ...(entry.alt_urls || {}) };
+    alts[tr] = cleanUrl;
     list.push({
       id: eid || ("h_" + Math.random().toString(36).slice(2, 10)),
       host_id: hid,
       name: entry.name || base.replace(/^https?:\/\//, ""),
       url: cleanUrl,
       base_url: base,
-      updated_at: Date.now(),
+      alt_urls: alts,
+      updated_at: opts.fromHash ? incomingTs : Date.now(),
     });
   }
   saveClientBrowserHosts(list);
@@ -8524,10 +8831,84 @@ function absorbIncomingHostsHash() {
       try { localStorage.setItem("aether_device_uid", decoded.cid); } catch {}
     }
     for (const h of decoded.hosts || []) {
-      if (h && (h.url || h.base_url)) upsertClientBrowserHost(h);
+      if (h && (h.url || h.base_url)) upsertClientBrowserHost(h, { fromHash: true });
     }
     history.replaceState(null, "", location.pathname + location.search);
   } catch {}
+}
+
+function syncAuthorizedHostEndpoints(hostId, hostName, endpoints, opts = {}) {
+  if (!hostId || !endpoints) return;
+  const pubPair = String(endpoints.public_pair_url || "").trim();
+  const pubBase = String(endpoints.public_base_url || (pubPair ? _extractOrigin(pubPair) : "")).trim();
+  const lanPair = String(endpoints.lan_pair_url || "").trim();
+  const customPair = String(endpoints.custom_pair_url || "").trim();
+
+  // 1. Notify Android native shell so phone's saved host entry automatically follows auto-healed public URL!
+  if (pubPair && window.AetherNative && typeof window.AetherNative.onHostUrlUpdated === "function") {
+    try {
+      window.AetherNative.onHostUrlUpdated(hostId, pubPair, pubBase, lanPair, customPair);
+    } catch {}
+  }
+
+  // 2. Sync browser multi-host directory (Web / iOS / iPadOS / remote PCs)
+  if (isRemoteWebClient() && !hasNativeMultiHost()) {
+    const list = loadClientBrowserHosts();
+    const cur = list.find((x) => x.host_id === hostId || (x.base_url || "").toLowerCase() === location.origin.toLowerCase());
+    if (cur) {
+      cur.alt_urls = cur.alt_urls || {};
+      if (lanPair) cur.alt_urls.lan = lanPair;
+      if (customPair) cur.alt_urls.mesh = customPair;
+      if (pubPair) {
+        cur.alt_urls.tunnel = pubPair;
+        // If this entry is currently pointing to a public tunnel OR explicitly auto-healed, update primary URL automatically!
+        if (opts.autoHealed || classifyHostUrlTransport(cur.url || cur.base_url) === "tunnel") {
+          cur.url = pubPair;
+          cur.base_url = pubBase;
+          cur.updated_at = Date.now();
+        }
+      }
+      if (hostName && (!cur.name || cur.name === location.host)) cur.name = hostName;
+      saveClientBrowserHosts(list);
+    }
+  }
+}
+
+async function tryAutoFallbackToLiveHostEndpoint() {
+  if (!isRemoteWebClient() || hasNativeMultiHost()) return false;
+  const st = state.remoteStatus || {};
+  const list = loadClientBrowserHosts();
+  const cur = list.find(
+    (x) => (st.host_id && x.host_id === st.host_id) || (x.base_url || "").toLowerCase() === location.origin.toLowerCase()
+  );
+  if (!cur || !cur.alt_urls) return false;
+  const candidates = [cur.alt_urls.lan, cur.alt_urls.mesh, cur.alt_urls.tunnel]
+    .filter((u) => u && _extractOrigin(u).toLowerCase() !== location.origin.toLowerCase());
+  for (const candUrl of candidates) {
+    const origin = _extractOrigin(candUrl);
+    try {
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), 2800) : null;
+      const r = await fetch(`${origin}/api/remote/ping?serveo-skip-browser-warning=true&t=${Date.now()}`, {
+        mode: "cors",
+        cache: "no-store",
+        headers: { "serveo-skip-browser-warning": "true", Accept: "application/json" },
+        signal: ctrl ? ctrl.signal : undefined,
+      });
+      if (timer) clearTimeout(timer);
+      if (r.ok) {
+        const j = await r.json().catch(() => null);
+        if (j && j.ok && j.enabled !== false) {
+          showToast("🔄 检测到该主电脑有更快可用线路，正在自动无缝切换…", 2600);
+          const enc = _encodeHostsHash(loadClientBrowserHosts());
+          const clean = String(candUrl).split("#")[0];
+          location.href = enc ? `${clean}#aether_hosts=${enc}` : clean;
+          return true;
+        }
+      }
+    } catch {}
+  }
+  return false;
 }
 
 function syncCurrentRemoteHostIntoDirectory() {
@@ -8535,11 +8916,16 @@ function syncCurrentRemoteHostIntoDirectory() {
   const st = state.remoteStatus || {};
   const pairUrl = getMobilePairUrl();
   if (!pairUrl || /127\.0\.0\.1|localhost/i.test(pairUrl)) return;
+  const alts = {};
+  if (st.pair_url && !/127\.0\.0\.1|localhost/i.test(st.pair_url)) alts.lan = st.pair_url;
+  if (st.custom_pair_url) alts.mesh = st.custom_pair_url;
+  if (st.public_tunnel?.running && st.public_tunnel?.pair_url) alts.tunnel = st.public_tunnel.pair_url;
   upsertClientBrowserHost({
     host_id: st.host_id || "",
     name: st.host_name || location.host,
     url: pairUrl,
     base_url: location.origin,
+    alt_urls: alts,
   });
 }
 
