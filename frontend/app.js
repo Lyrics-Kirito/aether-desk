@@ -8182,58 +8182,89 @@ async function openRemoteAccessModal(silentRefresh = false) {
     window.open(target, "_blank", "noopener,noreferrer");
   };
 
-  const openTunnelGuideModal = () => {
+  const openTunnelGuideModal = (scope = "public") => {
+    const isMeshGuide = scope === "mesh";
     const regUrl = tunnel.serveo_register_url || "https://console.serveo.net/ssh/keys";
-    openModal("📖 固定公网网址详细配置教程", `
-      <div style="display:flex;flex-direction:column;gap:12px;font-size:12.5px;line-height:1.65">
-        <div class="auth-panel" style="display:flex;flex-direction:column;gap:7px">
-          <div style="font-weight:700;font-size:13.5px">方案 1 · ngrok 免费永久静态域名（速度最快 · 24h 稳定推荐）</div>
-          <div class="muted-text" style="font-size:12px">
-            <strong>Authtoken 是什么？</strong>它<strong>不是账号 ID，也不是邮箱或域名</strong>，而是 ngrok 控制台左侧 <code>Your Authtoken</code> 页面里的一串约 49 位专属连接密钥（直接复制整条命令粘贴进来，星屿也会自动帮你提取）。
+    if (isMeshGuide) {
+      openModal("📖 异地组网与自定义域名配置教程", `
+        <div style="display:flex;flex-direction:column;gap:12px;font-size:12.5px;line-height:1.65">
+          <div class="auth-panel" style="display:flex;flex-direction:column;gap:7px">
+            <div style="font-weight:700;font-size:13.5px">方案 1 · EasyTier（国产开源免费 · 强推，国内 20~40ms）</div>
+            <div class="muted-text" style="font-size:12px">
+              针对国内宽带与手机 4G/5G 深度优化，点对点直连延迟极低、虚拟 IP 永久固定，支持多台手机和电脑同时连入互不冲突。
+            </div>
+            <div><strong>第 1 步：</strong>在主电脑和手机/其他电脑上安装 EasyTier，并加入同一个自定义网络名与密钥。</div>
+            <div><strong>第 2 步：</strong>组网成功后，返回上一页直接点击自动识别出的 <code>10.144.144.x</code>（或手动填入主电脑的 EasyTier 虚拟 IP + 端口 <code>${st.port}</code>），点 <strong>「🔗 开启组网访问」</strong> 即可。</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px">
+              <button type="button" class="mini-btn soft-primary" data-guide-url="https://easytier.cn/">前往 EasyTier 官网下载 ↗</button>
+            </div>
           </div>
-          <div><strong>第 1 步：</strong>免费注册 / 登录 ngrok（支持直接用 Google 或 GitHub 登录）。</div>
-          <div><strong>第 2 步：</strong>打开左侧 <strong>Your Authtoken</strong>，点 <code>Copy</code> 复制密钥，贴到星屿「ngrok Authtoken」框。</div>
-          <div><strong>第 3 步：</strong>打开左侧 <strong>Domains</strong> → 点 <strong>Create Domain / + New Domain</strong>，免费领取 1 个永久固定域名（形如 <code>xxx.ngrok-free.app</code>），贴到星屿「ngrok 静态域名」框。</div>
-          <div><strong>第 4 步：</strong>返回上一页点 <strong>「保存并开启」</strong>，以后每次开启网址永远固定不变。</div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px">
-            <button type="button" class="mini-btn ghost" data-guide-url="https://dashboard.ngrok.com/signup">1. 注册/登录 ngrok ↗</button>
-            <button type="button" class="mini-btn ghost" data-guide-url="https://dashboard.ngrok.com/get-started/your-authtoken">2. 复制 Authtoken ↗</button>
-            <button type="button" class="mini-btn ghost" data-guide-url="https://dashboard.ngrok.com/domains">3. 领取免费域名 ↗</button>
-          </div>
-        </div>
 
-        <div class="auth-panel" style="display:flex;flex-direction:column;gap:7px">
-          <div style="font-weight:700;font-size:13.5px">方案 2 · Serveo 临时网址 vs 固定子域名（两条独立线路，可同时开启）</div>
-          <div class="muted-text" style="font-size:12px">
-            • <strong>Serveo 临时网址（单次固定）</strong>：免注册即开即用，单次运行期间网址不变，关闭重开后会分配新网址；<br/>
-            • <strong>Serveo 固定子域名（永久固定）</strong>：绑定一次本机密钥并填写专属前缀后，网址永久固定为 <code>https://你的前缀.serveo.net</code>，重开不变，且可与临时网址同时开启互不干扰。
+          <div class="auth-panel" style="display:flex;flex-direction:column;gap:7px">
+            <div style="font-weight:700;font-size:13.5px">方案 2 · Tailscale / ZeroTier（跨平台虚拟内网）</div>
+            <div><strong>第 1 步：</strong>在主电脑与手机/其他电脑上安装 Tailscale 或 ZeroTier 并登录同一账号（ZeroTier 需加入同一 Network ID 并勾选授权）。</div>
+            <div><strong>第 2 步：</strong>返回上一页点击自动识别出的 <code>100.x.y.z</code>（Tailscale）或 <code>10.147.x.x</code>（ZeroTier）按钮，点 <strong>「🔗 开启组网访问」</strong>，后续永久固定不变。</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px">
+              <button type="button" class="mini-btn ghost" data-guide-url="https://tailscale.com/download">下载 Tailscale ↗</button>
+              <button type="button" class="mini-btn ghost" data-guide-url="https://www.zerotier.com/download/">下载 ZeroTier ↗</button>
+            </div>
           </div>
-          <div><strong>第 1 步：</strong>点击下方 <strong>「🔑 一键前往 Serveo 绑定本机密钥」</strong>（自动带入指纹，无需复制代码），用 Google 或 GitHub 登录确认一次即可。</div>
-          <div><strong>第 2 步：</strong>返回上一页起一个<strong>不易重名</strong>的英文前缀（建议带数字，如 <code>昵称-aether88</code>），点 <strong>「保存并开启」</strong> 即刻生效。</div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px">
-            <button type="button" class="mini-btn soft-primary" data-guide-url="${escapeHtml(regUrl)}">🔑 一键前往 Serveo 绑定本机密钥 ↗</button>
-            ${tunnel.ssh_public_key ? `<button type="button" id="btn-guide-copy-pub" class="mini-btn ghost">复制完整公钥（备用）</button>` : ""}
-          </div>
-        </div>
 
-        <div class="auth-panel" style="display:flex;flex-direction:column;gap:5px">
-          <div style="font-weight:700;font-size:13.5px">方案 3 · 异地组网（EasyTier / Tailscale，国内最稳最快 20~40ms）</div>
-          <div class="muted-text" style="font-size:12px">
-            • <strong>EasyTier（国产开源免费 · 强推）</strong>：针对国内复杂宽带与手机 4G/5G 深度优化，点对点直连延迟仅 <strong>20~40ms</strong>、永久固定虚拟 IP，多台手机和电脑同时连入互不冲突；<br/>
-            • <strong>Tailscale</strong>：电脑与手机各安装并登同一账号，在「🔗 组网 / 自定义」点一下自动识别的 <code>100.x.y.z</code> 即可；<br/>
-            • <strong>多设备说明</strong>：同一台主电脑的固定域名/组网地址可同时供<strong>任意多台手机和电脑</strong>并发操控，互不踢下线。
-          </div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px">
-            <button type="button" class="mini-btn ghost" data-guide-url="https://easytier.cn/">下载 EasyTier（国产免费）↗</button>
-            <button type="button" class="mini-btn ghost" data-guide-url="https://tailscale.com/download">下载 Tailscale ↗</button>
-            <button type="button" class="mini-btn ghost" data-guide-url="https://one.dash.cloudflare.com/">Cloudflare 控制台 ↗</button>
+          <div class="auth-panel" style="display:flex;flex-direction:column;gap:7px">
+            <div style="font-weight:700;font-size:13.5px">方案 3 · 自有域名 / Cloudflare 永久固定隧道 Token</div>
+            <div class="muted-text" style="font-size:12px">
+              若已有自有域名，可在 Cloudflare Zero Trust 创建 Tunnel 指向 <code>http://127.0.0.1:${st.port}</code>，在上一页展开「☁️ Cloudflare 永久固定隧道 Token」填入域名和 Token 即可；也可直接填入自有反向代理的 <code>https://</code> 地址。
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px">
+              <button type="button" class="mini-btn ghost" data-guide-url="https://one.dash.cloudflare.com/">打开 Cloudflare Zero Trust 控制台 ↗</button>
+            </div>
           </div>
         </div>
-      </div>
-      <div class="modal-footer" style="justify-content:flex-start">
-        <button type="button" id="btn-guide-back" class="mini-btn">← 返回远程与手机连入</button>
-      </div>
-    `);
+        <div class="modal-footer" style="justify-content:flex-start">
+          <button type="button" id="btn-guide-back" class="mini-btn">← 返回组网 / 自定义</button>
+        </div>
+      `);
+    } else {
+      openModal("📖 公网穿透详细配置教程", `
+        <div style="display:flex;flex-direction:column;gap:12px;font-size:12.5px;line-height:1.65">
+          <div class="auth-panel" style="display:flex;flex-direction:column;gap:5px">
+            <div style="font-weight:700;font-size:13.5px">免配置临时线路 · Serveo 临时网址 / Tunnl.gg 临时网址</div>
+            <div class="muted-text" style="font-size:12px">
+              无需注册账号、无需填写任何密钥，直接选择线路后点 <strong>「🌍 开启此公网线路」</strong> 即可出码使用。单次开启期间网址固定，关闭重开后会分配新网址；多条公网线路可同时启用、互不干扰。
+            </div>
+          </div>
+
+          <div class="auth-panel" style="display:flex;flex-direction:column;gap:7px">
+            <div style="font-weight:700;font-size:13.5px">永久固定方案 1 · ngrok 免费永久静态域名（速度最快）</div>
+            <div class="muted-text" style="font-size:12px">
+              <strong>Authtoken 是什么？</strong>它<strong>不是账号 ID，也不是邮箱或域名</strong>，而是 ngrok 控制台左侧 <code>Your Authtoken</code> 页面里的一串约 49 位专属连接密钥（直接复制整条命令粘贴进来，星屿也会自动提取）。
+            </div>
+            <div><strong>第 1 步：</strong>免费注册 / 登录 ngrok（支持 Google 或 GitHub 登录）。</div>
+            <div><strong>第 2 步：</strong>打开左侧 <strong>Your Authtoken</strong>，点 <code>Copy</code> 复制密钥，贴到星屿「ngrok Authtoken」框。</div>
+            <div><strong>第 3 步：</strong>打开左侧 <strong>Domains</strong> → 点 <strong>Create Domain / + New Domain</strong>，免费领取 1 个永久固定域名（形如 <code>xxx.ngrok-free.app</code>），贴到星屿「ngrok 静态域名」框。</div>
+            <div><strong>第 4 步：</strong>返回上一页点 <strong>「保存并开启」</strong>，以后每次开启网址永远固定不变，且已配对设备长期免密保留。</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px">
+              <button type="button" class="mini-btn ghost" data-guide-url="https://dashboard.ngrok.com/signup">1. 注册/登录 ngrok ↗</button>
+              <button type="button" class="mini-btn ghost" data-guide-url="https://dashboard.ngrok.com/get-started/your-authtoken">2. 复制 Authtoken ↗</button>
+              <button type="button" class="mini-btn ghost" data-guide-url="https://dashboard.ngrok.com/domains">3. 领取免费域名 ↗</button>
+            </div>
+          </div>
+
+          <div class="auth-panel" style="display:flex;flex-direction:column;gap:7px">
+            <div style="font-weight:700;font-size:13.5px">永久固定方案 2 · Serveo 固定子域名（免下载 · 30 秒完成）</div>
+            <div><strong>第 1 步：</strong>点击下方 <strong>「🔑 一键前往 Serveo 绑定本机密钥」</strong>（自动带入指纹，无需复制代码），用 Google 或 GitHub 登录确认一次即可。</div>
+            <div><strong>第 2 步：</strong>返回上一页起一个<strong>不易重名</strong>的英文前缀（建议带数字，如 <code>昵称-aether88</code>），点 <strong>「保存并开启」</strong>，网址即永久固定为 <code>https://你的前缀.serveo.net</code>（不影响 Serveo 临时网址独立使用）。</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px">
+              <button type="button" class="mini-btn soft-primary" data-guide-url="${escapeHtml(regUrl)}">🔑 一键前往 Serveo 绑定本机密钥 ↗</button>
+              ${tunnel.ssh_public_key ? `<button type="button" id="btn-guide-copy-pub" class="mini-btn ghost">复制完整公钥（备用）</button>` : ""}
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer" style="justify-content:flex-start">
+          <button type="button" id="btn-guide-back" class="mini-btn">← 返回公网穿透</button>
+        </div>
+      `);
+    }
     document.querySelectorAll("[data-guide-url]").forEach((b) => {
       b.addEventListener("click", () => openOfficialLink(b.dataset.guideUrl));
     });
@@ -8252,7 +8283,7 @@ async function openRemoteAccessModal(silentRefresh = false) {
         </summary>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:8px">
           <strong style="font-size:12px">1. ngrok 固定静态域名（最快）</strong>
-          <button type="button" class="mini-btn ghost btn-open-tunnel-guide" style="padding:2px 8px;font-size:11.2px">📖 详细配置教程</button>
+          <button type="button" class="mini-btn ghost btn-open-tunnel-guide" data-guide-scope="public" style="padding:2px 8px;font-size:11.2px">📖 详细配置教程</button>
         </div>
         <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px">
           <input id="remote-ngrok-domain" class="auth-input" placeholder="ngrok 静态域名（如 xxx-xxx.ngrok-free.app，可选）" value="${escapeHtml(tunnel.ngrok_domain || "")}" />
@@ -8320,7 +8351,7 @@ async function openRemoteAccessModal(silentRefresh = false) {
     <div class="remote-route-bar">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%">
         <span class="muted-text" style="font-size:12px;font-weight:600">选择查看 / 操作的公网线路（多线路可同时运行）</span>
-        ${!isRemoteWebClient() ? `<button type="button" class="mini-btn ghost btn-open-tunnel-guide" style="padding:2px 8px;font-size:11.5px;flex-shrink:0">📖 详细配置教程</button>` : ""}
+        ${!isRemoteWebClient() ? `<button type="button" class="mini-btn ghost btn-open-tunnel-guide" data-guide-scope="public" style="padding:2px 8px;font-size:11.5px;flex-shrink:0">📖 详细配置教程</button>` : ""}
       </div>
       <select id="remote-tunnel-route-sel" class="remote-route-select">
         ${visibleRouteIds.map((rid) => `<option value="${rid}" ${selRoute === rid ? "selected" : ""}>${escapeHtml(routeOptionLabel(rid))}</option>`).join("")}
@@ -8481,8 +8512,14 @@ async function openRemoteAccessModal(silentRefresh = false) {
         ${fixed24hBlock}
       </div>`;
   } else {
+    const meshIpLabel = (ip) => {
+      if (ip.startsWith("100.")) return `填入 Tailscale IP (${ip})`;
+      if (ip.startsWith("10.144.144.") || ip.startsWith("10.126.126.")) return `填入 EasyTier IP (${ip})`;
+      if (ip.startsWith("10.147.")) return `填入 ZeroTier IP (${ip})`;
+      return `填入组网 IP (${ip})`;
+    };
     const meshChips = (st.mesh_ips || []).map((ip) =>
-      `<button type="button" class="mini-btn ghost" data-fill-mesh="http://${escapeHtml(ip)}:${st.port}">填入组网 IP (${escapeHtml(ip)})</button>`
+      `<button type="button" class="mini-btn ghost" data-fill-mesh="http://${escapeHtml(ip)}:${st.port}">${escapeHtml(meshIpLabel(ip))}</button>`
     ).join("");
     const cfFixedBlock = !isRemoteWebClient()
       ? `
@@ -8509,7 +8546,7 @@ async function openRemoteAccessModal(silentRefresh = false) {
             ${customOn ? `<span class="dot-pill ok">运行中</span>` : ""}
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
-            ${!isRemoteWebClient() ? `<button type="button" class="mini-btn ghost btn-open-tunnel-guide" style="font-size:11.5px">📖 教程</button>` : ""}
+            ${!isRemoteWebClient() ? `<button type="button" class="mini-btn ghost btn-open-tunnel-guide" data-guide-scope="mesh" style="font-size:11.5px">📖 组网教程</button>` : ""}
             ${customOn
               ? `<button type="button" id="btn-custom-stop" class="mini-btn ghost" style="color:var(--err-dot)">关闭组网访问</button>`
               : `<button type="button" id="btn-custom-start" class="mini-btn soft-primary">🔗 开启组网访问</button>`}
@@ -8940,7 +8977,7 @@ async function openRemoteAccessModal(silentRefresh = false) {
     b.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      openTunnelGuideModal();
+      openTunnelGuideModal(b.dataset.guideScope || (tab === "custom" ? "mesh" : "public"));
     });
   });
 
