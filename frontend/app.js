@@ -113,6 +113,9 @@ const SUGGESTION_POOLS = {
 
 const state = {
   rooms: [],
+  roomCache: new Map(),
+  selectRoomSeq: 0,
+  rightDrawerLoadTimer: null,
   activeRoomId: null,
   activeRoom: null,
   messages: [],
@@ -574,7 +577,7 @@ function notifyRemoteDisconnected(reasonText, opts = {}) {
 }
 
 async function probeRemoteAlive(timeoutMs) {
-  const effectiveTimeout = timeoutMs || (location.protocol === "https:" ? 5500 : 2800);
+  const effectiveTimeout = timeoutMs || (location.protocol === "https:" ? 7500 : 3000);
   const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), effectiveTimeout) : null;
   try {
@@ -583,10 +586,11 @@ async function probeRemoteAlive(timeoutMs) {
     const hdrs = {
       Accept: "application/json",
       "serveo-skip-browser-warning": "true",
+      "ngrok-skip-browser-warning": "true",
       ...(sid ? { "X-Aether-Session": sid } : {}),
       ...(cid ? { "X-Aether-Client-Id": cid } : {}),
     };
-    const resp = await fetch("/api/remote/ping?serveo-skip-browser-warning=true&t=" + Date.now(), {
+    const resp = await fetch("/api/remote/ping?t=" + Date.now(), {
       cache: "no-store",
       credentials: "same-origin",
       headers: hdrs,
@@ -1507,13 +1511,23 @@ async function selectRoom(roomId, fromHistory = false) {
     stopLiveCall();
     showToast("已切换会话，上一段 Live 通话已自动挂断");
   }
+  const prevRoomId = state.activeRoomId;
+  // Snapshot current room into in-memory cache so switching back is 0ms instantaneous!
+  if (prevRoomId && state.activeRoom && prevRoomId !== roomId) {
+    state.roomCache.set(prevRoomId, {
+      room: state.activeRoom,
+      messages: state.messages || [],
+      busy_engines: state.busyEngines || [],
+      queued_engines: state.queuedEngines || {},
+      queue_items: state.queueItems || [],
+    });
+  }
   if (!fromHistory && roomId !== state.activeRoomId) {
     state.navHistory = state.navHistory.slice(0, state.navIndex + 1);
     state.navHistory.push(roomId);
     state.navIndex = state.navHistory.length - 1;
   }
   updateNavButtons();
-  const prevRoomId = state.activeRoomId;
   const prevEditId = state.editingQueueId;
   if (prevRoomId && prevEditId && prevRoomId !== roomId) {
     api(`/api/rooms/${prevRoomId}/queue/${prevEditId}`, {
@@ -1521,8 +1535,50 @@ async function selectRoom(roomId, fromHistory = false) {
       body: JSON.stringify({ editing: false }),
     }).catch(() => {});
   }
+  const reqSeq = ++state.selectRoomSeq;
   state.activeRoomId = roomId;
   if (isMobileViewport()) closeMobileDrawer();
+
+  const r = state.rooms.find((x) => x.id === roomId);
+  if (r) r.unread_count = 0;
+
+  // 0ms Optimistic Switch: immediately highlight room, update header & render cached messages (ZERO public-tunnel lag!)
+  const cached = state.roomCache.get(roomId);
+  state.fsCurrentPath = "";
+  state.extraQueuedTargets.clear();
+  state.editingQueueId = null;
+  state.openSteerPopoverId = null;
+  closeHeaderMenus();
+  hideSelectionToolbar();
+  state.pendingReply = null;
+  state.activeWorktreeTarget = "main";
+  state.diffNotes = [];
+  state.openDiffNoteKey = null;
+  setCrossReviewMode(false, { focus: false });
+  renderPendingReply();
+
+  if (cached) {
+    state.activeRoom = cached.room || r || state.activeRoom;
+    state.messages = cached.messages || [];
+    state.busyEngines = cached.busy_engines || [];
+    state.queuedEngines = cached.queued_engines || {};
+    state.queueItems = cached.queue_items || [];
+    renderRoomList();
+    renderRoomHeader();
+    renderBusyBar();
+    syncBottomControls();
+    renderAllMessages();
+  } else {
+    if (r) state.activeRoom = r;
+    renderRoomList();
+    renderRoomHeader();
+    syncBottomControls();
+    const listEl = $("message-list");
+    if (listEl) {
+      listEl.innerHTML = `<div class="muted-text" style="padding:36px 16px;text-align:center;font-size:13px"><span class="spin-dot"></span> 正在同步会话记录…</div>`;
+    }
+  }
+
   api("/api/notifications/read", { method: "POST", body: JSON.stringify({ room_id: roomId }) })
     .then((d) => {
       if (d) {
@@ -1534,35 +1590,51 @@ async function selectRoom(roomId, fromHistory = false) {
     })
     .catch(() => {});
   loadSkills(roomId).catch(() => {});
-  const r = state.rooms.find((x) => x.id === roomId);
-  if (r) r.unread_count = 0;
-  const data = await api(`/api/rooms/${roomId}/messages`);
-  state.activeRoom = data.room;
-  state.fsCurrentPath = "";
-  if (document.querySelector(".rtab.active")?.dataset?.tab === "files" && !$("app")?.classList.contains("right-collapsed")) {
-    loadFileExplorer("", { silent: true });
+
+  const msgLimit = (isMobileViewport() || isRemoteWebClient()) ? "?limit=60" : "";
+  let data;
+  try {
+    data = await api(`/api/rooms/${roomId}/messages${msgLimit}`);
+  } catch (err) {
+    if (reqSeq === state.selectRoomSeq && !cached) {
+      const listEl = $("message-list");
+      if (listEl) {
+        listEl.innerHTML = `<div class="muted-text" style="padding:36px 16px;text-align:center;font-size:13px">加载会话失败，请点击左侧重新进入</div>`;
+      }
+    }
+    return;
   }
-  state.messages = data.messages || [];
+  if (reqSeq !== state.selectRoomSeq || state.activeRoomId !== roomId) return;
+
+  const freshMsgs = data.messages || [];
+  const cachedLast = cached?.messages?.[cached.messages.length - 1];
+  const freshLast = freshMsgs[freshMsgs.length - 1];
+  const msgsChanged = !cached
+    || cached.messages.length !== freshMsgs.length
+    || cachedLast?.id !== freshLast?.id
+    || (cachedLast?.content || "").length !== (freshLast?.content || "").length;
+
+  state.roomCache.set(roomId, {
+    room: data.room,
+    messages: freshMsgs,
+    busy_engines: data.busy_engines || [],
+    queued_engines: data.queued_engines || {},
+    queue_items: data.queue_items || [],
+  });
+  state.activeRoom = data.room;
+  state.messages = freshMsgs;
   state.busyEngines = data.busy_engines || [];
   state.queuedEngines = data.queued_engines || {};
   state.queueItems = data.queue_items || [];
-  state.extraQueuedTargets.clear();
-  state.editingQueueId = null;
-  state.openSteerPopoverId = null;
-  closeHeaderMenus();
-  hideSelectionToolbar();
-  state.pendingReply = null;
-  state.activeWorktreeTarget = "main";
-  state.diffNotes = [];
-  state.openDiffNoteKey = null;
-  setCrossReviewMode(false, { focus: false });
-  closeMobileDrawer();
-  renderPendingReply();
-  renderRoomList();
+  if (document.querySelector(".rtab.active")?.dataset?.tab === "files" && !$("app")?.classList.contains("right-collapsed")) {
+    loadFileExplorer("", { silent: true });
+  }
   renderRoomHeader();
   renderBusyBar();
   syncBottomControls();
-  renderAllMessages();
+  if (msgsChanged) {
+    renderAllMessages();
+  }
   // Skip heavy right-panel fetches (worktree, git diff, terminal, memory) when right panel is hidden on mobile!
   const rightOpen = !$("app")?.classList.contains("right-collapsed") && !isMobileViewport();
   if (rightOpen) {
@@ -3468,11 +3540,19 @@ async function uploadFileObj(file) {
 
 // ---------- In-App Custom Modals (ZERO 127.0.0.1 browser popups!) ----------
 
-function openModal(title, html) {
+function openModal(title, html, opts = {}) {
   const bd = $("modal-backdrop");
+  const card = bd?.querySelector(".modal-card");
   const wasHidden = bd.classList.contains("hidden");
   $("modal-title").textContent = title;
   $("modal-body").innerHTML = html;
+  if (card) {
+    card.style.transition = "";
+    card.style.transform = "";
+    card.classList.toggle("engine-sheet", Boolean(opts.engineSheet));
+  }
+  bd.style.opacity = "";
+  bd.style.transition = "";
   // Globally suppress browser/WebView2 '保存的信息' autofill popups on all modal inputs!
   $("modal-body").querySelectorAll("input").forEach((inp) => {
     const t = (inp.type || "text").toLowerCase();
@@ -3498,8 +3578,103 @@ function closeModal() {
   state.engineModalOpen = null;
   state.remoteModalOpen = false;
   const bd = $("modal-backdrop");
+  const card = bd?.querySelector(".modal-card");
+  if (card) {
+    card.style.transition = "";
+    card.style.transform = "";
+    card.classList.remove("engine-sheet");
+  }
+  bd.style.opacity = "";
+  bd.style.transition = "";
   bd.classList.remove("modal-entering");
   bd.classList.add("hidden");
+}
+
+function setupMobileModalSwipeDown() {
+  const bd = $("modal-backdrop");
+  const card = bd?.querySelector(".modal-card");
+  const body = $("modal-body");
+  if (!bd || !card) return;
+  let dragging = false;
+  let locked = false;
+  let startX = 0;
+  let startY = 0;
+  let curDy = 0;
+  let startT = 0;
+  let rafId = 0;
+
+  card.addEventListener("touchstart", (e) => {
+    if (!isMobileViewport() || e.touches.length !== 1) return;
+    if (bd.classList.contains("hidden")) return;
+    const onHead = Boolean(e.target.closest(".modal-head")) || e.target === card;
+    const atTop = !body || body.scrollTop <= 1;
+    if (!onHead && !atTop) return;
+    const t = e.touches[0];
+    startX = t.clientX;
+    startY = t.clientY;
+    curDy = 0;
+    startT = performance.now();
+    dragging = true;
+    locked = false;
+  }, { passive: true });
+
+  card.addEventListener("touchmove", (e) => {
+    if (!dragging || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - startX;
+    const dy = t.clientY - startY;
+    if (!locked) {
+      if (Math.abs(dy) < 8 && Math.abs(dx) < 8) return;
+      if (dy > 0 && dy > Math.abs(dx) * 1.15) {
+        locked = true;
+        card.style.transition = "none";
+        bd.style.transition = "none";
+      } else {
+        dragging = false;
+        return;
+      }
+    }
+    if (e.cancelable) e.preventDefault();
+    curDy = Math.max(0, dy);
+    if (!rafId) {
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        card.style.transform = `translate3d(0,${curDy}px,0)`;
+        const ratio = Math.max(0.15, 1 - curDy / 360);
+        bd.style.opacity = String(ratio);
+      });
+    }
+  }, { passive: false });
+
+  const finishModalDrag = () => {
+    if (!dragging) return;
+    dragging = false;
+    if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    if (!locked) return;
+    const dt = Math.max(1, performance.now() - startT);
+    const vy = curDy / dt;
+    if (curDy > 72 || (curDy > 28 && vy > 0.42)) {
+      card.style.transition = "transform 0.18s cubic-bezier(0.22, 1, 0.36, 1)";
+      bd.style.transition = "opacity 0.18s ease";
+      card.style.transform = "translate3d(0,100%,0)";
+      bd.style.opacity = "0";
+      setTimeout(() => closeModal(), 185);
+    } else {
+      card.style.transition = "transform 0.2s cubic-bezier(0.22, 1, 0.36, 1)";
+      bd.style.transition = "opacity 0.2s ease";
+      card.style.transform = "translate3d(0,0,0)";
+      bd.style.opacity = "1";
+      setTimeout(() => {
+        card.style.transition = "";
+        card.style.transform = "";
+        bd.style.transition = "";
+        bd.style.opacity = "";
+      }, 210);
+    }
+  };
+
+  card.addEventListener("touchend", finishModalDrag, { passive: true });
+  card.addEventListener("touchcancel", finishModalDrag, { passive: true });
 }
 
 // ---------- In-App Online Updater (Antigravity / Codex Style) ----------
@@ -5262,6 +5437,7 @@ function renderAccountPoolSlot(engine) {
 async function openEngineModal(engine) {
   const meta = ENGINE_POOL_META[engine];
   if (!meta) return;
+  if (isMobileViewport()) closeMobileDrawer();
   state.engineModalOpen = engine;
   const isAgy = engine === "antigravity";
   const isCodex = engine === "codex";
@@ -5295,7 +5471,7 @@ async function openEngineModal(engine) {
         ${isBuiltin ? `<button id="m-eng-restart" type="button" class="mini-btn ghost">重启引擎</button>` : ""}
       </div>
     </div>
-  `);
+  `, { engineSheet: true });
 
   if (meta.hasCli) {
     renderCliInstallerBanner(engine);
@@ -5310,12 +5486,14 @@ async function openEngineModal(engine) {
       .catch(() => {});
   }
 
-  if (!state.accountPools[engine]) {
+  if (state.accountPools[engine]) {
+    renderAccountPoolSlot(engine);
+  } else {
     try {
       state.accountPools[engine] = await api(`/api/accounts/${engine}`);
     } catch {}
+    if (state.engineModalOpen === engine) renderAccountPoolSlot(engine);
   }
-  renderAccountPoolSlot(engine);
 
   $("acc-btn-add").onclick = async () => {
     const btn = $("acc-btn-add");
@@ -6141,17 +6319,29 @@ function openMobileRightDrawer(preferredTab) {
     bd.style.opacity = "";
     bd.classList.remove("hidden");
   }
+  // Defer tab data fetches until AFTER the 220ms GPU slide-in animation finishes -> locked 120fps drawer open!
+  if (state.rightDrawerLoadTimer) clearTimeout(state.rightDrawerLoadTimer);
   const targetTab = preferredTab || (state.rightTabInitializedMobile ? null : "files");
   if (targetTab) {
     state.rightTabInitializedMobile = true;
-    switchRightTab(targetTab);
-  } else {
-    const activeTab = document.querySelector(".rtab.active")?.dataset?.tab;
+    const targetBtn = document.querySelector(`.rtab[data-tab="${targetTab}"]`);
+    const targetBody = $(`tab-${targetTab}`);
+    if (targetBtn && targetBody) {
+      document.querySelectorAll(".rtab").forEach((t) => t.classList.remove("active"));
+      document.querySelectorAll(".rtab-body").forEach((b) => b.classList.remove("active"));
+      targetBtn.classList.add("active");
+      targetBody.classList.add("active");
+    }
+  }
+  state.rightDrawerLoadTimer = setTimeout(() => {
+    state.rightDrawerLoadTimer = null;
+    if ($("app")?.classList.contains("right-collapsed")) return;
+    const activeTab = targetTab || document.querySelector(".rtab.active")?.dataset?.tab || "files";
     if (activeTab === "files") loadFileExplorer(state.fsCurrentPath || "", { silent: true });
     else if (activeTab === "diff" && state.activeRoomId) refreshRoomWorktrees().then(() => refreshGitDiff()).catch(() => {});
     else if (activeTab === "terminal") loadTerminalHistory().catch(() => {});
     else if (activeTab === "memory") loadWorkspaceMemory().catch(() => {});
-  }
+  }, 250);
 }
 
 function switchRightTab(tabName) {
@@ -6532,6 +6722,8 @@ function setupMobileSwipeGestures() {
   let startT = 0;
   let openState = "none"; // 'none' | 'left' | 'right'
   let drawerW = 300;
+  let swipeRafId = 0;
+  let pendingDx = 0;
 
   const isInsideHorizScroll = (target) => {
     let el = target;
@@ -6615,37 +6807,42 @@ function setupMobileSwipeGestures() {
 
     if (axis !== "h") return;
     if (e.cancelable) e.preventDefault();
-
-    if (openState === "none") {
-      if (dx > 0) {
-        // Right swipe -> drag Left Drawer in from -drawerW to 0
-        const tx = Math.min(0, -drawerW + dx);
-        const ratio = Math.max(0, Math.min(1, dx / drawerW));
-        sidebar.style.transform = `translate3d(${tx}px,0,0)`;
-        if (backdrop) backdrop.style.opacity = String(ratio);
-      } else {
-        // Left swipe -> drag Right Drawer in from +drawerW to 0
-        const tx = Math.max(0, drawerW + dx);
-        const ratio = Math.max(0, Math.min(1, -dx / drawerW));
-        rightPanel.style.transform = `translate3d(${tx}px,0,0)`;
-        if (backdrop) backdrop.style.opacity = String(ratio);
-      }
-    } else if (openState === "left" && dx < 0) {
-      const tx = Math.max(-drawerW, dx);
-      const ratio = Math.max(0, Math.min(1, 1 + dx / drawerW));
-      sidebar.style.transform = `translate3d(${tx}px,0,0)`;
-      if (backdrop) backdrop.style.opacity = String(ratio);
-    } else if (openState === "right" && dx > 0) {
-      const tx = Math.min(drawerW, dx);
-      const ratio = Math.max(0, Math.min(1, 1 - dx / drawerW));
-      rightPanel.style.transform = `translate3d(${tx}px,0,0)`;
-      if (backdrop) backdrop.style.opacity = String(ratio);
+    pendingDx = dx;
+    if (!swipeRafId) {
+      swipeRafId = requestAnimationFrame(() => {
+        swipeRafId = 0;
+        const curDx = pendingDx;
+        if (openState === "none") {
+          if (curDx > 0) {
+            const tx = Math.min(0, -drawerW + curDx);
+            const ratio = Math.max(0, Math.min(1, curDx / drawerW));
+            sidebar.style.transform = `translate3d(${tx}px,0,0)`;
+            if (backdrop) backdrop.style.opacity = String(ratio);
+          } else {
+            const tx = Math.max(0, drawerW + curDx);
+            const ratio = Math.max(0, Math.min(1, -curDx / drawerW));
+            rightPanel.style.transform = `translate3d(${tx}px,0,0)`;
+            if (backdrop) backdrop.style.opacity = String(ratio);
+          }
+        } else if (openState === "left" && curDx < 0) {
+          const tx = Math.max(-drawerW, curDx);
+          const ratio = Math.max(0, Math.min(1, 1 + curDx / drawerW));
+          sidebar.style.transform = `translate3d(${tx}px,0,0)`;
+          if (backdrop) backdrop.style.opacity = String(ratio);
+        } else if (openState === "right" && curDx > 0) {
+          const tx = Math.min(drawerW, curDx);
+          const ratio = Math.max(0, Math.min(1, 1 - curDx / drawerW));
+          rightPanel.style.transform = `translate3d(${tx}px,0,0)`;
+          if (backdrop) backdrop.style.opacity = String(ratio);
+        }
+      });
     }
   }, { passive: false });
 
   const finishSwipe = () => {
     if (!tracking) return;
     tracking = false;
+    if (swipeRafId) { cancelAnimationFrame(swipeRafId); swipeRafId = 0; }
     if (axis !== "h") return;
     const dx = lastX - startX;
     const dt = Math.max(1, performance.now() - startT);
@@ -7803,12 +8000,14 @@ async function openRemoteAccessModal(silentRefresh = false) {
         </div>
 
         <div class="auth-panel" style="display:flex;flex-direction:column;gap:5px">
-          <div style="font-weight:700;font-size:13.5px">方案 3 · 异地组网（Tailscale）或 Cloudflare 固定隧道</div>
+          <div style="font-weight:700;font-size:13.5px">方案 3 · 异地组网（EasyTier / Tailscale，国内最稳最快 20~40ms）</div>
           <div class="muted-text" style="font-size:12px">
-            • <strong>Tailscale</strong>：电脑与手机各安装 Tailscale 并登录同一账号，切到「🔗 组网 / 自定义」点一下自动识别的 <code>100.x.y.z</code> 即可，延迟最低、永久固定。<br/>
-            • <strong>Cloudflare Tunnel</strong>：自有域名用户可在 Zero Trust 创建 Tunnel，将 Token 与域名填到「🔗 组网 / 自定义」下方折叠栏。
+            • <strong>EasyTier（国产开源免费 · 强推）</strong>：针对国内复杂宽带与手机 4G/5G 深度优化，点对点直连延迟仅 <strong>20~40ms</strong>、永久固定虚拟 IP，多台手机和电脑同时连入互不冲突；<br/>
+            • <strong>Tailscale</strong>：电脑与手机各安装并登同一账号，在「🔗 组网 / 自定义」点一下自动识别的 <code>100.x.y.z</code> 即可；<br/>
+            • <strong>多设备说明</strong>：同一台主电脑的固定域名/组网地址可同时供<strong>任意多台手机和电脑</strong>并发操控，互不踢下线。
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px">
+            <button type="button" class="mini-btn ghost" data-guide-url="https://easytier.cn/">下载 EasyTier（国产免费）↗</button>
             <button type="button" class="mini-btn ghost" data-guide-url="https://tailscale.com/download">下载 Tailscale ↗</button>
             <button type="button" class="mini-btn ghost" data-guide-url="https://one.dash.cloudflare.com/">Cloudflare 控制台 ↗</button>
           </div>
@@ -8037,7 +8236,7 @@ async function openRemoteAccessModal(silentRefresh = false) {
           </div>
         </div>
         <div class="muted-text" style="font-size:12px;line-height:1.55">
-          支持 Tailscale / ZeroTier 专属组网 IP（如 <code>100.x.y.z</code>）或自有域名反向代理，开启后生成固定二维码（与局域网、公网穿透互不冲突）。
+          推荐国产开源 <strong>EasyTier</strong> 或 <strong>Tailscale / ZeroTier</strong>（国内 20~40ms 点对点直连、24 小时永久固定、多台手机与电脑同时连入），也支持自有域名反向代理。
         </div>
         ${meshChips ? `<div style="display:flex;gap:6px;flex-wrap:wrap">${meshChips}</div>` : ""}
         <div style="display:flex;gap:6px">
@@ -9291,10 +9490,10 @@ async function tryAutoFallbackToLiveHostEndpoint() {
     try {
       const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
       const timer = ctrl ? setTimeout(() => ctrl.abort(), 2800) : null;
-      const r = await fetch(`${origin}/api/remote/ping?serveo-skip-browser-warning=true&t=${Date.now()}`, {
+      const r = await fetch(`${origin}/api/remote/ping?t=${Date.now()}`, {
         mode: "cors",
         cache: "no-store",
-        headers: { "serveo-skip-browser-warning": "true", Accept: "application/json" },
+        headers: { "serveo-skip-browser-warning": "true", "ngrok-skip-browser-warning": "true", Accept: "application/json" },
         signal: ctrl ? ctrl.signal : undefined,
       });
       if (timer) clearTimeout(timer);
@@ -9378,11 +9577,11 @@ async function _notifyRemoteHostUnpairDirect(rawUrl) {
   try {
     const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
     const timer = ctrl ? setTimeout(() => ctrl.abort(), 3500) : null;
-    const res = await fetch(`${origin}/api/remote/unpair-self?serveo-skip-browser-warning=true`, {
+    const res = await fetch(`${origin}/api/remote/unpair-self`, {
       method: "POST",
       mode: isSameOrigin ? "same-origin" : "cors",
       credentials: isSameOrigin ? "same-origin" : "omit",
-      headers,
+      headers: { ...headers, "ngrok-skip-browser-warning": "true" },
       body: JSON.stringify({ token: tok, client_id: cid }),
       signal: ctrl ? ctrl.signal : undefined,
     });
@@ -9608,10 +9807,10 @@ async function openMultiHostModal(fromRemote = false) {
     try {
       const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
       const timer = ctrl ? setTimeout(() => ctrl.abort(), 5000) : null;
-      const r = await fetch(`${origin}/api/remote/ping?serveo-skip-browser-warning=true&t=${Date.now()}`, {
+      const r = await fetch(`${origin}/api/remote/ping?t=${Date.now()}`, {
         mode: "cors",
         cache: "no-store",
-        headers: { "serveo-skip-browser-warning": "true", Accept: "application/json" },
+        headers: { "serveo-skip-browser-warning": "true", "ngrok-skip-browser-warning": "true", Accept: "application/json" },
         signal: ctrl ? ctrl.signal : undefined,
       });
       if (timer) clearTimeout(timer);
@@ -10492,27 +10691,51 @@ async function init() {
         }
       } catch {}
     }
-    document.addEventListener("visibilitychange", async () => {
+    document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible" && !state.remoteKicked) {
-        const probe = await probeRemoteAlive();
-        if (!probe.alive) {
-          notifyRemoteDisconnected(probe.reason);
-        }
+        // Give mobile 4G/5G/Wi-Fi radio 800ms to wake after screen unlock; NEVER kick on transient blips!
+        setTimeout(async () => {
+          if (document.visibilityState !== "visible" || state.remoteKicked) return;
+          const wsOpen = state.ws && state.ws.readyState === WebSocket.OPEN;
+          if (!wsOpen) connectWS();
+          const probe = await probeRemoteAlive();
+          if (probe.alive) {
+            state.tunnelDeadStreak = 0;
+          } else if (probe.confirmed) {
+            notifyRemoteDisconnected(probe.reason);
+          }
+        }, 800);
       }
     });
-    // Lightweight public-tunnel liveness guard so silent tunnel shutdowns disconnect cleanly
+    // Gentle disconnected-only liveness guard: when WebSocket is OPEN, NEVER poll or false-kick on 4G jitter!
     setInterval(async () => {
       if (state.remoteKicked || document.visibilityState !== "visible") return;
       const wsOpen = state.ws && state.ws.readyState === WebSocket.OPEN;
-      if (!wsOpen || location.protocol === "https:") {
-        const probe = await probeRemoteAlive();
-        if (!probe.alive) notifyRemoteDisconnected(probe.reason);
+      if (wsOpen) {
+        state.tunnelDeadStreak = 0;
+        return;
       }
-    }, 15000);
+      const probe = await probeRemoteAlive();
+      if (probe.alive) {
+        state.tunnelDeadStreak = 0;
+        connectWS();
+      } else if (probe.confirmed) {
+        notifyRemoteDisconnected(probe.reason);
+      } else if (probe.tunnelDead) {
+        state.tunnelDeadStreak = (state.tunnelDeadStreak || 0) + 1;
+        if (state.tunnelDeadStreak >= 2) {
+          notifyRemoteDisconnected(probe.reason);
+        }
+      } else if (probe.transient) {
+        // Transient mobile network blip: stay calmly in workspace and let WebSocket auto-reconnect!
+        connectWS();
+      }
+    }, 25000);
   }
   absorbIncomingHostsHash();
   wireEvents();
   setupMobileSwipeGestures();
+  setupMobileModalSwipeDown();
   setupSelectionToolbar();
   setupMessageListAutoPin();
 
@@ -10558,6 +10781,13 @@ async function init() {
         state.busyEngines = boot.active_busy_engines || [];
         state.queuedEngines = boot.active_queued_engines || {};
         state.queueItems = boot.active_queue_items || [];
+        state.roomCache.set(boot.active_room_id, {
+          room: boot.active_room,
+          messages: state.messages,
+          busy_engines: state.busyEngines,
+          queued_engines: state.queuedEngines,
+          queue_items: state.queueItems,
+        });
         state.navHistory = [boot.active_room_id];
         state.navIndex = 0;
         updateNavButtons();

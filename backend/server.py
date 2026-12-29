@@ -1621,13 +1621,16 @@ async def api_update_room(room_id: str, req: UpdateRoomRequest) -> dict[str, Any
 # ---------- Messages & Collaboration Actions ----------
 
 @app.get("/api/rooms/{room_id}/messages")
-def api_list_messages(room_id: str) -> dict[str, Any]:
+def api_list_messages(room_id: str, limit: int = 0) -> dict[str, Any]:
     room = store.get_room(room_id)
     if not room:
         raise HTTPException(404, "Room not found")
+    msgs = store.list_messages(room_id)
+    if limit and limit > 0 and len(msgs) > limit:
+        msgs = msgs[-limit:]
     return {
         "room": room,
-        "messages": store.list_messages(room_id),
+        "messages": msgs,
         "checklist": store.list_checklist(room_id),
         "busy_engines": coordinator.get_room_busy(room_id),
         "queued_engines": coordinator.get_room_queued(room_id),

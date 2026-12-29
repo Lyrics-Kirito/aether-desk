@@ -366,10 +366,14 @@ def is_loopback_host(host: str | None) -> bool:
 
 
 def _is_mesh_cgnat_ip(ip: str) -> bool:
-    """Detect Tailscale / ZeroTier / WireGuard CGNAT (100.64.0.0/10) virtual mesh IPs."""
+    """Detect Tailscale / ZeroTier / WireGuard CGNAT (100.64.0.0/10) & EasyTier default virtual mesh subnets."""
     try:
         addr = ipaddress.IPv4Address((ip or "").strip())
-        return addr in ipaddress.IPv4Network("100.64.0.0/10")
+        return (
+            addr in ipaddress.IPv4Network("100.64.0.0/10")
+            or addr in ipaddress.IPv4Network("10.144.144.0/24")
+            or addr in ipaddress.IPv4Network("10.126.126.0/24")
+        )
     except Exception:
         return False
 

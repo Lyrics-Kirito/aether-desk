@@ -4859,9 +4859,19 @@ body:not(.light) .dev-mode-tag.mesh { color: #fbbf24; }
     box-shadow: 0 6px 20px rgba(15, 23, 42, 0.12) !important;
   }
   .mobile-sidebar-backdrop {
-    background: rgba(15, 18, 26, 0.28);
-    transition: opacity 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+    display: block !important;
+    background: rgba(15, 18, 26, 0.26);
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transition: opacity 0.2s cubic-bezier(0.22, 1, 0.36, 1), visibility 0.2s linear;
     will-change: opacity;
+  }
+  .mobile-sidebar-backdrop.hidden {
+    display: block !important;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
   }
   .app-shell .sidebar {
     position: fixed;
@@ -4877,18 +4887,16 @@ body:not(.light) .dev-mode-tag.mesh { color: #fbbf24; }
     border-right: 1px solid var(--border-hairline) !important;
     border-radius: 0 22px 22px 0;
     background: var(--bg-sidebar);
-    box-shadow: 4px 0 18px rgba(15, 23, 42, 0.10);
+    box-shadow: 2px 0 10px rgba(15, 23, 42, 0.08);
     transform: translate3d(-104%, 0, 0);
-    transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+    transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
     will-change: transform;
-    contain: layout style;
+    contain: layout style paint;
+    backface-visibility: hidden;
     -webkit-overflow-scrolling: touch;
   }
   .app-shell.mobile-drawer-open .sidebar {
     transform: translate3d(0, 0, 0);
-  }
-  .app-shell .right-panel {
-    box-shadow: -4px 0 18px rgba(15, 23, 42, 0.10);
   }
   .sidebar .room-item,
   .sidebar .engine-row,
@@ -4977,7 +4985,7 @@ body:not(.light) .dev-mode-tag.mesh { color: #fbbf24; }
     border-radius: 11px;
   }
 
-  /* Right Workbench Drawer (Always mounted so Left-Swipe tracks smoothly 1:1!) */
+  /* Right Workbench Drawer (GPU-promoted, zero heavy shadow rasterization -> locked 120fps!) */
   .app-shell .right-panel {
     display: flex !important;
     position: fixed;
@@ -4994,16 +5002,17 @@ body:not(.light) .dev-mode-tag.mesh { color: #fbbf24; }
     border-left: 1px solid var(--border-hairline) !important;
     border-radius: 22px 0 0 22px;
     background: var(--bg-canvas);
-    box-shadow: -10px 0 36px rgba(15, 23, 42, 0.18);
+    box-shadow: -2px 0 10px rgba(15, 23, 42, 0.08);
     transform: translate3d(0, 0, 0);
-    transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+    transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
     will-change: transform;
+    contain: layout style paint;
+    backface-visibility: hidden;
   }
   .app-shell.right-collapsed .right-panel {
     display: flex !important;
     transform: translate3d(104%, 0, 0);
     pointer-events: none !important;
-    box-shadow: none;
   }
 
   /* Spacious Chat Reading Experience */
@@ -5190,7 +5199,7 @@ body:not(.light) .dev-mode-tag.mesh { color: #fbbf24; }
     max-width: 100%;
   }
 
-  /* Native Slide-Up Mobile Bottom Sheets for ALL Modals */
+  /* Native Slide-Up Mobile Bottom Sheets (Zero Opacity Flash + 1:1 Swipe-Down Dismiss!) */
   .modal-backdrop {
     align-items: flex-end !important;
     padding: 0 !important;
@@ -5201,23 +5210,22 @@ body:not(.light) .dev-mode-tag.mesh { color: #fbbf24; }
     max-height: 88dvh !important;
     border-radius: 22px 22px 0 0 !important;
     padding-bottom: max(14px, env(safe-area-inset-bottom)) !important;
-    animation: mobSheetUp 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+    will-change: transform;
+    touch-action: pan-y;
+  }
+  .modal-card.engine-sheet {
+    min-height: 46dvh;
   }
   .modal-card::before {
     content: "";
     display: block;
-    width: 38px;
+    width: 40px;
     height: 4px;
     border-radius: 99px;
     background: var(--border-subtle);
-    margin: 8px auto 2px;
+    margin: 9px auto 2px;
   }
   .mob-tools-grid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
-}
-
-@keyframes mobSheetUp {
-  from { transform: translate3d(0, 28px, 0); opacity: 0.6; }
-  to { transform: translate3d(0, 0, 0); opacity: 1; }
 }
