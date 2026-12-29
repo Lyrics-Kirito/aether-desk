@@ -30,8 +30,9 @@ from typing import Any, Callable
 from xml.sax.saxutils import escape as _xml_escape
 
 from .paths import get_frontend_dir
-from .platform_compat import get_lan_ipv4_addresses
+from .platform_compat import get_lan_ipv4_addresses, is_windows
 from .public_tunnel import (
+    EPHEMERAL_ROUTE_IDS,
     PublicTunnelManager,
     sanitize_ngrok_authtoken,
     sanitize_ngrok_domain,
@@ -374,9 +375,86 @@ def _is_mesh_cgnat_ip(ip: str) -> bool:
             addr in ipaddress.IPv4Network("100.64.0.0/10")
             or addr in ipaddress.IPv4Network("10.144.144.0/24")
             or addr in ipaddress.IPv4Network("10.126.126.0/24")
+            or addr in ipaddress.IPv4Network("10.147.0.0/16")
         )
     except Exception:
         return False
+
+
+_IF_CACHE_LOCK = threading.Lock()
+_IF_CACHE_TS: float = 0.0
+_IF_CACHE_MAP: dict[str, tuple[str, str]] = {}  # ip -> (mode, detail_label)
+
+
+def _classify_adapter_name(adapter_name: str, ip: str) -> tuple[str, str]:
+    low = (adapter_name or "").lower()
+    if "tailscale" in low:
+        return "mesh", "Tailscale"
+    if "easytier" in low or low.startswith("et0"):
+        return "mesh", "EasyTier"
+    if "zerotier" in low:
+        return "mesh", "ZeroTier"
+    if "wireguard" in low or "wg" == low:
+        return "mesh", "WireGuard"
+    if any(k in low for k in ("wi-fi", "wifi", "wlan", "wireless", "无线")):
+        return "lan", "局域网 · Wi-Fi"
+    if any(k in low for k in ("本地连接*", "local area connection*", "hotspot", "热点")):
+        return "lan", "局域网 · 热点"
+    if any(k in low for k in ("ethernet", "以太网", "eth")):
+        return "lan", "局域网 · 有线"
+    return _classify_ip_heuristic(ip)
+
+
+def _classify_ip_heuristic(ip: str) -> tuple[str, str]:
+    try:
+        addr = ipaddress.IPv4Address((ip or "").strip())
+        if addr in ipaddress.IPv4Network("100.64.0.0/10"):
+            return "mesh", "Tailscale"
+        if addr in ipaddress.IPv4Network("10.144.144.0/24") or addr in ipaddress.IPv4Network("10.126.126.0/24"):
+            return "mesh", "EasyTier"
+        if addr in ipaddress.IPv4Network("10.147.0.0/16"):
+            return "mesh", "ZeroTier"
+        if addr in ipaddress.IPv4Network("192.168.137.0/24"):
+            return "lan", "局域网 · 热点"
+    except Exception:
+        pass
+    return "lan", "局域网"
+
+
+def _get_local_interface_map() -> dict[str, tuple[str, str]]:
+    """Cached 60s best-effort map of local IPv4 -> `(mode, detail_label)` using OS adapter names."""
+    global _IF_CACHE_TS, _IF_CACHE_MAP
+    now = time.monotonic()
+    with _IF_CACHE_LOCK:
+        if _IF_CACHE_MAP and (now - _IF_CACHE_TS) < 60.0:
+            return dict(_IF_CACHE_MAP)
+    found: dict[str, tuple[str, str]] = {}
+    if is_windows():
+        try:
+            import subprocess
+            cp = subprocess.run(
+                ["ipconfig"],
+                capture_output=True,
+                timeout=2.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            )
+            raw = cp.stdout.decode("mbcs", errors="ignore") if cp.stdout else ""
+            cur_adapter = ""
+            for ln in raw.splitlines():
+                if ln and not ln[0].isspace() and ln.rstrip().endswith(":"):
+                    cur_adapter = ln.rstrip(":").strip()
+                elif cur_adapter and ("IPv4" in ln or "IP Address" in ln):
+                    m = re.search(r"(\d{1,3}(?:\.\d{1,3}){3})", ln)
+                    if m:
+                        ip_s = m.group(1)
+                        if not ip_s.startswith(("127.", "169.254.")):
+                            found[ip_s] = _classify_adapter_name(cur_adapter, ip_s)
+        except Exception:
+            pass
+    with _IF_CACHE_LOCK:
+        _IF_CACHE_MAP = found
+        _IF_CACHE_TS = now
+    return dict(found)
 
 
 def get_embedded_android_apk_version(apk_path: Path | None = None) -> str:
@@ -684,15 +762,24 @@ class RemoteAccessManager:
             self._save_config_locked()
         return self.get_status()
 
-    def detect_connection_mode(
+    def detect_connection_detail(
         self,
         *,
         real_ip: str = "",
         headers: Any = None,
-    ) -> tuple[str, str]:
-        """Classify a remote request transport into `tunnel` (公网穿透), `mesh` (异地组网), or `lan` (局域网)."""
-        if self.is_tunneled_request(headers):
-            return "tunnel", _MODE_LABELS["tunnel"]
+    ) -> tuple[str, str, str, bool]:
+        """Classify a remote request transport into `(mode, detail_label, route_id, is_ephemeral)`.
+
+        Examples:
+          - `("tunnel", "Serveo 临时", "serveo_free", True)`
+          - `("tunnel", "Tunnl.gg", "tunnl_gg", True)`
+          - `("tunnel", "Serveo 固定", "serveo_fixed", False)`
+          - `("tunnel", "ngrok 固定", "ngrok", False)`
+          - `("tunnel", "CF 固定", "cloudflare_token", False)`
+          - `("mesh", "Tailscale", "mesh_tailscale", False)`
+          - `("mesh", "EasyTier", "mesh_easytier", False)`
+          - `("lan", "局域网 · Wi-Fi", "lan", False)`
+        """
         hdr_map: dict[str, str] = {}
         if headers is not None:
             try:
@@ -701,8 +788,49 @@ class RemoteAccessManager:
             except Exception:
                 pass
         host_only = _strip_host_port(hdr_map.get("host"))
-        if _is_mesh_cgnat_ip(real_ip) or _is_mesh_cgnat_ip(host_only):
-            return "mesh", _MODE_LABELS["mesh"]
+        xf_host = _strip_host_port(hdr_map.get("x-forwarded-host"))
+        eff_host = xf_host or host_only
+
+        # 1. Public Tunnel detection (distinguishing ephemeral vs permanent fixed domains!)
+        if self.is_tunneled_request(headers):
+            if eff_host.endswith(".serveousercontent.com"):
+                return "tunnel", "Serveo 临时", "serveo_free", True
+            if eff_host.endswith(".serveo.net"):
+                return "tunnel", "Serveo 固定", "serveo_fixed", False
+            if eff_host.endswith(".tunnl.gg"):
+                return "tunnel", "Tunnl.gg", "tunnl_gg", True
+            if eff_host.endswith((".ngrok-free.app", ".ngrok-free.dev", ".ngrok.app", ".ngrok.io")):
+                return "tunnel", "ngrok 固定", "ngrok", False
+            if eff_host.endswith(".trycloudflare.com"):
+                return "tunnel", "CF 临时", "cloudflare", True
+            cf_host = ""
+            if self._cf_fixed_url:
+                try:
+                    from urllib.parse import urlsplit
+                    cf_host = (urlsplit(self._cf_fixed_url).hostname or "").strip().lower()
+                except Exception:
+                    cf_host = ""
+            if cf_host and eff_host == cf_host:
+                return "tunnel", "CF 固定", "cloudflare_token", False
+            return "tunnel", "固定公网", "custom_tunnel", False
+
+        # 2. Local OS adapter + IP heuristic classification (Tailscale / EasyTier / ZeroTier / Wi-Fi / 有线)
+        if_map = _get_local_interface_map()
+        if eff_host and eff_host in if_map:
+            m_kind, m_lbl = if_map[eff_host]
+            if m_kind == "mesh":
+                return "mesh", m_lbl, f"mesh_{m_lbl.lower()}", False
+            return "lan", m_lbl, "lan", False
+
+        if eff_host.endswith(".ts.net"):
+            return "mesh", "Tailscale", "mesh_tailscale", False
+        if _is_mesh_cgnat_ip(real_ip):
+            _, m_lbl = _classify_ip_heuristic(real_ip)
+            return "mesh", m_lbl, f"mesh_{m_lbl.lower()}", False
+        if _is_mesh_cgnat_ip(eff_host):
+            _, m_lbl = _classify_ip_heuristic(eff_host)
+            return "mesh", m_lbl, f"mesh_{m_lbl.lower()}", False
+
         custom_host = ""
         if self._custom_public_url:
             try:
@@ -710,10 +838,24 @@ class RemoteAccessManager:
                 custom_host = (urlsplit(self._custom_public_url).hostname or "").strip().lower()
             except Exception:
                 custom_host = ""
-        if custom_host and host_only and host_only == custom_host:
-            if not host_only.startswith(("192.168.", "10.", "172.")):
-                return "mesh", _MODE_LABELS["mesh"]
-        return "lan", _MODE_LABELS["lan"]
+        if custom_host and eff_host and eff_host == custom_host:
+            if not eff_host.startswith(("192.168.", "10.", "172.")):
+                return "mesh", "自定义固定", "custom", False
+
+        # 3. LAN fallback (check IP subnet for hotspot / default Wi-Fi / Ethernet)
+        if real_ip.startswith("192.168.137.") or eff_host.startswith("192.168.137."):
+            return "lan", "局域网 · 热点", "lan", False
+        return "lan", _MODE_LABELS["lan"], "lan", False
+
+    def detect_connection_mode(
+        self,
+        *,
+        real_ip: str = "",
+        headers: Any = None,
+    ) -> tuple[str, str]:
+        """Classify a remote request transport into coarse `(mode, mode_label)` (`lan`/`mesh`/`tunnel`)."""
+        mode, _, _, _ = self.detect_connection_detail(real_ip=real_ip, headers=headers)
+        return mode, _MODE_LABELS.get(mode, "局域网")
 
     def classify_request(
         self,
@@ -811,10 +953,16 @@ class RemoteAccessManager:
         existing_sid: str | None = None,
         client_id: str = "",
         connection_mode: str = "lan",
+        connection_label: str = "",
+        connection_route: str = "",
+        ephemeral_tunnel: bool | None = None,
     ) -> str:
         now = time.time()
         clean_cid = re.sub(r"[^a-zA-Z0-9_-]", "", (client_id or "").strip())[:48]
         mode = connection_mode if connection_mode in _MODE_LABELS else "lan"
+        eff_label = (connection_label or "").strip() or _MODE_LABELS.get(mode, "局域网")
+        eff_route = (connection_route or "").strip() or mode
+        is_ephem = bool(ephemeral_tunnel) if ephemeral_tunnel is not None else (eff_route in EPHEMERAL_ROUTE_IDS)
         dev_key, dev_label, kind, ua_fp = _normalize_device_signature(client_ip, user_agent, clean_cid)
         with self._lock:
             # 1. Reuse existing valid session cookie from the same client (zero duplication!)
@@ -827,6 +975,9 @@ class RemoteAccessManager:
                 rec["kind"] = kind
                 rec["ua_fp"] = ua_fp
                 rec["connection_mode"] = mode
+                rec["connection_label"] = eff_label
+                rec["connection_route"] = eff_route
+                rec["ephemeral_tunnel"] = is_ephem
                 if clean_cid:
                     rec["client_id"] = clean_cid
                     rec["device_key"] = f"cid:{clean_cid}"
@@ -860,6 +1011,9 @@ class RemoteAccessManager:
                 "device_key": dev_key,
                 "label": dev_label,
                 "connection_mode": mode,
+                "connection_label": eff_label,
+                "connection_route": eff_route,
+                "ephemeral_tunnel": is_ephem,
                 "paired_at": now,
                 "last_seen": now,
             }
@@ -877,9 +1031,12 @@ class RemoteAccessManager:
         *,
         client_ip: str = "",
         connection_mode: str = "",
+        connection_label: str = "",
+        connection_route: str = "",
+        ephemeral_tunnel: bool | None = None,
         client_id: str = "",
     ) -> bool:
-        """Update live transport mode / client_id on an active session; returns True if UI-visible fields changed."""
+        """Update live transport mode / detail / client_id on an active session; returns True if UI-visible fields changed."""
         if not sid:
             return False
         clean_cid = re.sub(r"[^a-zA-Z0-9_-]", "", (client_id or "").strip())[:48]
@@ -895,6 +1052,15 @@ class RemoteAccessManager:
             if connection_mode in _MODE_LABELS and rec.get("connection_mode") != connection_mode:
                 rec["connection_mode"] = connection_mode
                 changed = True
+            if connection_label and rec.get("connection_label") != connection_label:
+                rec["connection_label"] = connection_label
+                changed = True
+            if connection_route and rec.get("connection_route") != connection_route:
+                rec["connection_route"] = connection_route
+                changed = True
+            if ephemeral_tunnel is not None and bool(rec.get("ephemeral_tunnel")) != bool(ephemeral_tunnel):
+                rec["ephemeral_tunnel"] = bool(ephemeral_tunnel)
+                changed = True
             if clean_cid and rec.get("client_id") != clean_cid:
                 rec["client_id"] = clean_cid
                 rec["device_key"] = f"cid:{clean_cid}"
@@ -906,6 +1072,27 @@ class RemoteAccessManager:
             if changed:
                 self._save_sessions_locked()
         return changed
+
+    def prune_ephemeral_sessions(self, route_id: str | None = None) -> list[str]:
+        """Auto-remove paired sessions created via ephemeral (random-URL) public tunnels when closed.
+        Permanent fixed-domain tunnels (`ngrok`, `serveo_fixed`, `cloudflare_token`), Mesh (`Tailscale`/`EasyTier`),
+        and LAN sessions are NEVER auto-deleted here."""
+        target_route = (route_id or "").strip().lower()
+        removed: list[str] = []
+        with self._lock:
+            for sid in list(self._paired_sessions.keys()):
+                rec = self._paired_sessions.get(sid) or {}
+                rec_route = str(rec.get("connection_route") or "").lower()
+                is_ephem = bool(rec.get("ephemeral_tunnel")) or (rec_route in EPHEMERAL_ROUTE_IDS)
+                if not is_ephem:
+                    continue
+                if target_route and target_route != "all" and rec_route != target_route:
+                    continue
+                self._paired_sessions.pop(sid, None)
+                removed.append(sid)
+            if removed:
+                self._save_sessions_locked()
+        return removed
 
     def revoke_session_by_sid(self, sid: str | None) -> bool:
         if not sid:
@@ -1066,8 +1253,16 @@ class RemoteAccessManager:
             raise
         return self.get_status()
 
-    def disable_public_tunnel(self) -> dict[str, Any]:
-        self._tunnel.stop()
+    def disable_public_tunnel(self, provider: str | None = None) -> dict[str, Any]:
+        raw = (provider or "").strip().lower()
+        if not raw or raw in ("all", "auto"):
+            self._tunnel.stop(provider="all")
+            self.prune_ephemeral_sessions(route_id=None)
+        else:
+            rid = self._tunnel.resolve_route_id(raw)
+            self._tunnel.stop(provider=rid)
+            if rid in EPHEMERAL_ROUTE_IDS:
+                self.prune_ephemeral_sessions(route_id=rid)
         self._shutdown_listener_if_all_off()
         return self.get_status()
 
@@ -1158,7 +1353,10 @@ class RemoteAccessManager:
                 time.sleep(0.05)
 
     def disable_lan_access(self) -> dict[str, Any]:
-        self._tunnel.stop()
+        self._tunnel.stop(provider="all")
+        # Auto-remove paired devices from ephemeral random-URL tunnels on full shutdown,
+        # while strictly keeping permanent fixed-domain, Mesh & LAN devices remembered!
+        self.prune_ephemeral_sessions(route_id=None)
         task_to_wait = None
         main_loop = self._main_loop
         with self._lock:
@@ -1213,9 +1411,19 @@ class RemoteAccessManager:
             qr_svg = render_qr_svg(pair_url) if (include_qr and lan_on) else ""
 
             tunnel_info = self._tunnel.get_state()
+            routes_dict = tunnel_info.get("routes") or {}
+            for rid, rinfo in routes_dict.items():
+                r_base = str(rinfo.get("public_url") or "").rstrip("/")
+                r_pair = f"{r_base}/p/{self._token}" if (self._enabled and r_base) else ""
+                r_qr = render_qr_svg(r_pair) if (include_qr and r_pair) else ""
+                rinfo["pair_url"] = r_pair
+                rinfo["qr_svg"] = r_qr
+
             pub_base = str(tunnel_info.get("public_url") or "").rstrip("/")
             pub_pair_url = f"{pub_base}/p/{self._token}" if (self._enabled and pub_base) else ""
-            pub_qr_svg = render_qr_svg(pub_pair_url) if (include_qr and pub_pair_url) else ""
+            active_rid = str(tunnel_info.get("active_route") or "")
+            active_route_info = routes_dict.get(active_rid) or {}
+            pub_qr_svg = active_route_info.get("qr_svg") if (pub_pair_url and active_route_info.get("pair_url") == pub_pair_url) else (render_qr_svg(pub_pair_url) if (include_qr and pub_pair_url) else "")
             tunnel_info["pair_url"] = pub_pair_url
             tunnel_info["qr_svg"] = pub_qr_svg
 
@@ -1240,7 +1448,9 @@ class RemoteAccessManager:
                     "label": str(v.get("label") or v.get("ip") or "远程设备"),
                     "ip": str(v.get("ip") or ""),
                     "connection_mode": str(v.get("connection_mode") or "lan"),
-                    "connection_label": _MODE_LABELS.get(str(v.get("connection_mode") or "lan"), "局域网"),
+                    "connection_label": str(v.get("connection_label") or _MODE_LABELS.get(str(v.get("connection_mode") or "lan"), "局域网")),
+                    "connection_route": str(v.get("connection_route") or v.get("connection_mode") or "lan"),
+                    "ephemeral_tunnel": bool(v.get("ephemeral_tunnel", False)),
                     "online": sid in active_sids,
                     "last_seen": float(v.get("last_seen") or 0),
                 }

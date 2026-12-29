@@ -308,7 +308,9 @@ async def remote_auth_and_cache_middleware(request: Request, call_next):
         or request.query_params.get("cid")
         or ""
     ).strip()
-    conn_mode, _ = remote_access.detect_connection_mode(real_ip=real_ip, headers=request.headers)
+    conn_mode, conn_label, conn_route, conn_ephem = remote_access.detect_connection_detail(
+        real_ip=real_ip, headers=request.headers
+    )
 
     # Handle one-click QR pairing URLs:
     # - Path-based `/p/<token>` (PRIMARY: preserved across third-party GET interstitial forms like Serveo!)
@@ -339,6 +341,9 @@ async def remote_auth_and_cache_middleware(request: Request, call_next):
                 existing_sid=existing_sid,
                 client_id=req_cid,
                 connection_mode=conn_mode,
+                connection_label=conn_label,
+                connection_route=conn_route,
+                ephemeral_tunnel=conn_ephem,
             )
             asyncio.create_task(
                 hub.broadcast({"type": "remote_status_updated", "status": remote_access.get_status()})
@@ -407,6 +412,9 @@ async def remote_auth_and_cache_middleware(request: Request, call_next):
                 sess_sid,
                 client_ip=real_ip,
                 connection_mode=conn_mode,
+                connection_label=conn_label,
+                connection_route=conn_route,
+                ephemeral_tunnel=conn_ephem,
                 client_id=req_cid,
             ):
                 asyncio.create_task(
@@ -437,6 +445,8 @@ class ConnectionHub:
         self._remote_sockets: set[WebSocket] = set()
         self._tunneled_sockets: set[WebSocket] = set()
         self._socket_sids: dict[WebSocket, str] = {}
+        self._socket_routes: dict[WebSocket, str] = {}
+        self._socket_modes: dict[WebSocket, str] = {}
         self._lock = asyncio.Lock()
 
     async def connect(
@@ -446,6 +456,8 @@ class ConnectionHub:
         is_remote: bool = False,
         is_tunneled: bool = False,
         sid: str = "",
+        route: str = "",
+        mode: str = "",
     ) -> None:
         await ws.accept()
         async with self._lock:
@@ -456,6 +468,10 @@ class ConnectionHub:
                 self._tunneled_sockets.add(ws)
             if sid:
                 self._socket_sids[ws] = sid
+            if route:
+                self._socket_routes[ws] = route
+            if mode:
+                self._socket_modes[ws] = mode
 
     async def disconnect(self, ws: WebSocket) -> None:
         async with self._lock:
@@ -463,6 +479,8 @@ class ConnectionHub:
             self._remote_sockets.discard(ws)
             self._tunneled_sockets.discard(ws)
             self._socket_sids.pop(ws, None)
+            self._socket_routes.pop(ws, None)
+            self._socket_modes.pop(ws, None)
 
     def get_active_sids(self) -> set[str]:
         """Thread-safe snapshot of currently connected WebSocket session IDs."""
@@ -478,6 +496,68 @@ class ConnectionHub:
             targets = [ws for ws, s in list(self._socket_sids.items()) if s in sid_set]
             for ws in targets:
                 self._socket_sids.pop(ws, None)
+                self._socket_routes.pop(ws, None)
+                self._socket_modes.pop(ws, None)
+                self._tunneled_sockets.discard(ws)
+                self._remote_sockets.discard(ws)
+                self._sockets.discard(ws)
+        if not targets:
+            return 0
+        payload = json.dumps({"type": "remote_disconnected", "reason": reason}, ensure_ascii=False)
+        for ws in targets:
+            try:
+                await asyncio.wait_for(ws.send_text(payload), timeout=0.6)
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(ws.close(code=code, reason=reason), timeout=0.6)
+            except Exception:
+                pass
+        return len(targets)
+
+    async def disconnect_route(
+        self, route_id: str, *, reason: str = "tunnel_disabled", code: int = 4403
+    ) -> int:
+        """Immediately notify and close ONLY remote WebSockets connected via `route_id`."""
+        rid = (route_id or "").strip().lower()
+        if not rid:
+            return 0
+        async with self._lock:
+            targets = [ws for ws, r in list(self._socket_routes.items()) if (r or "").lower() == rid]
+            for ws in targets:
+                self._socket_sids.pop(ws, None)
+                self._socket_routes.pop(ws, None)
+                self._socket_modes.pop(ws, None)
+                self._tunneled_sockets.discard(ws)
+                self._remote_sockets.discard(ws)
+                self._sockets.discard(ws)
+        if not targets:
+            return 0
+        payload = json.dumps({"type": "remote_disconnected", "reason": reason}, ensure_ascii=False)
+        for ws in targets:
+            try:
+                await asyncio.wait_for(ws.send_text(payload), timeout=0.6)
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(ws.close(code=code, reason=reason), timeout=0.6)
+            except Exception:
+                pass
+        return len(targets)
+
+    async def disconnect_mode(
+        self, mode: str, *, reason: str = "disabled", code: int = 4403
+    ) -> int:
+        """Immediately notify and close ONLY remote WebSockets connected via `mode` (`lan`/`mesh`/`tunnel`)."""
+        m = (mode or "").strip().lower()
+        if not m:
+            return 0
+        async with self._lock:
+            targets = [ws for ws, sm in list(self._socket_modes.items()) if (sm or "").lower() == m]
+            for ws in targets:
+                self._socket_sids.pop(ws, None)
+                self._socket_routes.pop(ws, None)
+                self._socket_modes.pop(ws, None)
                 self._tunneled_sockets.discard(ws)
                 self._remote_sockets.discard(ws)
                 self._sockets.discard(ws)
@@ -506,6 +586,8 @@ class ConnectionHub:
                 self._remote_sockets.discard(ws)
                 self._sockets.discard(ws)
                 self._socket_sids.pop(ws, None)
+                self._socket_routes.pop(ws, None)
+                self._socket_modes.pop(ws, None)
         if not targets:
             return 0
         payload = json.dumps({"type": "remote_disconnected", "reason": reason}, ensure_ascii=False)
@@ -813,19 +895,31 @@ async def ws_endpoint(ws: WebSocket) -> None:
     ):
         await ws.close(code=4401, reason="unauthorized")
         return
-    if is_remote and sess_sid:
-        conn_mode, _ = remote_access.detect_connection_mode(real_ip=real_ip, headers=ws.headers)
-        ws_cid = (ws.headers.get("x-aether-client-id") or ws.query_params.get("cid") or "").strip()
-        if remote_access.touch_session(
-            sess_sid, client_ip=real_ip, connection_mode=conn_mode, client_id=ws_cid
-        ):
-            asyncio.create_task(
-                hub.broadcast({"type": "remote_status_updated", "status": remote_access.get_status()})
+    ws_mode = ""
+    ws_route = ""
+    if is_remote:
+        conn_mode, conn_label, conn_route, conn_ephem = remote_access.detect_connection_detail(
+            real_ip=real_ip, headers=ws.headers
+        )
+        ws_mode = conn_mode
+        ws_route = conn_route
+        if sess_sid:
+            ws_cid = (ws.headers.get("x-aether-client-id") or ws.query_params.get("cid") or "").strip()
+            remote_access.touch_session(
+                sess_sid,
+                client_ip=real_ip,
+                connection_mode=conn_mode,
+                connection_label=conn_label,
+                connection_route=conn_route,
+                ephemeral_tunnel=conn_ephem,
+                client_id=ws_cid,
             )
-    await hub.connect(ws, is_remote=is_remote, is_tunneled=is_tunneled, sid=sess_sid)
+    await hub.connect(
+        ws, is_remote=is_remote, is_tunneled=is_tunneled, sid=sess_sid, route=ws_route, mode=ws_mode
+    )
     if is_remote:
         asyncio.create_task(
-            hub.broadcast({"type": "remote_status_updated", "status": remote_access.get_status(include_qr=False)})
+            hub.broadcast({"type": "remote_status_updated", "status": remote_access.get_status(include_qr=True)})
         )
     try:
         while True:
@@ -839,7 +933,7 @@ async def ws_endpoint(ws: WebSocket) -> None:
             async def _broadcast_presence_after_close() -> None:
                 await asyncio.sleep(0.35)
                 await hub.broadcast(
-                    {"type": "remote_status_updated", "status": remote_access.get_status(include_qr=False)}
+                    {"type": "remote_status_updated", "status": remote_access.get_status(include_qr=True)}
                 )
             asyncio.create_task(_broadcast_presence_after_close())
 
@@ -2140,6 +2234,7 @@ async def api_remote_ping(request: Request) -> JSONResponse:
         is_trusted_local=is_local,
     )
     conn_mode, conn_label = remote_access.detect_connection_mode(real_ip=real_ip, headers=request.headers)
+    _, conn_detail, conn_route, _ = remote_access.detect_connection_detail(real_ip=real_ip, headers=request.headers)
     apk_path = FRONTEND_DIR / "Aether-Android.apk"
     apk_ver = get_embedded_android_apk_version(apk_path) if apk_path.is_file() else APP_VERSION
     payload: dict[str, Any] = {
@@ -2153,6 +2248,8 @@ async def api_remote_ping(request: Request) -> JSONResponse:
         "allow_remote_relay": bool(remote_access.allow_remote_relay),
         "connection_mode": conn_mode,
         "connection_label": conn_label,
+        "connection_detail": conn_detail,
+        "connection_route": conn_route,
     }
     # ONLY for already-authorized paired devices: return current active endpoint URLs so devices
     # reconnecting via LAN / Mesh / Live session automatically follow auto-healed public tunnel URLs!
@@ -2181,6 +2278,7 @@ async def api_remote_toggle(req: RemoteToggleRequest) -> dict[str, Any]:
             if req.enabled:
                 st = await asyncio.to_thread(remote_access.enable_lan_access, req.port)
             else:
+                await hub.disconnect_mode("lan", reason="disabled", code=4403)
                 st = await asyncio.to_thread(remote_access.disable_lan_direct)
                 if not st.get("enabled"):
                     await hub.disconnect_remote(reason="disabled", code=4403)
@@ -2188,6 +2286,7 @@ async def api_remote_toggle(req: RemoteToggleRequest) -> dict[str, Any]:
             if req.enabled:
                 st = await asyncio.to_thread(remote_access.enable_custom_access, req.url)
             else:
+                await hub.disconnect_mode("mesh", reason="disabled", code=4403)
                 st = await asyncio.to_thread(remote_access.disable_custom_access)
                 if not st.get("enabled"):
                     await hub.disconnect_remote(reason="disabled", code=4403)
@@ -2257,9 +2356,14 @@ async def api_remote_tunnel_toggle(req: RemoteTunnelToggleRequest) -> dict[str, 
                 remote_access.enable_public_tunnel, req.provider, force_restart=req.force_restart
             )
         else:
-            # Immediately push disconnect & close tunneled WebSockets BEFORE tearing down SSH/cloudflared tunnel!
-            await hub.disconnect_remote(reason="tunnel_disabled", code=4403, tunneled_only=True)
-            st = await asyncio.to_thread(remote_access.disable_public_tunnel)
+            raw_prov = (req.provider or "").strip().lower()
+            if not raw_prov or raw_prov in ("all", "auto"):
+                await hub.disconnect_remote(reason="tunnel_disabled", code=4403, tunneled_only=True)
+                st = await asyncio.to_thread(remote_access.disable_public_tunnel, "all")
+            else:
+                target_rid = remote_access._tunnel.resolve_route_id(raw_prov)
+                await hub.disconnect_route(target_rid, reason="tunnel_disabled", code=4403)
+                st = await asyncio.to_thread(remote_access.disable_public_tunnel, target_rid)
         await hub.broadcast({"type": "remote_status_updated", "status": st})
         return st
     except Exception as exc:
@@ -2482,7 +2586,9 @@ async def api_remote_pair(request: Request, req: RemotePairRequest) -> JSONRespo
         server_port=srv_port,
         url_scheme=request.url.scheme,
     )
-    conn_mode, _ = remote_access.detect_connection_mode(real_ip=real_ip, headers=request.headers)
+    conn_mode, conn_label, conn_route, conn_ephem = remote_access.detect_connection_detail(
+        real_ip=real_ip, headers=request.headers
+    )
     req_cid = (req.client_id or request.headers.get("x-aether-client-id") or "").strip()
     sid = remote_access.create_session(
         client_ip=real_ip,
@@ -2490,6 +2596,9 @@ async def api_remote_pair(request: Request, req: RemotePairRequest) -> JSONRespo
         existing_sid=request.cookies.get(REMOTE_COOKIE_NAME),
         client_id=req_cid,
         connection_mode=conn_mode,
+        connection_label=conn_label,
+        connection_route=conn_route,
+        ephemeral_tunnel=conn_ephem,
     )
     await hub.broadcast({"type": "remote_status_updated", "status": remote_access.get_status()})
     resp = JSONResponse({"ok": True, "sid": sid})

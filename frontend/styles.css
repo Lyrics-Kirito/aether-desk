@@ -4445,11 +4445,84 @@ body:not(.light) .dev-mode-tag.lan { color: #4ade80; }
   color: #3851cf;
 }
 body:not(.light) .dev-mode-tag.tunnel { color: #8ea8ff; }
+.dev-mode-tag.tunnel-fixed {
+  background: rgba(14, 138, 138, 0.14);
+  color: #0b7373;
+}
+body:not(.light) .dev-mode-tag.tunnel-fixed { color: #5eead4; }
 .dev-mode-tag.mesh {
   background: rgba(217, 119, 6, 0.14);
   color: #b45309;
 }
 body:not(.light) .dev-mode-tag.mesh { color: #fbbf24; }
+
+/* Multi-Route Public Tunnel Selector & Running Pills */
+.remote-route-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  box-sizing: border-box;
+}
+.remote-route-select {
+  width: 100%;
+  min-width: 0;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 12.6px;
+  font-weight: 500;
+  cursor: pointer;
+  outline: none;
+  box-sizing: border-box;
+}
+.remote-route-select:focus {
+  border-color: var(--border-focus);
+}
+.remote-running-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-hairline);
+}
+.remote-running-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 99px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 11.6px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.remote-running-pill.active {
+  border-color: rgba(29, 154, 100, 0.48);
+  background: rgba(29, 154, 100, 0.11);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.remote-route-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  width: 100%;
+}
 .device-chip.is-offline {
   opacity: 0.68;
 }
@@ -4710,7 +4783,104 @@ body:not(.light) .dev-mode-tag.mesh { color: #fbbf24; }
   backdrop-filter: blur(3px);
   transition: opacity 0.24s ease;
 }
+@media (hover: none) and (pointer: coarse) {
+  *, *::before, *::after {
+    -webkit-tap-highlight-color: transparent !important;
+  }
+  button:focus, button:focus-visible, a:focus, a:focus-visible, summary:focus, [role="button"]:focus {
+    outline: none !important;
+  }
+}
 @media (max-width: 820px) {
+  /* Eliminate Android/WebView's default blue tap highlight box & ugly focus outline on ALL buttons;
+     replace with refined, neutral soft press tint + micro-scale feedback */
+  *,
+  *::before,
+  *::after {
+    -webkit-tap-highlight-color: transparent !important;
+  }
+  button:focus,
+  button:focus-visible,
+  a:focus,
+  a:focus-visible,
+  summary:focus,
+  [role="button"]:focus {
+    outline: none !important;
+  }
+  .icon-btn,
+  .tool-icon-btn,
+  .mini-btn,
+  .create-btn,
+  .rtab,
+  .fs-tool-btn,
+  .fs-entry-row,
+  .remote-tab-btn,
+  .remote-running-pill,
+  .mob-ctrl-chip,
+  .mob-tool-tile,
+  .mob-sheet-btn,
+  .mob-drawer-foot-btn,
+  .at-chip,
+  .send-circle,
+  .host-switcher-btn,
+  .tb-room-pill,
+  .crumb-action,
+  .pwa-action-btn,
+  .sidebar .room-item,
+  .sidebar .engine-row {
+    transition: transform 0.11s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.12s ease, opacity 0.11s ease;
+  }
+  .icon-btn:active,
+  .tool-icon-btn:active,
+  .tb-room-pill:active,
+  .rtab:active,
+  .fs-tool-btn:active,
+  .crumb-action:active,
+  .remote-tab-btn:active,
+  .remote-running-pill:active,
+  .mob-ctrl-chip:active,
+  .mob-tool-tile:active,
+  .host-switcher-btn:active,
+  .create-btn:active,
+  .at-chip:active {
+    transform: scale(0.965);
+    background-color: rgba(15, 23, 42, 0.08) !important;
+  }
+  body:not(.light) .icon-btn:active,
+  body:not(.light) .tool-icon-btn:active,
+  body:not(.light) .tb-room-pill:active,
+  body:not(.light) .rtab:active,
+  body:not(.light) .fs-tool-btn:active,
+  body:not(.light) .crumb-action:active,
+  body:not(.light) .remote-tab-btn:active,
+  body:not(.light) .remote-running-pill:active,
+  body:not(.light) .mob-ctrl-chip:active,
+  body:not(.light) .mob-tool-tile:active,
+  body:not(.light) .host-switcher-btn:active,
+  body:not(.light) .create-btn:active,
+  body:not(.light) .at-chip:active {
+    background-color: rgba(255, 255, 255, 0.11) !important;
+  }
+  .fs-entry-row:active,
+  .sidebar .room-item:active,
+  .sidebar .engine-row:active,
+  .mob-sheet-btn:active {
+    transform: scale(0.985);
+    background-color: rgba(15, 23, 42, 0.06) !important;
+  }
+  body:not(.light) .fs-entry-row:active,
+  body:not(.light) .sidebar .room-item:active,
+  body:not(.light) .sidebar .engine-row:active,
+  body:not(.light) .mob-sheet-btn:active {
+    background-color: rgba(255, 255, 255, 0.08) !important;
+  }
+  .mini-btn:active,
+  .send-circle:active,
+  .mob-drawer-foot-btn:active,
+  .pwa-action-btn:active {
+    transform: scale(0.965);
+    opacity: 0.84;
+  }
   .mobile-only {
     display: inline-flex !important;
   }

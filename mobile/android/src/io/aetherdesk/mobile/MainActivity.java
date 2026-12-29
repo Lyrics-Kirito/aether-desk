@@ -24,6 +24,7 @@ import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -605,17 +606,26 @@ public class MainActivity extends Activity {
     }
 
     private String transportBadgeLabel(String url) {
-        if (isEphemeralTunnelUrl(url)) return "🌐 公网穿透";
-        if (url != null) {
+        if (url != null && !url.isEmpty()) {
             try {
                 String h = Uri.parse(url).getHost();
-                if (h != null && h.startsWith("100.")) return "🔗 异地组网";
-                if (h != null && (h.startsWith("192.168.") || h.startsWith("10.") || h.startsWith("172.") || h.equals("localhost"))) {
-                    return "🏠 局域网";
+                if (h != null) {
+                    String hl = h.toLowerCase();
+                    if (hl.endsWith(".serveousercontent.com")) return "🌐 Serveo 临时";
+                    if (hl.endsWith(".tunnl.gg")) return "🌐 Tunnl.gg";
+                    if (hl.endsWith(".serveo.net")) return "🌐 Serveo 固定";
+                    if (hl.endsWith(".ngrok-free.app") || hl.endsWith(".ngrok-free.dev") || hl.endsWith(".ngrok.app") || hl.endsWith(".ngrok.io")) return "🌐 ngrok 固定";
+                    if (hl.endsWith(".trycloudflare.com")) return "🌐 CF 临时";
+                    if (hl.endsWith(".ts.net") || hl.startsWith("100.")) return "🔗 Tailscale";
+                    if (hl.startsWith("10.144.144.") || hl.startsWith("10.126.126.")) return "🔗 EasyTier";
+                    if (hl.startsWith("10.147.")) return "🔗 ZeroTier";
+                    if (hl.startsWith("192.168.") || hl.startsWith("10.") || hl.startsWith("172.") || hl.equals("localhost")) {
+                        return "🏠 局域网";
+                    }
                 }
             } catch (Exception ignored) {}
         }
-        return "🔗 异地组网";
+        return "🌐 固定公网";
     }
 
     private String extractPairToken(String rawUrl) {
@@ -1785,6 +1795,16 @@ public class MainActivity extends Activity {
         return gd;
     }
 
+    private android.graphics.drawable.Drawable roundRipple(int fillColor, int strokeColor, int radiusDp, boolean isLight) {
+        GradientDrawable content = roundRect(fillColor, strokeColor, radiusDp);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            int rippleClr = isLight ? Color.parseColor("#18000000") : Color.parseColor("#24FFFFFF");
+            GradientDrawable mask = roundRect(Color.WHITE, 0, radiusDp);
+            return new RippleDrawable(ColorStateList.valueOf(rippleClr), content, mask);
+        }
+        return content;
+    }
+
     private FrameLayout buildLoadingOverlay() {
         FrameLayout wrap = new FrameLayout(this);
         wrap.setPadding(dp(24), dp(24), dp(24), dp(24));
@@ -2025,7 +2045,7 @@ public class MainActivity extends Activity {
         if (savedHostsHeader != null) savedHostsHeader.setTextColor(textSecondary);
         if (btnRefreshHosts != null) {
             btnRefreshHosts.setTextColor(textSecondary);
-            btnRefreshHosts.setBackground(roundRect(Color.TRANSPARENT, ghostBorder, 8));
+            btnRefreshHosts.setBackground(roundRipple(Color.TRANSPARENT, ghostBorder, 8, isLight));
         }
         if (urlInput != null) {
             urlInput.setTextColor(textPrimary);
@@ -2034,23 +2054,23 @@ public class MainActivity extends Activity {
         }
         if (btnScanQr != null) {
             btnScanQr.setTextColor(primaryBtnFg);
-            btnScanQr.setBackground(roundRect(primaryBtnBg, 0, 12));
+            btnScanQr.setBackground(roundRipple(primaryBtnBg, 0, 12, !isLight));
         }
         if (btnConnect != null) {
             btnConnect.setTextColor(secondaryBtnFg);
-            btnConnect.setBackground(roundRect(secondaryBtnBg, secondaryBtnBorder, 12));
+            btnConnect.setBackground(roundRipple(secondaryBtnBg, secondaryBtnBorder, 12, isLight));
         }
         if (btnPaste != null) {
             btnPaste.setTextColor(textSecondary);
-            btnPaste.setBackground(roundRect(Color.TRANSPARENT, ghostBorder, 12));
+            btnPaste.setBackground(roundRipple(Color.TRANSPARENT, ghostBorder, 12, isLight));
         }
         if (btnCheckUpdate != null) {
             btnCheckUpdate.setTextColor(textSecondary);
-            btnCheckUpdate.setBackground(roundRect(Color.TRANSPARENT, ghostBorder, 12));
+            btnCheckUpdate.setBackground(roundRipple(Color.TRANSPARENT, ghostBorder, 12, isLight));
         }
         if (resumeBtn != null) {
             resumeBtn.setTextColor(textSecondary);
-            resumeBtn.setBackground(roundRect(Color.TRANSPARENT, ghostBorder, 12));
+            resumeBtn.setBackground(roundRipple(Color.TRANSPARENT, ghostBorder, 12, isLight));
         }
 
         if (loadingOverlay != null) loadingOverlay.setBackgroundColor(pageBg);
@@ -2059,7 +2079,7 @@ public class MainActivity extends Activity {
         if (loadingSubText != null) loadingSubText.setTextColor(textSecondary);
         if (btnCancelLoading != null) {
             btnCancelLoading.setTextColor(textSecondary);
-            btnCancelLoading.setBackground(roundRect(Color.TRANSPARENT, ghostBorder, 12));
+            btnCancelLoading.setBackground(roundRipple(Color.TRANSPARENT, ghostBorder, 12, isLight));
         }
         if (loadingSpinner != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             loadingSpinner.setIndeterminateTintList(ColorStateList.valueOf(spinnerTint));
@@ -2202,7 +2222,7 @@ public class MainActivity extends Activity {
             bOpen.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
             bOpen.setTypeface(Typeface.DEFAULT_BOLD);
             bOpen.setTextColor(Color.WHITE);
-            bOpen.setBackground(roundRect(accentBg, 0, 10));
+            bOpen.setBackground(roundRipple(accentBg, 0, 10, false));
             bOpen.setPadding(dp(12), 0, dp(12), 0);
             bOpen.setOnClickListener(v -> {
                 if (isCurrentLive) {
