@@ -456,21 +456,29 @@ class RemoteAccessManager:
 
         saved = self.store.get_setting(REMOTE_SETTINGS_KEY, {}) or {}
         tok = str(saved.get("token") or "").strip()
+        host_id = str(saved.get("host_id") or "").strip()
+        host_name = str(saved.get("host_name") or "").strip()
+        need_save = False
         if len(tok) < 20:
             tok = "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(32))
-            self.store.set_setting(
-                REMOTE_SETTINGS_KEY,
-                {
-                    "token": tok,
-                    "preferred_port": int(saved.get("preferred_port") or 18766),
-                    "custom_public_url": str(saved.get("custom_public_url") or "").strip(),
-                    "allow_full_fs": bool(saved.get("allow_full_fs", False)),
-                },
-            )
+            need_save = True
+        if not host_id:
+            host_id = uuid.uuid4().hex[:12]
+            need_save = True
+        if not host_name:
+            try:
+                host_name = (socket.gethostname() or "星屿主电脑").strip()[:36]
+            except Exception:
+                host_name = "星屿主电脑"
+            need_save = True
         self._token: str = tok
+        self._host_id: str = host_id
+        self._host_name: str = host_name
         self._preferred_port: int = int(saved.get("preferred_port") or 18766)
         self._custom_public_url: str = str(saved.get("custom_public_url") or "").strip()
         self._allow_full_fs: bool = bool(saved.get("allow_full_fs", False))
+        if need_save:
+            self._save_config_locked()
 
         # Restore persisted paired sessions so PC restarts/updates never force mobile re-login!
         raw_sessions = self.store.get_setting(REMOTE_SESSIONS_KEY, {}) or {}
@@ -488,11 +496,30 @@ class RemoteAccessManager:
             REMOTE_SETTINGS_KEY,
             {
                 "token": self._token,
+                "host_id": self._host_id,
+                "host_name": self._host_name,
                 "preferred_port": self._preferred_port,
                 "custom_public_url": self._custom_public_url,
                 "allow_full_fs": self._allow_full_fs,
             },
         )
+
+    @property
+    def host_id(self) -> str:
+        return self._host_id
+
+    @property
+    def host_name(self) -> str:
+        return self._host_name
+
+    def set_host_name(self, name: str) -> dict[str, Any]:
+        cleaned = (name or "").strip()[:40]
+        if not cleaned:
+            raise ValueError("主电脑名称不能为空")
+        with self._lock:
+            self._host_name = cleaned
+            self._save_config_locked()
+        return self.get_status()
 
     def _save_sessions_locked(self) -> None:
         try:
@@ -881,6 +908,8 @@ class RemoteAccessManager:
             return {
                 "enabled": self._enabled,
                 "headless": self._headless_mode,
+                "host_id": self._host_id,
+                "host_name": self._host_name,
                 "port": self._lan_port,
                 "lan_ips": lan_ips,
                 "mesh_ips": mesh_ips,

@@ -1925,7 +1925,14 @@ async def api_remote_ping(request: Request) -> JSONResponse:
         is_trusted_local=is_local,
     )
     return JSONResponse(
-        {"ok": True, "enabled": True, "authorized": bool(authed), "version": APP_VERSION},
+        {
+            "ok": True,
+            "enabled": True,
+            "authorized": bool(authed),
+            "version": APP_VERSION,
+            "host_id": remote_access.host_id,
+            "host_name": remote_access.host_name,
+        },
         status_code=200,
         headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
     )
@@ -2007,6 +2014,22 @@ async def api_remote_fs_scope(request: Request, req: RemoteFsScopeRequest) -> di
     st = remote_access.set_allow_full_fs(req.allow_full_fs)
     await hub.broadcast({"type": "remote_status_updated", "status": st})
     return st
+
+
+class RemoteHostNameRequest(BaseModel):
+    host_name: str
+
+
+@app.post("/api/remote/host-name")
+async def api_remote_host_name(request: Request, req: RemoteHostNameRequest) -> dict[str, Any]:
+    if not _is_req_local(request):
+        raise HTTPException(403, "安全限制：仅主电脑本机可修改本机展示名称")
+    try:
+        st = remote_access.set_host_name(req.host_name)
+        await hub.broadcast({"type": "remote_status_updated", "status": st})
+        return st
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
 
 
 @app.post("/api/remote/rotate")

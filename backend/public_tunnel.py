@@ -165,6 +165,9 @@ class PublicTunnelManager:
         self._download_speed_bps: float = 0.0
         self._download_stage: str = ""
         self._started_at: float = 0.0
+        self._want_running: bool = False
+        self._reconnect_attempt: int = 0
+        self._reconnect_thread: threading.Thread | None = None
         self._cancel_event = threading.Event()
         atexit.register(self.stop)
 
@@ -374,8 +377,9 @@ class PublicTunnelManager:
             "-T",
             "-o", "StrictHostKeyChecking=no",
             "-o", f"UserKnownHostsFile={null_hosts}",
-            "-o", "ServerAliveInterval=20",
-            "-o", "ServerAliveCountMax=3",
+            "-o", "TCPKeepAlive=yes",
+            "-o", "ServerAliveInterval=10",
+            "-o", "ServerAliveCountMax=6",
             "-o", "ConnectTimeout=10",
             "-o", "ExitOnForwardFailure=yes",
             "-o", "IdentitiesOnly=yes",
@@ -438,13 +442,22 @@ class PublicTunnelManager:
                 pass
             finally:
                 found_evt.set()
+                should_heal = False
                 with self._lock:
                     if self._proc is proc and self._state == "running":
-                        self._state = "error"
-                        self._public_url = ""
-                        self._error = "公网隧道连接已中断，请重新开启"
                         self._proc = None
+                        self._public_url = ""
+                        if self._want_running and not self._cancel_event.is_set():
+                            self._state = "starting"
+                            self._error = ""
+                            self._download_stage = "检测到公网链路波动，正在自动重连隧道…"
+                            should_heal = True
+                        else:
+                            self._state = "error"
+                            self._error = "公网隧道连接已中断，请重新开启"
                         self._emit_change()
+                if should_heal:
+                    self._schedule_auto_reconnect()
 
         th = threading.Thread(target=_reader, name=f"aether-{provider}-reader", daemon=True)
         th.start()
@@ -541,13 +554,22 @@ class PublicTunnelManager:
                     pass
                 finally:
                     evt.set()
+                    should_heal = False
                     with self._lock:
                         if self._proc is p and self._state == "running":
-                            self._state = "error"
-                            self._public_url = ""
-                            self._error = "Cloudflare 公网隧道连接已中断，请重新开启"
                             self._proc = None
+                            self._public_url = ""
+                            if self._want_running and not self._cancel_event.is_set():
+                                self._state = "starting"
+                                self._error = ""
+                                self._download_stage = "检测到 Cloudflare 隧道波动，正在自动重连…"
+                                should_heal = True
+                            else:
+                                self._state = "error"
+                                self._error = "Cloudflare 公网隧道连接已中断，请重新开启"
                             self._emit_change()
+                    if should_heal:
+                        self._schedule_auto_reconnect()
 
             th = threading.Thread(target=_reader, name="aether-cf-tunnel-reader", daemon=True)
             th.start()
@@ -573,6 +595,45 @@ class PublicTunnelManager:
 
         return None, "", last_tail
 
+    def _schedule_auto_reconnect(self) -> None:
+        """Self-healing background reconnect watchdog when free tunnel nodes recycle SSH/HTTP2 sockets."""
+        with self._lock:
+            if not self._want_running or self._cancel_event.is_set():
+                return
+            if self._reconnect_thread is not None and self._reconnect_thread.is_alive():
+                return
+            local_port = self._local_port
+            pref_prov = self._preferred_provider or "auto"
+
+            def _heal() -> None:
+                delays = (2.0, 4.0, 6.0, 10.0, 15.0)
+                for idx, wait_s in enumerate(delays, 1):
+                    if self._cancel_event.wait(wait_s):
+                        return
+                    with self._lock:
+                        if not self._want_running or self._cancel_event.is_set() or self.is_running:
+                            return
+                        self._reconnect_attempt = idx
+                        self._state = "starting"
+                        self._download_stage = f"公网隧道自动重连中（第 {idx}/{len(delays)} 次）…"
+                    self._emit_change()
+                    try:
+                        self.start(local_port, provider=pref_prov)
+                        return
+                    except Exception:
+                        continue
+                with self._lock:
+                    if self._want_running and not self._cancel_event.is_set() and not self.is_running:
+                        self._want_running = False
+                        self._state = "error"
+                        self._error = "公网隧道多次自动重连失败（免费节点可能波动），请手动重新开启或改用「🔗 组网 / 自定义」稳定直连"
+                        self._download_stage = ""
+                self._emit_change()
+
+            th = threading.Thread(target=_heal, name="aether-tunnel-heal", daemon=True)
+            self._reconnect_thread = th
+            th.start()
+
     def start(self, local_port: int, provider: str = "auto") -> dict[str, Any]:
         req_provider = (provider or "auto").strip().lower()
         if req_provider not in ("auto", "localhost_run", "cloudflare", "serveo"):
@@ -585,6 +646,8 @@ class PublicTunnelManager:
             self._proc = None
             self._public_url = ""
             self._cancel_event.clear()
+            self._want_running = True
+            self._reconnect_attempt = 0
             self._error = ""
             self._local_port = int(local_port)
             self._preferred_provider = req_provider
@@ -645,6 +708,7 @@ class PublicTunnelManager:
             raise
 
     def stop(self) -> dict[str, Any]:
+        self._want_running = False
         self._cancel_event.set()
         with self._lock:
             proc = self._proc
@@ -655,6 +719,7 @@ class PublicTunnelManager:
             self._error = ""
             self._download_stage = ""
             self._started_at = 0.0
+            self._reconnect_attempt = 0
         self._terminate_proc(proc)
         self._emit_change()
         return self.get_state()

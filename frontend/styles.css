@@ -118,6 +118,71 @@ body.light {
 }
 .mob-tool-ico { font-size: 20px; line-height: 1; }
 
+/* Multi-Host Simultaneous Switcher Pill (Sidebar Top — Desktop & Mobile) */
+.host-switcher-wrap {
+  padding: 2px 0 8px;
+  flex-shrink: 0;
+}
+.host-switcher-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+}
+.host-switcher-btn:hover { background: var(--bg-hover); border-color: var(--border-focus); }
+.host-switcher-btn:active { transform: scale(0.985); }
+.host-sw-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ok-dot);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok-dot) 22%, transparent);
+  flex-shrink: 0;
+}
+.host-sw-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.host-sw-name {
+  font-size: 12.6px;
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.host-sw-sub {
+  font-size: 10.8px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.host-sw-badge {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--agy-tint);
+  background: var(--agy-soft);
+  padding: 3px 8px;
+  border-radius: 99px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.host-card.current-host-card {
+  border-color: color-mix(in srgb, var(--agy-tint) 42%, transparent) !important;
+  background: color-mix(in srgb, var(--agy-soft) 55%, var(--bg-elevated)) !important;
+}
+
 /* Remote & Local Host File Explorer + Universal Online Document Previewer (v2.6.0) */
 .fs-roots-bar {
   display: flex;

@@ -397,6 +397,8 @@ class HostRegistryManager:
                         "online": True,
                         "latency_ms": ms,
                         "version": j.get("version", ""),
+                        "host_id": j.get("host_id", ""),
+                        "host_name": j.get("host_name", ""),
                         "needs_pair": not bool(j.get("authorized")),
                     }
                 if r.status_code == 403:

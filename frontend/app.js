@@ -7341,13 +7341,20 @@ async function openRemoteAccessModal(silentRefresh = false) {
 
   const fsScopeBlock = st.enabled && !isRemoteWebClient()
     ? `
-      <label class="remote-fs-scope-card" style="display:flex;align-items:flex-start;gap:9px;padding:10px 12px;margin-top:10px;border-radius:12px;border:1px solid var(--border-subtle);background:var(--bg-surface);cursor:pointer">
-        <input type="checkbox" id="chk-remote-full-fs" ${st.allow_full_fs ? "checked" : ""} style="margin-top:3px;accent-color:var(--agy-tint)" />
-        <div style="font-size:12.2px;line-height:1.5">
-          <strong>允许手机 / 其他设备浏览主电脑全部盘符与本地文件夹（只读预览 / 下载）</strong>
-          <div class="muted-text" style="font-size:11.5px">默认关闭（推荐）：远程设备仅可访问当前工作区及对话内提及的文件；开启后可随时跨设备调取主电脑任意文件夹内容（不开放远程删除）。</div>
+      <div class="auth-panel" style="margin-top:10px;gap:8px">
+        <div style="display:flex;align-items:center;gap:6px">
+          <span class="muted-text" style="font-size:12px;white-space:nowrap">本机名称</span>
+          <input id="remote-host-name-inp" class="auth-input" value="${escapeHtml(st.host_name || "")}" placeholder="如：家里台式机 / 实验室工作站" />
+          <button type="button" id="btn-save-host-name" class="mini-btn ghost">保存</button>
         </div>
-      </label>`
+        <label style="display:flex;align-items:flex-start;gap:9px;cursor:pointer">
+          <input type="checkbox" id="chk-remote-full-fs" ${st.allow_full_fs ? "checked" : ""} style="margin-top:3px;accent-color:var(--agy-tint)" />
+          <div style="font-size:12.2px;line-height:1.5">
+            <strong>允许手机 / 其他设备浏览主电脑全部盘符与本地文件夹（只读预览 / 下载）</strong>
+            <div class="muted-text" style="font-size:11.5px">默认关闭（推荐）：远程设备仅可访问当前工作区及对话内提及的文件；开启后可随时跨设备调取主电脑任意文件夹内容（不开放远程删除）。</div>
+          </div>
+        </label>
+      </div>`
     : "";
 
   openModal("远程与手机随身连入", `
@@ -7508,6 +7515,22 @@ async function openRemoteAccessModal(silentRefresh = false) {
     openRemoteAccessModal(true);
   });
   $("btn-remote-hosts")?.addEventListener("click", () => openMultiHostModal(true));
+  $("btn-save-host-name")?.addEventListener("click", async (e) => {
+    const inp = $("remote-host-name-inp");
+    const restore = setBtnLoading(e.currentTarget, "保存…");
+    try {
+      state.remoteStatus = await api("/api/remote/host-name", {
+        method: "POST",
+        body: JSON.stringify({ host_name: inp?.value || "" }),
+      });
+      renderHostSwitcherPill();
+      showToast("✅ 已更新本机展示名称（手机与多主机列表将自动同步）");
+    } catch (err) {
+      showToast(`修改失败：${err.message || err}`, 3600);
+    } finally {
+      restore();
+    }
+  });
   $("chk-remote-full-fs")?.addEventListener("change", async (e) => {
     const allowed = Boolean(e.target.checked);
     try {
@@ -7936,96 +7959,403 @@ async function openSkillsManagerModal() {
   });
 }
 
-async function openMultiHostModal(fromRemote = false) {
-  const res = await api("/api/hosts").catch(() => ({ hosts: [] }));
-  const hosts = res.hosts || [];
-  const listHtml = hosts.length
-    ? hosts.map((h) => `
-        <div class="host-card">
-          <div style="flex:1;min-width:0">
-            <div style="font-size:13px;font-weight:600">🖥️ ${escapeHtml(h.name)}</div>
-            <div class="muted-text" style="font-size:11.2px;word-break:break-all">${escapeHtml(h.url.split("?")[0])}${h.note ? ` · ${escapeHtml(h.note)}` : ""}</div>
-            <div class="muted-text" id="host-probe-${escapeHtml(h.id)}" style="font-size:11px;margin-top:2px"></div>
-          </div>
-          <div style="display:flex;gap:5px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end">
-            <button type="button" class="mini-btn ghost" data-probe-host="${escapeHtml(h.id)}" data-probe-url="${escapeHtml(h.url)}">测速</button>
-            <button type="button" class="mini-btn ghost" data-copy-host="${escapeHtml(h.url)}">复制</button>
-            <button type="button" class="mini-btn" data-open-host="${escapeHtml(h.url)}">🚀 切换操控</button>
-            <button type="button" class="mini-btn ghost" data-del-host="${escapeHtml(h.id)}">删</button>
-          </div>
-        </div>`).join("")
-    : `<div class="muted-text" style="padding:12px;text-align:center">暂未保存远端主机。在下方填入目标电脑的配对链接并点「保存主机」后，这里就会出现该主机的 <strong>「🚀 切换操控」</strong> 按钮！</div>`;
+// ---------- v2.7.0: Unified Multi-Host Simultaneous Login & 1-Tap Switcher (Android / iOS / Desktop / Browser) ----------
 
-  openModal("多主机无缝切换通讯录", `
-    <div class="auth-panel" style="margin-bottom:10px;gap:5px;font-size:12px;line-height:1.6">
-      <div style="font-weight:600">💡 如何用另一台电脑操控目标主机？</div>
-      <div>• <strong>免装软件最简法</strong>：直接在另一台电脑的浏览器（Edge / Chrome / Safari）地址栏粘贴目标主机的配对链接按回车，即可直接操控；</div>
-      <div>• <strong>多台电脑常驻切换</strong>：在下方保存每台主机的名称和配对链接（支持局域网与 <code>https://*.trycloudflare.com</code> 公网链接），之后点上方卡片的 <strong>「🚀 切换操控」</strong> 一键打开！</div>
+function hasNativeMultiHost() {
+  return Boolean(
+    window.AetherNative
+    && typeof window.AetherNative.getSavedHostsJson === "function"
+    && typeof window.AetherNative.switchToHost === "function"
+  );
+}
+
+function _encodeHostsHash(hosts) {
+  try {
+    const slim = (hosts || []).slice(0, 16).map((h) => ({
+      id: h.id || "",
+      host_id: h.host_id || "",
+      name: h.name || "",
+      url: h.url || h.pair_url || "",
+      base_url: h.base_url || "",
+    }));
+    const bytes = new TextEncoder().encode(JSON.stringify(slim));
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  } catch {
+    return "";
+  }
+}
+
+function _decodeHostsHash(b64u) {
+  try {
+    let s = String(b64u || "").replace(/-/g, "+").replace(/_/g, "/");
+    while (s.length % 4) s += "=";
+    const bin = atob(s);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const parsed = JSON.parse(new TextDecoder().decode(bytes));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function _extractOrigin(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    return `${u.protocol}//${u.host}`;
+  } catch {
+    return String(rawUrl || "").split("?")[0].replace(/\/p\/[^/]+$/, "").replace(/\/+$/, "");
+  }
+}
+
+function loadClientBrowserHosts() {
+  try {
+    const arr = JSON.parse(localStorage.getItem("aether_client_hosts") || "[]");
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveClientBrowserHosts(arr) {
+  try {
+    localStorage.setItem("aether_client_hosts", JSON.stringify((arr || []).slice(0, 24)));
+  } catch {}
+}
+
+function upsertClientBrowserHost(entry) {
+  if (!entry || (!entry.url && !entry.base_url)) return;
+  const cleanUrl = String(entry.url || entry.base_url).trim();
+  const base = String(entry.base_url || _extractOrigin(cleanUrl)).replace(/\/+$/, "");
+  if (!base) return;
+  const list = loadClientBrowserHosts();
+  const hid = String(entry.host_id || "").trim();
+  let idx = list.findIndex((x) => (hid && x.host_id === hid) || (x.base_url || "").toLowerCase() === base.toLowerCase());
+  if (idx >= 0) {
+    const cur = list[idx];
+    if (hid) cur.host_id = hid;
+    if (entry.name && (!cur.name || entry.forceName)) cur.name = entry.name;
+    cur.url = cleanUrl;
+    cur.base_url = base;
+    cur.updated_at = Date.now();
+  } else {
+    list.push({
+      id: entry.id || ("h_" + Math.random().toString(36).slice(2, 10)),
+      host_id: hid,
+      name: entry.name || base.replace(/^https?:\/\//, ""),
+      url: cleanUrl,
+      base_url: base,
+      updated_at: Date.now(),
+    });
+  }
+  saveClientBrowserHosts(list);
+}
+
+function absorbIncomingHostsHash() {
+  try {
+    const m = String(location.hash || "").match(/aether_hosts=([A-Za-z0-9_-]+)/);
+    if (!m) return;
+    const incoming = _decodeHostsHash(m[1]);
+    for (const h of incoming) {
+      if (h && (h.url || h.base_url)) upsertClientBrowserHost(h);
+    }
+    history.replaceState(null, "", location.pathname + location.search);
+  } catch {}
+}
+
+function syncCurrentRemoteHostIntoDirectory() {
+  if (!isRemoteWebClient() || hasNativeMultiHost()) return;
+  const st = state.remoteStatus || {};
+  const pairUrl = getMobilePairUrl();
+  if (!pairUrl || /127\.0\.0\.1|localhost/i.test(pairUrl)) return;
+  upsertClientBrowserHost({
+    host_id: st.host_id || "",
+    name: st.host_name || location.host,
+    url: pairUrl,
+    base_url: location.origin,
+  });
+}
+
+function renderHostSwitcherPill() {
+  const nameEl = $("host-sw-name");
+  const subEl = $("host-sw-sub");
+  const badgeEl = $("host-sw-badge");
+  if (!nameEl || !subEl || !badgeEl) return;
+  const st = state.remoteStatus || {};
+  const hName = st.host_name || (isRemoteWebClient() ? location.host : "本机工作台");
+
+  if (hasNativeMultiHost()) {
+    let cnt = 1;
+    try {
+      const list = JSON.parse(window.AetherNative.getSavedHostsJson() || "[]");
+      cnt = Math.max(1, list.length);
+    } catch {}
+    nameEl.textContent = `🌐 ${hName}`;
+    subEl.textContent = cnt > 1 ? `已同时保持 ${cnt} 台主电脑 · 点击切换` : "点击扫码添加更多主电脑";
+    badgeEl.textContent = `${cnt} 台 ▾`;
+  } else if (isRemoteWebClient()) {
+    syncCurrentRemoteHostIntoDirectory();
+    const list = loadClientBrowserHosts();
+    const cnt = Math.max(1, list.length);
+    nameEl.textContent = `🌐 ${hName}`;
+    subEl.textContent = cnt > 1 ? `多主机同时登录 (${cnt} 台) · 点此切换` : "点击添加更多主电脑随时切换";
+    badgeEl.textContent = `${cnt} 台 ▾`;
+  } else {
+    nameEl.textContent = `💻 ${hName}`;
+    const cnt = (state.savedHostsCount || 0) + 1;
+    subEl.textContent = cnt > 1 ? `本机 + ${cnt - 1} 台远端主机 · 点此切换` : "本机主工作台 · 可添加多台远端电脑";
+    badgeEl.textContent = cnt > 1 ? `${cnt} 台 ▾` : "多主机 ▾";
+  }
+}
+
+async function openMultiHostModal(fromRemote = false) {
+  const isNative = hasNativeMultiHost();
+  const isRemote = isRemoteWebClient();
+  const st = state.remoteStatus || {};
+  const curHostId = st.host_id || "";
+  const curOrigin = location.origin;
+
+  let hosts = [];
+  let activeNativeId = "";
+  if (isNative) {
+    try {
+      hosts = JSON.parse(window.AetherNative.getSavedHostsJson() || "[]").map((h) => ({
+        id: h.id,
+        host_id: h.host_id || "",
+        name: h.name || "星屿主电脑",
+        url: h.pair_url || h.base_url || "",
+        base_url: h.base_url || "",
+        disconnected: Boolean(h.disconnected),
+      }));
+      activeNativeId = window.AetherNative.getActiveHostId?.() || "";
+    } catch { hosts = []; }
+  } else if (isRemote) {
+    syncCurrentRemoteHostIntoDirectory();
+    hosts = loadClientBrowserHosts();
+  } else {
+    const res = await api("/api/hosts").catch(() => ({ hosts: [] }));
+    hosts = (res.hosts || []).map((h) => ({
+      id: h.id,
+      host_id: h.host_id || "",
+      name: h.name,
+      url: h.url,
+      base_url: _extractOrigin(h.url),
+      note: h.note || "",
+    }));
+    state.savedHostsCount = hosts.length;
+    renderHostSwitcherPill();
+  }
+
+  const localSelfCard = !isRemote
+    ? `
+      <div class="host-card current-host-card">
+        <div style="flex:1;min-width:0">
+          <div style="font-size:13.5px;font-weight:650">💻 ${escapeHtml(st.host_name || "本机工作台")} <span class="dot-pill ok" style="margin-left:4px">当前本机</span></div>
+          <div class="muted-text" style="font-size:11.2px">本机直连工作台${st.enabled ? ` · 远程接入已开 (${escapeHtml(st.base_url || "")})` : " · 远程接入未开启"}</div>
+        </div>
+        <button type="button" id="btn-mh-edit-self" class="mini-btn ghost">远程设置</button>
+      </div>`
+    : "";
+
+  const listHtml = hosts.length
+    ? hosts.map((h) => {
+        const isCurrent = isNative
+          ? (h.id === activeNativeId)
+          : (isRemote && ((curHostId && h.host_id === curHostId) || (h.base_url || "").toLowerCase() === curOrigin.toLowerCase()));
+        const cleanAddr = (h.base_url || _extractOrigin(h.url || "")).replace(/^https?:\/\//, "");
+        return `
+          <div class="host-card ${isCurrent ? "current-host-card" : ""}">
+            <div style="flex:1;min-width:0">
+              <div style="font-size:13.5px;font-weight:650">🖥️ ${escapeHtml(h.name)}${isCurrent ? ` <span class="dot-pill ok" style="margin-left:4px">当前使用</span>` : ""}</div>
+              <div class="muted-text" style="font-size:11.2px;word-break:break-all">${escapeHtml(cleanAddr)}${h.note ? ` · ${escapeHtml(h.note)}` : ""}</div>
+              <div class="muted-text" id="host-probe-${escapeHtml(h.id)}" style="font-size:11px;margin-top:2px">${isCurrent ? "🟢 已连接并保持登录" : "检测在线状态中…"}</div>
+            </div>
+            <div style="display:flex;gap:5px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end">
+              ${isCurrent ? "" : `<button type="button" class="mini-btn" data-switch-host="${escapeHtml(h.id)}" data-switch-url="${escapeHtml(h.url)}">🚀 切换进入</button>`}
+              ${!isNative && !isCurrent ? `<button type="button" class="mini-btn ghost" data-newtab-host="${escapeHtml(h.url)}" title="在新窗口并排同时操控">↗ 并排开</button>` : ""}
+              <button type="button" class="mini-btn ghost" data-rename-host="${escapeHtml(h.id)}" data-rename-cur="${escapeHtml(h.name)}">改名</button>
+              <button type="button" class="mini-btn ghost" data-copy-host="${escapeHtml(h.url)}">复制</button>
+              <button type="button" class="mini-btn ghost" data-del-host="${escapeHtml(h.id)}" style="color:var(--err-dot)">删</button>
+            </div>
+          </div>`;
+      }).join("")
+    : `<div class="muted-text" style="padding:14px;text-align:center">暂未添加其他主电脑。${isNative ? "点上方「📷 扫码添加新主电脑」或在下方粘贴配对链接，即可在同一台手机上同时管理多台电脑！" : "在下方粘贴目标电脑的配对链接并保存，即可同时保持多台主电脑登录、一键随时切换！"}</div>`;
+
+  const topScanBtn = isNative
+    ? `<button type="button" id="btn-mh-scan-qr" class="mini-btn" style="width:100%;height:40px;margin-bottom:10px">📷 扫码添加 / 登录新主电脑（不影响已登录电脑）</button>`
+    : "";
+
+  openModal("多主电脑同时登录与切换中心", `
+    ${topScanBtn}
+    <div class="auth-panel" style="margin-bottom:10px;gap:4px;font-size:12px;line-height:1.55">
+      <div style="font-weight:600">✨ 一台设备同时管理多台主电脑（独立 30 天免密会话，互不踢下线）</div>
+      <div class="muted-text">每台主电脑各自保持独立登录态；切换至其他主电脑时无需重新验证，随时一点即回。</div>
     </div>
-    <div class="host-list">${listHtml}</div>
+    <div class="host-list">${localSelfCard}${listHtml}</div>
     <div class="auth-panel" style="margin-top:10px;display:flex;flex-direction:column;gap:7px">
-      <strong>+ 添加新主机</strong>
+      <strong>+ 添加新主电脑</strong>
       <input id="host-name" class="auth-input" placeholder="主机名称（如：家里台式机 / 办公室主力机 / 云主机）" />
-      <input id="host-url" class="auth-input" placeholder="粘贴配对链接（如 https://xxx.serveousercontent.com/p/... 或 http://100.x.y.z:18766/p/...）" />
-      <div style="display:flex;justify-content:flex-end">
-        <button type="button" id="btn-host-add" class="mini-btn">保存主机</button>
+      <input id="host-url" class="auth-input" placeholder="粘贴配对链接（如 http://192.168.x.x:18766/p/... 或 https://.../p/...）" />
+      <div style="display:flex;justify-content:flex-end;gap:6px">
+        <button type="button" id="btn-host-add" class="mini-btn">保存并加入列表</button>
       </div>
     </div>
     ${fromRemote ? `<div class="modal-footer" style="justify-content:flex-start"><button type="button" id="btn-host-back-remote" class="mini-btn ghost">← 返回远程与手机连入</button></div>` : ""}
   `);
+
   $("btn-host-back-remote")?.addEventListener("click", () => openRemoteAccessModal(true));
+  $("btn-mh-edit-self")?.addEventListener("click", () => openRemoteAccessModal(false));
+  $("btn-mh-scan-qr")?.addEventListener("click", () => {
+    closeModal();
+    try { window.AetherNative?.openQrScanner?.(); } catch {}
+  });
+
+  // Auto-probe non-current hosts in background for instant online/offline & latency badges
+  hosts.forEach((h) => {
+    const slot = $(`host-probe-${h.id}`);
+    if (!slot || slot.textContent.includes("已连接")) return;
+    if (!isRemote) {
+      api("/api/hosts/probe", { method: "POST", body: JSON.stringify({ url: h.url }) })
+        .then((p) => {
+          if (!$(`host-probe-${h.id}`)) return;
+          slot.textContent = p.online
+            ? `🟢 在线 · ${p.latency_ms}ms${p.host_name ? ` · ${p.host_name}` : ""}`
+            : `⚪ 未开启远程 / 离线`;
+        })
+        .catch(() => { if ($(`host-probe-${h.id}`)) slot.textContent = "⚪ 离线"; });
+    } else {
+      const origin = _extractOrigin(h.url || h.base_url);
+      const t0 = performance.now();
+      fetch(`${origin}/api/remote/ping?t=${Date.now()}`, { mode: "cors", cache: "no-store" })
+        .then((r) => r.ok ? r.json() : null)
+        .then((j) => {
+          if (!$(`host-probe-${h.id}`)) return;
+          const ms = Math.round(performance.now() - t0);
+          slot.textContent = j && j.ok && j.enabled !== false ? `🟢 在线 · ${ms}ms` : "⚪ 未开启远程 / 离线";
+        })
+        .catch(() => { if ($(`host-probe-${h.id}`)) slot.textContent = "⚪ 未开启远程或跨网不可达"; });
+    }
+  });
+
+  const buildSyncedTargetUrl = (rawUrl) => {
+    const allToCarry = [...hosts];
+    if (!isRemote && st.enabled && st.pair_url) {
+      allToCarry.unshift({
+        id: "self_" + (st.host_id || "local"),
+        host_id: st.host_id || "",
+        name: st.host_name || "主电脑",
+        url: (st.public_tunnel?.running && st.public_tunnel?.pair_url) ? st.public_tunnel.pair_url : st.pair_url,
+        base_url: (st.public_tunnel?.running && st.public_tunnel?.public_url) ? st.public_tunnel.public_url : (st.base_url || ""),
+      });
+    }
+    const enc = _encodeHostsHash(allToCarry);
+    const clean = String(rawUrl || "").split("#")[0];
+    return enc ? `${clean}#aether_hosts=${enc}` : clean;
+  };
+
   document.querySelectorAll("[data-copy-host]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       await copyTextToClipboard(btn.dataset.copyHost || "");
       showToast("已复制主机配对链接");
     });
   });
-  document.querySelectorAll("[data-probe-host]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const hid = btn.dataset.probeHost;
-      const url = btn.dataset.probeUrl;
-      const restore = setBtnLoading(btn, "测速…");
-      try {
-        const p = await api("/api/hosts/probe", { method: "POST", body: JSON.stringify({ url }) });
-        const slot = $(`host-probe-${hid}`);
-        if (slot) {
-          slot.textContent = p.online
-            ? `🟢 在线 · ${p.latency_ms}ms${p.os ? ` · ${p.os} v${p.version || ""}` : ""}`
-            : `🔴 不可达（${p.error || "离线"}）`;
-        }
-      } finally {
-        restore();
+
+  document.querySelectorAll("[data-switch-host]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const hid = btn.dataset.switchHost;
+      const rawUrl = btn.dataset.switchUrl;
+      closeModal();
+      if (isNative) {
+        window.AetherNative.switchToHost(hid);
+      } else if (isRemote) {
+        location.href = buildSyncedTargetUrl(rawUrl);
+      } else if (window.pywebview?.api?.open_browser_window) {
+        window.pywebview.api.open_browser_window(buildSyncedTargetUrl(rawUrl));
+      } else {
+        window.open(buildSyncedTargetUrl(rawUrl), "_blank");
       }
     });
   });
-  document.querySelectorAll("[data-open-host]").forEach((btn) => {
+
+  document.querySelectorAll("[data-newtab-host]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const u = btn.dataset.openHost;
-      if (isNativeMobileApp() && window.AetherNative?.connectUrl) {
-        window.AetherNative.connectUrl(u);
-      } else if (window.pywebview?.api?.open_browser_window) {
-        window.pywebview.api.open_browser_window(u);
+      const target = buildSyncedTargetUrl(btn.dataset.newtabHost);
+      if (window.pywebview?.api?.open_browser_window) {
+        window.pywebview.api.open_browser_window(target);
       } else {
-        window.open(u, "_blank");
+        window.open(target, "_blank");
       }
       closeModal();
     });
   });
+
+  document.querySelectorAll("[data-rename-host]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const hid = btn.dataset.renameHost;
+      const curName = btn.dataset.renameCur || "";
+      openModal("修改主电脑名称", `
+        <input id="mh-rename-inp" class="field-input" value="${escapeHtml(curName)}" placeholder="输入新名称…" />
+        <div class="modal-footer">
+          <button type="button" id="mh-rename-cancel" class="mini-btn ghost">取消</button>
+          <button type="button" id="mh-rename-ok" class="mini-btn">保存</button>
+        </div>
+      `);
+      $("mh-rename-cancel").onclick = () => openMultiHostModal(fromRemote);
+      $("mh-rename-ok").onclick = async () => {
+        const nv = ($("mh-rename-inp")?.value || "").trim();
+        if (!nv) return;
+        if (isNative) {
+          window.AetherNative.renameHost(hid, nv);
+        } else if (isRemote) {
+          const list = loadClientBrowserHosts();
+          const it = list.find((x) => x.id === hid);
+          if (it) { it.name = nv; saveClientBrowserHosts(list); }
+        } else {
+          const it = hosts.find((x) => x.id === hid);
+          if (it) await api("/api/hosts", { method: "POST", body: JSON.stringify({ id: hid, name: nv, url: it.url }) });
+        }
+        renderHostSwitcherPill();
+        openMultiHostModal(fromRemote);
+      };
+    });
+  });
+
   document.querySelectorAll("[data-del-host]").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      await api(`/api/hosts/${encodeURIComponent(btn.dataset.delHost)}`, { method: "DELETE" });
+      const hid = btn.dataset.delHost;
+      if (isNative) {
+        window.AetherNative.deleteHost(hid);
+      } else if (isRemote) {
+        saveClientBrowserHosts(loadClientBrowserHosts().filter((x) => x.id !== hid));
+      } else {
+        await api(`/api/hosts/${encodeURIComponent(hid)}`, { method: "DELETE" });
+      }
+      renderHostSwitcherPill();
       openMultiHostModal(fromRemote);
     });
   });
+
   $("btn-host-add")?.addEventListener("click", async () => {
     const btn = $("btn-host-add");
+    const nameVal = ($("host-name")?.value || "").trim();
+    const urlVal = ($("host-url")?.value || "").trim();
+    if (!urlVal) { showToast("请先粘贴目标主电脑的配对链接"); return; }
     const restore = setBtnLoading(btn, "保存中…");
     try {
-      await api("/api/hosts", {
-        method: "POST",
-        body: JSON.stringify({ name: $("host-name").value, url: $("host-url").value }),
-      });
-      showToast("✅ 主机已加入通讯录");
+      if (isNative) {
+        window.AetherNative.saveOrUpdateHost(nameVal, urlVal);
+      } else if (isRemote) {
+        upsertClientBrowserHost({ name: nameVal || _extractOrigin(urlVal).replace(/^https?:\/\//, ""), url: urlVal, forceName: Boolean(nameVal) });
+      } else {
+        await api("/api/hosts", {
+          method: "POST",
+          body: JSON.stringify({ name: nameVal || _extractOrigin(urlVal).replace(/^https?:\/\//, ""), url: urlVal }),
+        });
+      }
+      renderHostSwitcherPill();
+      showToast("✅ 主电脑已加入多主机列表（可随时切换）");
       openMultiHostModal(fromRemote);
     } catch (err) {
       showToast(err.message || "保存失败");
@@ -8175,13 +8505,13 @@ function wireEvents() {
     const curLight = document.body.classList.contains("light");
     applyTheme(curLight ? "dark" : "light", { manual: true });
   });
+  $("btn-host-switcher")?.addEventListener("click", () => {
+    if (isMobileViewport()) closeMobileDrawer();
+    openMultiHostModal(false);
+  });
   $("btn-mob-host-bar")?.addEventListener("click", () => {
     closeMobileDrawer();
-    if (isNativeMobileApp()) {
-      try { window.AetherNative?.openQrScanner?.() || window.AetherNative?.openHostSetup?.(); } catch {}
-    } else {
-      openMultiHostModal();
-    }
+    openMultiHostModal(false);
   });
   $("btn-mob-more-bar")?.addEventListener("click", () => { closeMobileDrawer(); openMobileMoreSheet(); });
   $("btn-mob-new-chat")?.addEventListener("click", () => openCreateRoomModal("group"));
@@ -8677,6 +9007,7 @@ async function init() {
       }
     }, 15000);
   }
+  absorbIncomingHostsHash();
   wireEvents();
   setupMobileSwipeGestures();
   setupSelectionToolbar();
@@ -8707,6 +9038,7 @@ async function init() {
       state.remoteStatus = boot.remote_status;
       renderRemoteButton();
       renderMobileAppBanner();
+      renderHostSwitcherPill();
     }
     if (boot.inbox) {
       state.inbox = boot.inbox;
@@ -8745,7 +9077,10 @@ async function init() {
     setTimeout(() => {
       const bg = [];
       if (!boot.engines || boot.engines.antigravity?.starting) bg.push(loadEngines());
-      if (!isRemoteWebClient()) bg.push(loadUpdateState());
+      if (!isRemoteWebClient()) {
+        bg.push(loadUpdateState());
+        bg.push(api("/api/hosts").then((r) => { state.savedHostsCount = (r?.hosts || []).length; renderHostSwitcherPill(); }).catch(() => {}));
+      }
       const rightOpen = !$("app")?.classList.contains("right-collapsed") && !isMobileViewport();
       if (rightOpen && state.activeRoomId) {
         bg.push(refreshRoomWorktrees().then(() => refreshGitDiff()));
