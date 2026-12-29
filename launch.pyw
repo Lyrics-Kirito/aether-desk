@@ -874,6 +874,44 @@ def _is_webview_window_alive(win: Any) -> bool:
         return False
 
 
+def _disable_webview2_autofill(win: Any) -> None:
+    """Disable Microsoft Edge WebView2's intrusive '保存的信息' general/password autofill popups."""
+    if not IS_WIN or win is None:
+        return
+    try:
+        native = getattr(win, "native", None)
+        if native is None:
+            return
+        candidates = []
+        browser = getattr(native, "browser", None)
+        if browser is not None:
+            candidates.append(getattr(browser, "webview", None))
+        ctrl_col = getattr(native, "Controls", None)
+        if ctrl_col is not None:
+            try:
+                for c in ctrl_col:
+                    candidates.append(c)
+            except Exception:
+                pass
+        for wv in candidates:
+            if wv is None:
+                continue
+            core = getattr(wv, "CoreWebView2", None)
+            settings = getattr(core, "Settings", None) if core is not None else None
+            if settings is not None:
+                try:
+                    settings.IsGeneralAutofillEnabled = False
+                except Exception:
+                    pass
+                try:
+                    settings.IsPasswordAutosaveEnabled = False
+                except Exception:
+                    pass
+                return
+    except Exception:
+        pass
+
+
 def _focus_webview_window(win: Any) -> None:
     if not win:
         return
@@ -1135,6 +1173,7 @@ class DesktopBridge:
 
             try:
                 w.events.closed += _on_closed
+                w.events.loaded += lambda ref=w: _disable_webview2_autofill(ref)
             except Exception:
                 pass
             return True
@@ -1200,6 +1239,7 @@ class DesktopBridge:
 
             try:
                 w.events.closed += _on_closed
+                w.events.loaded += lambda ref=w: _disable_webview2_autofill(ref)
             except Exception:
                 pass
             return True
@@ -1607,6 +1647,7 @@ def main() -> None:
 
     def _on_webview_ready() -> None:
         win.events.loaded.wait(10)
+        _disable_webview2_autofill(win)
         backend_ready.wait(timeout=15.0)
         upd = backend_state.get("updater")
         if upd is not None:
@@ -1619,6 +1660,7 @@ def main() -> None:
 
     win.events.before_show += _on_before_show
     win.events.shown += _on_shown
+    win.events.loaded += lambda: _disable_webview2_autofill(win)
     win.events.closing += _on_closing
     win.events.closed += _on_closed
     win.events.moved += lambda *_: _schedule_save_window_state()

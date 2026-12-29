@@ -48,14 +48,51 @@ _GH_MIRRORS = (
 _TRYCF_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.I)
 _LHR_RE = re.compile(r"https://[a-z0-9.-]+\.lhr\.life", re.I)
 _SERVEO_RE = re.compile(r"https://[a-z0-9.-]+\.(?:serveo\.net|serveousercontent\.com)", re.I)
+_NGROK_RE = re.compile(r"https://[a-z0-9.-]+\.(?:ngrok-free\.app|ngrok-free\.dev|ngrok\.app|ngrok\.io)", re.I)
 
 PROVIDER_LABELS = {
-    "auto": "智能自动多线路（优先 Serveo 高速直连）",
-    "serveo": "Serveo（免下载 · 国内 4G/5G 极速直连）",
-    "cloudflare": "Cloudflare Quick Tunnel",
+    "auto": "智能自动（优先 24h 固定线路 / localhost.run 稳定直连）",
+    "localhost_run": "localhost.run（免注册 · 无 10 分钟限制 · 无拦截页）",
+    "ngrok": "ngrok 免费永久静态域名（186ms 直连 · 24h 不断线）",
+    "serveo": "Serveo（匿名限 10 分钟 · 绑免费公钥后 24h 固定）",
     "cloudflare_token": "Cloudflare 永久固定隧道（24h 零掉线）",
-    "localhost_run": "localhost.run（备用）",
+    "cloudflare": "Cloudflare Quick Tunnel",
 }
+
+
+def _ngrok_download_url() -> tuple[str, bool]:
+    """Return `(url, is_zip)` for official ngrok v3 standalone binary."""
+    os_name = get_os_name()
+    arch = get_arch_name()
+    if os_name == "windows":
+        return "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-amd64.zip", True
+    if os_name == "macos":
+        a = "arm64" if arch == "arm64" else "amd64"
+        return f"https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-darwin-{a}.zip", True
+    a = "arm64" if arch == "arm64" else "amd64"
+    return f"https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-{a}.tgz", False
+
+
+def get_ngrok_install_path() -> Path:
+    tools_dir = get_data_dir() / "tools"
+    return tools_dir / ("ngrok.exe" if is_windows() else "ngrok")
+
+
+def find_ngrok_binary() -> Path | None:
+    local = get_ngrok_install_path()
+    if local.is_file() and local.stat().st_size > 1_000_000:
+        return local
+    found = shutil.which("ngrok")
+    if found and Path(found).is_file():
+        return Path(found)
+    if is_windows():
+        winget_dir = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Packages"
+        if winget_dir.is_dir():
+            for p in winget_dir.glob("Ngrok.Ngrok*"):
+                cand = p / "ngrok.exe"
+                if cand.is_file():
+                    return cand
+    return None
 
 
 def _cloudflared_asset_name() -> tuple[str, bool]:
@@ -199,6 +236,8 @@ class PublicTunnelManager:
         self._serveo_subdomain: str = ""
         self._cf_tunnel_token: str = ""
         self._cf_fixed_url: str = ""
+        self._ngrok_authtoken: str = ""
+        self._ngrok_domain: str = ""
         self._want_running: bool = False
         self._reconnect_attempt: int = 0
         self._reconnect_thread: threading.Thread | None = None
@@ -219,6 +258,8 @@ class PublicTunnelManager:
         serveo_subdomain: str | None = None,
         cf_tunnel_token: str | None = None,
         cf_fixed_url: str | None = None,
+        ngrok_authtoken: str | None = None,
+        ngrok_domain: str | None = None,
     ) -> None:
         with self._lock:
             if serveo_subdomain is not None:
@@ -231,6 +272,12 @@ class PublicTunnelManager:
                 if u and not re.match(r"^https?://", u, re.I):
                     u = "https://" + u
                 self._cf_fixed_url = u
+            if ngrok_authtoken is not None:
+                self._ngrok_authtoken = ngrok_authtoken.strip()
+            if ngrok_domain is not None:
+                d = ngrok_domain.strip().lower()
+                d = re.sub(r"^https?://", "", d).split("/", 1)[0].strip()
+                self._ngrok_domain = d
 
     def _emit_change(self) -> None:
         cb = self._on_change
@@ -283,6 +330,17 @@ class PublicTunnelManager:
                 "ssh_public_key": get_tunnel_ssh_public_key() if ssh_path is not None else "",
                 "cf_tunnel_configured": bool(self._cf_tunnel_token and self._cf_fixed_url),
                 "cf_fixed_url": self._cf_fixed_url,
+                "ngrok_configured": bool(self._ngrok_authtoken),
+                "ngrok_domain": self._ngrok_domain,
+                "ngrok_installed": find_ngrok_binary() is not None,
+                "is_fixed_24h": bool(
+                    self.is_running
+                    and (
+                        self._provider == "cloudflare_token"
+                        or (self._provider == "ngrok" and bool(self._ngrok_domain))
+                        or (self._provider == "serveo" and bool(self._serveo_subdomain))
+                    )
+                ),
                 "download": {
                     "downloaded": self._download_downloaded,
                     "total": self._download_total,
@@ -777,64 +835,277 @@ class PublicTunnelManager:
             last_tail = tail_lines
         return None, "", last_tail
 
-    def _start_health_monitor(self, proc: subprocess.Popen[str], public_url: str) -> None:
-        """45-second HTTP end-to-end keepalive + zombie-tunnel detector.
-        1. Prevents free reverse-proxy nodes (Serveo / localhost.run) from evicting idle routes after 10-15 min.
-        2. Immediately detects zombie tunnels (SSH process alive while HTTP subdomain was silently dropped)
-           and triggers self-healing auto-reconnect!"""
-        self._health_stop.set()
-        stop_evt = threading.Event()
-        self._health_stop = stop_evt
-        probe_url = f"{public_url.rstrip('/')}/api/remote/ping?serveo-skip-browser-warning=true"
+    def _ensure_ngrok_binary(self) -> Path:
+        import zipfile
+
+        existing = find_ngrok_binary()
+        if existing is not None:
+            return existing
+        url, is_zip = _ngrok_download_url()
+        target = get_ngrok_install_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.with_suffix(".download.tmp")
+        sys_proxy = get_system_proxy_url()
+        last_err = "下载 ngrok 失败"
+        for px in ([None, sys_proxy] if sys_proxy else [None]):
+            if self._cancel_event.is_set():
+                raise RuntimeError("已取消开启公网穿透")
+            with self._lock:
+                self._state = "downloading"
+                self._download_downloaded = 0
+                self._download_total = 0
+                self._download_speed_bps = 0.0
+                self._download_stage = "正在下载 ngrok 稳定穿透组件…"
+            self._emit_change()
+            try:
+                tmp_path.unlink(missing_ok=True)
+                kw: dict[str, Any] = {
+                    "follow_redirects": True,
+                    "timeout": httpx.Timeout(connect=10.0, read=25.0, write=10.0, pool=10.0),
+                    "trust_env": False,
+                }
+                if px:
+                    kw["proxy"] = px
+                with httpx.Client(**kw) as cli:
+                    with cli.stream("GET", url) as resp:
+                        if resp.status_code != 200:
+                            last_err = f"HTTP {resp.status_code}"
+                            continue
+                        total = int(resp.headers.get("content-length") or 0)
+                        dl = 0
+                        t0 = time.monotonic()
+                        with tmp_path.open("wb") as fh:
+                            for chunk in resp.iter_bytes(chunk_size=131072):
+                                if self._cancel_event.is_set():
+                                    raise RuntimeError("已取消开启公网穿透")
+                                if not chunk:
+                                    continue
+                                fh.write(chunk)
+                                dl += len(chunk)
+                                with self._lock:
+                                    self._download_downloaded = dl
+                                    self._download_total = total
+                                    self._download_speed_bps = dl / max(0.05, time.monotonic() - t0)
+                if is_zip:
+                    with zipfile.ZipFile(tmp_path, "r") as zf:
+                        member = next((m for m in zf.namelist() if m.endswith("ngrok.exe") or m.endswith("/ngrok") or m == "ngrok"), None)
+                        if not member:
+                            raise RuntimeError("ngrok 压缩包内缺少可执行文件")
+                        with zf.open(member) as src, target.open("wb") as dst:
+                            shutil.copyfileobj(src, dst)
+                else:
+                    with tarfile.open(tmp_path, "r:gz") as tf:
+                        member = next((m for m in tf.getmembers() if m.name.endswith("ngrok")), None)
+                        if not member:
+                            raise RuntimeError("ngrok 压缩包内缺少可执行文件")
+                        src = tf.extractfile(member)
+                        assert src is not None
+                        with target.open("wb") as dst:
+                            shutil.copyfileobj(src, dst)
+                tmp_path.unlink(missing_ok=True)
+                if not is_windows():
+                    os.chmod(target, 0o755)
+                return target
+            except Exception as exc:
+                tmp_path.unlink(missing_ok=True)
+                last_err = str(exc)
+        raise RuntimeError(f"自动下载 ngrok 失败（{last_err}）")
+
+    def _spawn_ngrok(self, local_port: int) -> tuple[subprocess.Popen[str] | None, str, list[str]]:
+        """Run ngrok v3 HTTP tunnel with user's free authtoken & optional free permanent static domain (24h zero-drop!)."""
+        token = self._ngrok_authtoken.strip()
+        if not token:
+            raise RuntimeError("请先填写免费 ngrok Authtoken（ngrok 官网免费账号自带 1 个永久固定域名）")
+        bin_path = self._ensure_ngrok_binary()
+        domain = self._ngrok_domain.strip()
+        with self._lock:
+            self._state = "starting"
+            self._download_stage = "正在建立 ngrok 24h 稳定公网隧道（直连亚太节点）…"
+        self._emit_change()
+
+        cmd = [
+            str(bin_path),
+            "http",
+            f"127.0.0.1:{local_port}",
+            "--authtoken",
+            token,
+            "--log=stdout",
+            "--log-format=json",
+        ]
+        if domain:
+            cmd.extend(["--url", f"https://{domain}"])
+
+        env = os.environ.copy()
+        env["NO_PROXY"] = "127.0.0.1,localhost,::1"
+        env["no_proxy"] = "127.0.0.1,localhost,::1"
+        popen_kwargs: dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "stdin": subprocess.DEVNULL,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "bufsize": 1,
+            "env": env,
+        }
+        if is_windows():
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        found_url = ""
+        found_evt = threading.Event()
+        tail_lines: list[str] = []
+
+        def _reader() -> None:
+            nonlocal found_url
+            try:
+                assert proc.stdout is not None
+                for raw in proc.stdout:
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    tail_lines.append(line)
+                    if len(tail_lines) > 25:
+                        del tail_lines[0]
+                    if not found_url:
+                        try:
+                            obj = json.loads(line)
+                            u = str(obj.get("url") or "").strip()
+                            if u.startswith("https://"):
+                                found_url = u.rstrip("/")
+                                found_evt.set()
+                                continue
+                        except Exception:
+                            pass
+                        m = _NGROK_RE.search(line)
+                        if m:
+                            found_url = m.group(0).rstrip("/")
+                            found_evt.set()
+            except Exception:
+                pass
+            finally:
+                found_evt.set()
+                should_heal = False
+                with self._lock:
+                    if self._proc is proc and self._state == "running":
+                        self._proc = None
+                        self._public_url = ""
+                        if self._want_running and not self._cancel_event.is_set():
+                            self._state = "starting"
+                            self._error = ""
+                            self._download_stage = "检测到 ngrok 隧道波动，正在自动重连…"
+                            should_heal = True
+                        else:
+                            self._state = "error"
+                            self._error = "ngrok 公网隧道已断开，请重新开启"
+                        self._emit_change()
+                if should_heal:
+                    self._schedule_auto_reconnect()
+
+        th = threading.Thread(target=_reader, name="aether-ngrok-reader", daemon=True)
+        th.start()
+
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if self._cancel_event.is_set():
+                self._terminate_proc(proc)
+                raise RuntimeError("已取消开启公网穿透")
+            if found_url:
+                time.sleep(0.5)
+                if proc.poll() is None:
+                    self._reader_thread = th
+                    return proc, found_url, tail_lines
+                break
+            if proc.poll() is not None:
+                break
+            found_evt.wait(0.2)
+
+        self._terminate_proc(proc)
+        return None, "", tail_lines
+
+    def _wait_tunnel_externally_ready(self, proc: subprocess.Popen[str], public_url: str) -> None:
+        """Brief DNS/TLS readiness warm-up (up to 5s) before publishing the QR code so scanning
+        works instantaneously on the VERY FIRST try instead of saying 'unable to connect'!"""
+        probe_url = f"{public_url.rstrip('/')}/api/remote/ping"
         headers = {
             "Accept": "application/json",
             "serveo-skip-browser-warning": "true",
+            "ngrok-skip-browser-warning": "true",
             "Bypass-Tunnel-Reminder": "true",
-            "User-Agent": "AetherTunnelKeepalive/2.9",
+            "User-Agent": "AetherTunnelWarmup/2.10",
+        }
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if self._cancel_event.is_set() or proc.poll() is not None:
+                return
+            try:
+                with httpx.Client(timeout=2.5, follow_redirects=True, trust_env=False) as cli:
+                    r = cli.get(probe_url, headers=headers)
+                    if r.status_code in (200, 302, 401):
+                        return
+            except Exception:
+                pass
+            time.sleep(0.55)
+
+    def _start_health_monitor(self, proc: subprocess.Popen[str], public_url: str) -> None:
+        """Gentle 55-second HTTP keepalive warmer & strict confirmed-dead detector.
+        CRITICAL STABILITY GUARANTEE:
+        - Sends HEADER-ONLY skip flags (`follow_redirects=True`, NO `?serveo-skip-browser-warning=true` query!)
+        - NEVER false-positive kills a healthy tunnel on 302/401/transient local network timeouts!
+        - ONLY triggers auto-reconnect if the tunnel process exited OR 3 consecutive checks (~3 min)
+          return explicit dead-tunnel HTTP 404/502/503/504!"""
+        self._health_stop.set()
+        stop_evt = threading.Event()
+        self._health_stop = stop_evt
+        probe_url = f"{public_url.rstrip('/')}/api/remote/ping"
+        headers = {
+            "Accept": "application/json",
+            "serveo-skip-browser-warning": "true",
+            "ngrok-skip-browser-warning": "true",
+            "Bypass-Tunnel-Reminder": "true",
+            "User-Agent": "AetherTunnelKeepalive/2.10",
         }
 
         def _monitor() -> None:
-            fail_streak = 0
-            # Initial grace wait 45s so tunnel finishes DNS/TLS propagation
-            while not stop_evt.wait(45.0):
+            confirmed_dead_streak = 0
+            while not stop_evt.wait(55.0):
                 with self._lock:
                     if not self._want_running or self._proc is not proc or self._state != "running":
                         return
-                alive = False
-                sys_proxy = get_system_proxy_url()
-                for px in ([None, sys_proxy] if sys_proxy else [None]):
-                    kw: dict[str, Any] = {"timeout": 8.0, "follow_redirects": False, "trust_env": False}
-                    if px:
-                        kw["proxy"] = px
-                    try:
-                        with httpx.Client(**kw) as cli:
-                            r = cli.get(probe_url, headers=headers)
-                            if r.status_code == 200 and "json" in (r.headers.get("content-type") or "").lower():
-                                alive = True
-                                break
-                    except Exception:
-                        continue
-                if alive:
-                    fail_streak = 0
+                got_confirmed_dead = False
+                got_alive = False
+                try:
+                    with httpx.Client(timeout=8.0, follow_redirects=True, trust_env=False) as cli:
+                        r = cli.get(probe_url, headers=headers)
+                        if r.status_code in (200, 301, 302, 401):
+                            got_alive = True
+                        elif r.status_code in (404, 502, 503, 504):
+                            got_confirmed_dead = True
+                except Exception:
+                    # Transient local network blip -> NEVER kill a running tunnel!
+                    continue
+
+                if got_alive:
+                    confirmed_dead_streak = 0
                     with self._lock:
                         self._last_health_ok_at = time.time()
                     continue
-                fail_streak += 1
-                if fail_streak >= 2:
-                    # Confirmed zombie tunnel (e.g. Serveo dropped HTTP route while SSH lingered) -> heal!
-                    should_heal = False
-                    with self._lock:
-                        if self._proc is proc and self._want_running and not self._cancel_event.is_set():
-                            self._proc = None
-                            self._public_url = ""
-                            self._state = "starting"
-                            self._download_stage = "检测到公网通道静默失效，正在自动重建连接…"
-                            should_heal = True
-                            self._emit_change()
-                    self._terminate_proc(proc)
-                    if should_heal:
-                        self._schedule_auto_reconnect()
-                    return
+                if got_confirmed_dead:
+                    confirmed_dead_streak += 1
+                    if confirmed_dead_streak >= 3:
+                        should_heal = False
+                        with self._lock:
+                            if self._proc is proc and self._want_running and not self._cancel_event.is_set():
+                                self._proc = None
+                                self._public_url = ""
+                                self._state = "starting"
+                                self._download_stage = "检测到公网通道已彻底失效，正在重建连接…"
+                                should_heal = True
+                                self._emit_change()
+                        self._terminate_proc(proc)
+                        if should_heal:
+                            self._schedule_auto_reconnect()
+                        return
 
         th = threading.Thread(target=_monitor, name="aether-tunnel-health", daemon=True)
         self._health_thread = th
@@ -887,7 +1158,7 @@ class PublicTunnelManager:
 
     def start(self, local_port: int, provider: str = "auto", *, _auto_heal: bool = False) -> dict[str, Any]:
         req_provider = (provider or "auto").strip().lower()
-        if req_provider not in ("auto", "localhost_run", "cloudflare", "cloudflare_token", "serveo"):
+        if req_provider not in ("auto", "localhost_run", "cloudflare", "cloudflare_token", "ngrok", "serveo"):
             req_provider = "auto"
 
         with self._lock:
@@ -906,11 +1177,19 @@ class PublicTunnelManager:
             self._preferred_provider = req_provider
 
         if req_provider == "auto":
-            plan = (
-                ["cloudflare_token", "serveo", "cloudflare", "localhost_run"]
-                if (self._cf_tunnel_token and self._cf_fixed_url)
-                else ["serveo", "cloudflare", "localhost_run"]
-            )
+            # Prefer user's 24h fixed-URL lines first (Cloudflare Fixed -> ngrok -> registered Serveo);
+            # for zero-config users, use `localhost.run` FIRST (zero 10-min hard cap, zero warning page!),
+            # falling back to Serveo & Cloudflare!
+            plan: list[str] = []
+            if self._cf_tunnel_token and self._cf_fixed_url:
+                plan.append("cloudflare_token")
+            if self._ngrok_authtoken:
+                plan.append("ngrok")
+            if self._serveo_subdomain:
+                plan.append("serveo")
+            for fallback in ("localhost_run", "serveo", "cloudflare"):
+                if fallback not in plan:
+                    plan.append(fallback)
         else:
             plan = [req_provider]
 
@@ -929,6 +1208,8 @@ class PublicTunnelManager:
                         proc, url, tail = self._spawn_ssh_provider(cand, int(local_port))
                     elif cand == "cloudflare_token":
                         proc, url, tail = self._spawn_cloudflare_named(int(local_port))
+                    elif cand == "ngrok":
+                        proc, url, tail = self._spawn_ngrok(int(local_port))
                     else:
                         proc, url, tail = self._spawn_cloudflare(int(local_port))
                 except Exception as exc:
@@ -939,9 +1220,16 @@ class PublicTunnelManager:
 
                 if proc is not None and url and proc.poll() is None:
                     with self._lock:
-                        if self._cancel_event.is_set():
+                        self._download_stage = "隧道已建立，正在确认公网域名就绪（1~3 秒）…"
+                    self._emit_change()
+                    self._wait_tunnel_externally_ready(proc, url)
+                    with self._lock:
+                        if self._cancel_event.is_set() or proc.poll() is not None:
                             self._terminate_proc(proc)
-                            raise RuntimeError("已取消开启公网穿透")
+                            if self._cancel_event.is_set():
+                                raise RuntimeError("已取消开启公网穿透")
+                            errors.append(f"{cand}: 隧道进程意外退出")
+                            continue
                         self._proc = proc
                         self._provider = cand
                         self._public_url = url

@@ -927,6 +927,11 @@ function handleWsEvent(evt) {
     case "desktop_notify":
       triggerDesktopNotify(evt);
       break;
+    case "engines_status_snapshot":
+      if (evt.engines) {
+        applyEnginesPayload(evt.engines, null, { manual: state.enginesRefreshing });
+      }
+      break;
     case "engine_auth_updated":
       loadEngines(evt.force !== false);
       break;
@@ -1015,7 +1020,7 @@ function handleWsEvent(evt) {
         const focusId = document.activeElement?.id || "";
         if (
           state.remoteModalOpen
-          && !["remote-custom-url", "remote-host-name-inp", "remote-serveo-sub", "remote-cf-token", "remote-cf-url"].includes(focusId)
+          && !["remote-custom-url", "remote-host-name-inp", "remote-serveo-sub", "remote-cf-token", "remote-cf-url", "remote-ngrok-token", "remote-ngrok-domain"].includes(focusId)
         ) {
           openRemoteAccessModal(true);
         }
@@ -1172,6 +1177,16 @@ async function loadEngines(force = false, opts = {}) {
     applyEnginesPayload(data, vcfg || null, { manual });
   } catch (e) {
     console.error("loadEngines failed:", e);
+    // Graceful fallback: if ?refresh=true timed out on a slow engine over public tunnel,
+    // immediately pull the Host PC's live cached snapshot instead of scaring the user with failure!
+    if (force) {
+      try {
+        const cached = await api("/api/engines/status");
+        applyEnginesPayload(cached, null, { manual });
+        if (manual) showToast("已同步主电脑最新伙伴状态（部分超时引擎将在后台继续检测）", 3000);
+        return;
+      } catch {}
+    }
     if (manual) {
       state.enginesRefreshing = false;
       renderEngineCards();
@@ -3450,16 +3465,37 @@ async function uploadFileObj(file) {
 // ---------- In-App Custom Modals (ZERO 127.0.0.1 browser popups!) ----------
 
 function openModal(title, html) {
+  const bd = $("modal-backdrop");
+  const wasHidden = bd.classList.contains("hidden");
   $("modal-title").textContent = title;
   $("modal-body").innerHTML = html;
-  $("modal-backdrop").classList.remove("hidden");
+  // Globally suppress browser/WebView2 '保存的信息' autofill popups on all modal inputs!
+  $("modal-body").querySelectorAll("input").forEach((inp) => {
+    const t = (inp.type || "text").toLowerCase();
+    if (["text", "url", "search", "email", "tel", "password"].includes(t)) {
+      inp.setAttribute("autocomplete", "new-password");
+      inp.setAttribute("autocorrect", "off");
+      inp.setAttribute("autocapitalize", "off");
+      inp.setAttribute("spellcheck", "false");
+      inp.setAttribute("data-lpignore", "true");
+      inp.setAttribute("data-form-type", "other");
+    }
+  });
+  bd.classList.remove("hidden");
+  if (wasHidden) {
+    // Only animate card slide-in on fresh open (NEVER re-flash when refreshing an already-open modal!)
+    bd.classList.add("modal-entering");
+    setTimeout(() => bd.classList.remove("modal-entering"), 240);
+  }
 }
 
 function closeModal() {
   state.updateModalOpen = false;
   state.engineModalOpen = null;
   state.remoteModalOpen = false;
-  $("modal-backdrop").classList.add("hidden");
+  const bd = $("modal-backdrop");
+  bd.classList.remove("modal-entering");
+  bd.classList.add("hidden");
 }
 
 // ---------- In-App Online Updater (Antigravity / Codex Style) ----------
@@ -7719,15 +7755,27 @@ async function openRemoteAccessModal(silentRefresh = false) {
     return `${header}<div class="device-chip-list">${chips}</div>`;
   };
 
-  const serveoSubBlock = !isRemoteWebClient()
+  const fixed24hBlock = !isRemoteWebClient()
     ? `
       <details style="width:100%;margin-top:4px;border:1px solid var(--border-hairline);border-radius:10px;padding:8px 10px;background:var(--bg-surface)">
-        <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--text-primary)">⚡ 进阶 · 24 小时永不改址（Serveo 免费固定子域名）${tunnel.serveo_subdomain ? ` · 已设 ${escapeHtml(tunnel.serveo_subdomain)}.serveo.net` : ""}</summary>
+        <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--text-primary)">⚡ 24 小时固定网址不断线（免费二选一：ngrok 186ms 静态域名 / Serveo 固定子域名）${tunnel.ngrok_configured ? ` · 已配 ngrok` : (tunnel.serveo_subdomain ? ` · 已设 ${escapeHtml(tunnel.serveo_subdomain)}.serveo.net` : "")}</summary>
         <div class="muted-text" style="font-size:11.5px;line-height:1.55;margin-top:6px">
-          1. 点下方复制本机 SSH 公钥，前往免费注册页 <code>console.serveo.net</code> 粘贴一次；<br/>
-          2. 填好你的专属子域名前缀保存并重开公网穿透——之后即使 24 小时内自动重连，<strong>公网链接永远不变</strong>，手机彻底告别反复扫码！
+          <strong>推荐 1 · ngrok 免费永久静态域名（186ms 亚太直连 · 24h 不断线 · 网址永不变）</strong>：<br/>
+          在 <code>dashboard.ngrok.com</code> 免费注册账号，复制 Authtoken 与系统送的 1 个免费固定域名填入下方，点击保存即可 24 小时稳定运行（开启公网穿透后始终固定，绝不几分钟乱换）：
         </div>
-        <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">
+        <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px">
+          <input id="remote-ngrok-domain" class="auth-input" placeholder="ngrok 免费静态域名（如 xxx-xxx.ngrok-free.app，可选）" value="${escapeHtml(tunnel.ngrok_domain || "")}" />
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <input id="remote-ngrok-token" class="auth-input" type="password" style="flex:1;min-width:160px" placeholder="${tunnel.ngrok_configured ? "已保存 Authtoken（留空不变，或粘新 Token 覆盖）" : "粘贴 ngrok Authtoken"}" />
+            ${tunnel.ngrok_configured ? `<button type="button" id="btn-clear-ngrok" class="mini-btn ghost">清除</button>` : ""}
+            <button type="button" id="btn-save-ngrok" class="mini-btn">保存并开启 24h 隧道</button>
+          </div>
+        </div>
+        <div class="muted-text" style="font-size:11.5px;line-height:1.55;margin-top:10px;padding-top:8px;border-top:1px solid var(--border-hairline)">
+          <strong>推荐 2 · Serveo 免费固定子域名（免下载软件 · 绑免费公钥解除 10 分钟限制）</strong>：<br/>
+          点复制本机公钥到 <code>console.serveo.net</code> 粘一次，填好前缀保存即可 24 小时不断且重连网址不变：
+        </div>
+        <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">
           <input id="remote-serveo-sub" class="auth-input" style="flex:1;min-width:140px" placeholder="专属子域名前缀（如 myaether）" value="${escapeHtml(tunnel.serveo_subdomain || "")}" />
           <button type="button" id="btn-copy-ssh-pub" class="mini-btn ghost" ${tunnel.ssh_public_key ? "" : "disabled"}>📋 复制公钥</button>
           <button type="button" id="btn-save-serveo-sub" class="mini-btn">保存子域名</button>
@@ -7762,15 +7810,17 @@ async function openRemoteAccessModal(silentRefresh = false) {
             </div>
             <div class="remote-qr-svg">${tunnel.qr_svg || ""}</div>
             <div class="muted-text" style="text-align:center;line-height:1.55">
-              出门用手机 <strong>4G / 5G 流量或任意 Wi-Fi</strong> 优先在「星屿」App 内点 <strong>📷 扫码直连</strong>，已内置 <strong>45 秒 HTTP 保活心跳 + 僵尸隧道自愈 + 自动跟址推送</strong>。<br/>
-              <span style="font-size:11.5px;opacity:.88">💡 如需 <strong>24 小时永不断线且固定网址永不改变</strong>，可展开下方绑定免费 Serveo 固定子域名，或在「🔗 组网 / 自定义」接入免费 Tailscale / Cloudflare 永久固定隧道。</span>
+              出门用手机 <strong>4G / 5G 流量或任意 Wi-Fi</strong> 优先在「星屿」App 内点 <strong>📷 扫码直连</strong>（已在出码前完成域名预热，首次扫码即连！）。<br/>
+              ${tunnel.is_fixed_24h
+                ? `<span style="color:var(--ok-dot,#1d9a64);font-weight:600">✅ 当前为 24 小时永久固定网址模式，长时间运行不主动换址！</span>`
+                : `<span style="font-size:11.5px;opacity:.9">💡 如需 <strong>24 小时永不断线且网址始终固定不变</strong>，强烈推荐展开下方一键配置 <strong>ngrok 免费永久静态域名（186ms）</strong> 或 Serveo 固定子域名 / Cloudflare 固定隧道。</span>`}
             </div>
             <div class="remote-url-box">
               <input id="remote-pub-pair-url" class="auth-input" type="text" readonly value="${escapeHtml(tunnel.pair_url || "")}" />
               <button type="button" id="btn-remote-copy-pub" class="mini-btn">复制公网链接</button>
             </div>
             ${renderPairedDevicesBlock()}
-            ${serveoSubBlock}
+            ${fixed24hBlock}
           </div>`;
       } else if (tunnel.state === "downloading" || tunnel.state === "starting") {
         const dl = tunnel.download || {};
@@ -7804,16 +7854,17 @@ async function openRemoteAccessModal(silentRefresh = false) {
               <div style="display:flex;align-items:center;gap:6px">
                 <span class="muted-text" style="font-size:12px">穿透线路</span>
                 <select id="remote-tunnel-provider" class="ghost-select" style="font-size:12px">
-                  <option value="auto" ${selProv === "auto" ? "selected" : ""}>智能自动多线路（优先已配固定隧道 / Serveo）</option>
+                  <option value="auto" ${selProv === "auto" ? "selected" : ""}>智能自动（优先已配 24h 固定隧道 / localhost.run）</option>
+                  ${tunnel.ngrok_configured ? `<option value="ngrok" ${selProv === "ngrok" ? "selected" : ""}>ngrok 24h 免费永久静态域名（186ms 推荐）</option>` : ""}
                   ${tunnel.cf_tunnel_configured ? `<option value="cloudflare_token" ${selProv === "cloudflare_token" ? "selected" : ""}>Cloudflare 永久固定隧道（24h 零掉线）</option>` : ""}
-                  <option value="serveo" ${selProv === "serveo" ? "selected" : ""}>Serveo（国内 4G/5G 高速直连）</option>
+                  <option value="localhost_run" ${selProv === "localhost_run" ? "selected" : ""}>localhost.run（免注册 · 无 10 分钟限制 · 无拦截页）</option>
+                  <option value="serveo" ${selProv === "serveo" ? "selected" : ""}>Serveo（匿名限 10 分钟 · 绑公钥后 24h 固定）</option>
                   <option value="cloudflare" ${selProv === "cloudflare" ? "selected" : ""}>Cloudflare Quick Tunnel</option>
-                  <option value="localhost_run" ${selProv === "localhost_run" ? "selected" : ""}>localhost.run（备用）</option>
                 </select>
               </div>
               <button type="button" id="btn-tunnel-start" class="mini-btn">🌍 一键开启公网随身穿透</button>
             </div>
-            ${serveoSubBlock}
+            ${fixed24hBlock}
           </div>`;
       }
     } else {
@@ -8158,6 +8209,45 @@ async function openRemoteAccessModal(silentRefresh = false) {
     } finally {
       restore();
     }
+  });
+
+  $("btn-save-ngrok")?.addEventListener("click", async (e) => {
+    const dom = ($("remote-ngrok-domain")?.value || "").trim();
+    const tok = ($("remote-ngrok-token")?.value || "").trim();
+    if (!tok && !tunnel.ngrok_configured) {
+      showToast("请先粘贴免费 ngrok Authtoken");
+      return;
+    }
+    const restore = setBtnLoading(e.currentTarget, "启动 24h 隧道中…");
+    try {
+      const body = { ngrok_domain: dom };
+      if (tok) body.ngrok_authtoken = tok;
+      state.remoteStatus = await api("/api/remote/tunnel/config", {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      state.remoteTab = "public";
+      state.remoteStatus = await api("/api/remote/tunnel/toggle", {
+        method: "POST",
+        body: JSON.stringify({ enabled: true, provider: "ngrok" }),
+      });
+      renderRemoteButton();
+      openRemoteAccessModal(true);
+      showToast("🚀 ngrok 24 小时固定公网隧道已启动，长时间运行不掉线不换址！");
+    } catch (err) {
+      showToast(`启动失败：${cleanErrText(err)}`, 4800);
+    } finally {
+      restore();
+    }
+  });
+
+  $("btn-clear-ngrok")?.addEventListener("click", async () => {
+    state.remoteStatus = await api("/api/remote/tunnel/config", {
+      method: "POST",
+      body: JSON.stringify({ ngrok_authtoken: "", ngrok_domain: "" }),
+    });
+    openRemoteAccessModal(true);
+    showToast("已清除 ngrok 配置");
   });
 
   $("btn-copy-ssh-pub")?.addEventListener("click", async () => {

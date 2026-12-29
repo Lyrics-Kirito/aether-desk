@@ -424,18 +424,19 @@ class HostRegistryManager:
         probe_headers = {
             "Accept": "application/json",
             "serveo-skip-browser-warning": "true",
+            "ngrok-skip-browser-warning": "true",
             "Bypass-Tunnel-Reminder": "true",
-            "User-Agent": "AetherHostProbe/2.8",
+            "User-Agent": "AetherHostProbe/2.10",
         }
         proxy = None if is_private else get_system_proxy_url()
-        # Try direct first (fastest for LAN, Tailscale, & Serveo direct), then fallback to system proxy if configured!
+        # Try direct first (fastest for LAN, Tailscale, localhost.run, ngrok & Serveo direct), then proxy fallback!
         proxy_attempts: list[str | None] = [None, proxy] if proxy else [None]
 
         last_result: dict[str, Any] = {"online": False, "transport": transport, "error": "连接超时"}
         for px in proxy_attempts:
             client_kwargs: dict[str, Any] = {
                 "timeout": 4.5 if is_private else 6.5,
-                "follow_redirects": False,
+                "follow_redirects": True,
                 "trust_env": False,
             }
             if px:
@@ -445,7 +446,6 @@ class HostRegistryManager:
                 async with httpx.AsyncClient(**client_kwargs) as cli:
                     r = await cli.get(
                         f"{probe_root}/api/remote/ping",
-                        params={"serveo-skip-browser-warning": "true"},
                         headers=probe_headers,
                     )
                     ms = int((time.monotonic() - t0) * 1000)
@@ -491,7 +491,6 @@ class HostRegistryManager:
                     # Fallback for older hosts without /api/remote/ping
                     r2 = await cli.get(
                         f"{probe_root}/api/system/platform",
-                        params={"serveo-skip-browser-warning": "true"},
                         headers=probe_headers,
                     )
                     ms2 = int((time.monotonic() - t0) * 1000)

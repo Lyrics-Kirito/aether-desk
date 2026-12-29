@@ -4823,12 +4823,23 @@ body:not(.light) .dev-mode-tag.mesh { color: #fbbf24; }
     display: none !important;
   }
 
-  /* Silky-Smooth 60/120fps Mobile Drawers, Bottom Sheets & Tap Feedback */
-  .mobile-sidebar-backdrop {
+  /* Silky-Smooth Zero-Flash 60/120fps Mobile Drawers, Bottom Sheets & Tap Feedback */
+  .modal-backdrop,
+  .mobile-sidebar-backdrop,
+  .aether-ctx-menu,
+  .lightbox {
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
-    background: rgba(10, 12, 18, 0.36);
-    transition: opacity 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .modal-backdrop {
+    background: rgba(15, 18, 26, 0.28) !important;
+  }
+  .modal-backdrop .modal-card {
+    box-shadow: 0 6px 20px rgba(15, 23, 42, 0.12) !important;
+  }
+  .mobile-sidebar-backdrop {
+    background: rgba(15, 18, 26, 0.28);
+    transition: opacity 0.22s cubic-bezier(0.22, 1, 0.36, 1);
     will-change: opacity;
   }
   .app-shell .sidebar {
@@ -4845,9 +4856,9 @@ body:not(.light) .dev-mode-tag.mesh { color: #fbbf24; }
     border-right: 1px solid var(--border-hairline) !important;
     border-radius: 0 22px 22px 0;
     background: var(--bg-sidebar);
-    box-shadow: 10px 0 32px rgba(15, 23, 42, 0.16);
+    box-shadow: 4px 0 18px rgba(15, 23, 42, 0.10);
     transform: translate3d(-104%, 0, 0);
-    transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+    transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
     will-change: transform;
     contain: layout style;
     -webkit-overflow-scrolling: touch;
@@ -4855,12 +4866,15 @@ body:not(.light) .dev-mode-tag.mesh { color: #fbbf24; }
   .app-shell.mobile-drawer-open .sidebar {
     transform: translate3d(0, 0, 0);
   }
+  .app-shell .right-panel {
+    box-shadow: -4px 0 18px rgba(15, 23, 42, 0.10);
+  }
   .sidebar .room-item,
   .sidebar .engine-row,
   .mob-drawer-foot-btn,
   .mob-sheet-btn,
   .mini-btn {
-    transition: transform 0.14s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.15s ease, opacity 0.15s ease;
+    transition: transform 0.12s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.12s ease;
     -webkit-tap-highlight-color: transparent;
   }
   .sidebar .room-item:active,
@@ -4868,33 +4882,20 @@ body:not(.light) .dev-mode-tag.mesh { color: #fbbf24; }
   .mob-drawer-foot-btn:active,
   .mob-sheet-btn:active,
   .mini-btn:active {
-    transform: scale(0.975);
+    transform: scale(0.98);
   }
   .message-list {
     -webkit-overflow-scrolling: touch;
     overscroll-behavior-y: contain;
   }
-  .msg-row {
-    animation: aetherMobMsgIn 0.18s cubic-bezier(0.22, 1, 0.36, 1) both;
-  }
-  @keyframes aetherMobMsgIn {
-    from { opacity: 0; transform: translate3d(0, 6px, 0); }
-    to { opacity: 1; transform: translate3d(0, 0, 0); }
-  }
-  .modal-backdrop:not(.hidden) {
-    animation: aetherFadeIn 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
-  }
-  .modal-backdrop:not(.hidden) .modal-card {
-    animation: aetherSheetUp 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
-    will-change: transform, opacity;
-  }
-  @keyframes aetherFadeIn {
-    from { opacity: 0; }
-    to { opacity: 1; }
+  /* Only animate bottom-sheet slide-up on fresh open at full opacity=1 (ZERO screen flash!) */
+  .modal-backdrop.modal-entering .modal-card {
+    animation: aetherSheetUp 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
+    will-change: transform;
   }
   @keyframes aetherSheetUp {
-    from { opacity: 0.4; transform: translate3d(0, 32px, 0); }
-    to { opacity: 1; transform: translate3d(0, 0, 0); }
+    from { transform: translate3d(0, 22px, 0); }
+    to { transform: translate3d(0, 0, 0); }
   }
   .mob-drawer-head {
     display: flex !important;

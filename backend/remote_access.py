@@ -53,6 +53,10 @@ _TUNNEL_HTTPS_SUFFIXES = (
     ".serveo.net",
     ".serveousercontent.com",
     ".pinggy.link",
+    ".ngrok-free.app",
+    ".ngrok-free.dev",
+    ".ngrok.app",
+    ".ngrok.io",
 )
 
 # ---------- Pure-Python QR Code Encoder (ISO/IEC 18004, Byte mode, ECC Level L, V1-V10) ----------
@@ -496,6 +500,8 @@ class RemoteAccessManager:
         self._serveo_subdomain: str = str(saved.get("serveo_subdomain") or "").strip()
         self._cf_tunnel_token: str = str(saved.get("cf_tunnel_token") or "").strip()
         self._cf_fixed_url: str = str(saved.get("cf_fixed_url") or "").strip()
+        self._ngrok_authtoken: str = str(saved.get("ngrok_authtoken") or "").strip()
+        self._ngrok_domain: str = str(saved.get("ngrok_domain") or "").strip()
         self._allow_full_fs: bool = bool(saved.get("allow_full_fs", False))
         # Nested remote control / cascading relay permission (A -> B -> C): STRICTLY default OFF!
         self._allow_remote_relay: bool = bool(saved.get("allow_remote_relay", False))
@@ -503,6 +509,8 @@ class RemoteAccessManager:
             serveo_subdomain=self._serveo_subdomain,
             cf_tunnel_token=self._cf_tunnel_token,
             cf_fixed_url=self._cf_fixed_url,
+            ngrok_authtoken=self._ngrok_authtoken,
+            ngrok_domain=self._ngrok_domain,
         )
         if need_save:
             self._save_config_locked()
@@ -560,6 +568,8 @@ class RemoteAccessManager:
                 "serveo_subdomain": self._serveo_subdomain,
                 "cf_tunnel_token": self._cf_tunnel_token,
                 "cf_fixed_url": self._cf_fixed_url,
+                "ngrok_authtoken": self._ngrok_authtoken,
+                "ngrok_domain": self._ngrok_domain,
                 "allow_full_fs": self._allow_full_fs,
                 "allow_remote_relay": self._allow_remote_relay,
             },
@@ -571,6 +581,8 @@ class RemoteAccessManager:
         serveo_subdomain: str | None = None,
         cf_tunnel_token: str | None = None,
         cf_fixed_url: str | None = None,
+        ngrok_authtoken: str | None = None,
+        ngrok_domain: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             if serveo_subdomain is not None:
@@ -582,10 +594,18 @@ class RemoteAccessManager:
                 if u and not re.match(r"^https?://", u, re.I):
                     u = "https://" + u
                 self._cf_fixed_url = u
+            if ngrok_authtoken is not None:
+                self._ngrok_authtoken = ngrok_authtoken.strip()
+            if ngrok_domain is not None:
+                d = ngrok_domain.strip().lower()
+                d = re.sub(r"^https?://", "", d).split("/", 1)[0].strip()
+                self._ngrok_domain = d
             self._tunnel.configure_persistent(
                 serveo_subdomain=self._serveo_subdomain,
                 cf_tunnel_token=self._cf_tunnel_token,
                 cf_fixed_url=self._cf_fixed_url,
+                ngrok_authtoken=self._ngrok_authtoken,
+                ngrok_domain=self._ngrok_domain,
             )
             self._save_config_locked()
         return self.get_status()

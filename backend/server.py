@@ -863,15 +863,40 @@ async def engines_status(refresh: bool = False, _bypass_stale: bool = False) -> 
                 pass
         return await agy.get_status(force_refresh=refresh)
 
+    async def _safe_codex() -> dict[str, Any]:
+        try:
+            return await asyncio.wait_for(codex.get_status(), timeout=8.0)
+        except Exception as exc:
+            prev = (_engines_status_cache or {}).get("codex")
+            if isinstance(prev, dict):
+                return {**prev, "error": str(exc) or "查询超时"}
+            return {"engine": "codex", "ready": False, "error": "连接 Codex 引擎超时…"}
+
+    async def _safe_agy() -> dict[str, Any]:
+        try:
+            return await asyncio.wait_for(_get_agy(), timeout=8.0)
+        except Exception:
+            prev = (_engines_status_cache or {}).get("antigravity")
+            if isinstance(prev, dict):
+                return {**prev, "ready": False, "starting": False, "error": "连接 Antigravity 引擎超时…"}
+            return {"engine": "antigravity", "ready": False, "starting": False, "error": "连接 Antigravity 引擎超时…"}
+
+    async def _safe_extras() -> dict[str, Any]:
+        try:
+            return await asyncio.wait_for(extra_engines.get_all_statuses_async(force_refresh=refresh), timeout=8.0)
+        except Exception:
+            prev = _engines_status_cache or {}
+            return {k: prev[k] for k in ("claude", "muse", "deepseek", "doubao") if k in prev}
+
     pool_task = _trigger_bg_pool_refresh() if refresh else None
     c_stat, a_stat, extras = await asyncio.gather(
-        codex.get_status(),
-        _get_agy(),
-        extra_engines.get_all_statuses_async(force_refresh=refresh),
+        _safe_codex(),
+        _safe_agy(),
+        _safe_extras(),
     )
     if pool_task is not None and not pool_task.done():
         try:
-            await asyncio.wait_for(asyncio.shield(pool_task), timeout=4.0)
+            await asyncio.wait_for(asyncio.shield(pool_task), timeout=3.5)
         except Exception:
             pass
     payload = {
@@ -885,6 +910,10 @@ async def engines_status(refresh: bool = False, _bypass_stale: bool = False) -> 
     if not (a_stat or {}).get("starting"):
         _engines_status_cache = dict(payload)
         _engines_status_cache_ts = time.monotonic()
+    # Real-time Host -> Remote live sync: broadcast fresh partner status snapshot over WebSocket
+    # so phones & remote PCs stay 100% synced with the Host PC with ZERO extra HTTP timeouts!
+    if refresh or _bypass_stale:
+        asyncio.create_task(hub.broadcast({"type": "engines_status_snapshot", "engines": payload}))
     return payload
 
 
@@ -2180,19 +2209,23 @@ class RemoteTunnelConfigRequest(BaseModel):
     serveo_subdomain: str | None = None
     cf_tunnel_token: str | None = None
     cf_fixed_url: str | None = None
+    ngrok_authtoken: str | None = None
+    ngrok_domain: str | None = None
 
 
 @app.post("/api/remote/tunnel/config")
 async def api_remote_tunnel_config(
     request: Request, req: RemoteTunnelConfigRequest
 ) -> dict[str, Any]:
-    """Host-local-only persistent 24h tunnel settings (Serveo fixed subdomain / Cloudflare Named Tunnel Token)."""
+    """Host-local-only persistent 24h tunnel settings (ngrok / Serveo fixed subdomain / Cloudflare Named Tunnel)."""
     if not _is_req_local(request):
         raise HTTPException(403, "安全限制：仅主电脑本机可配置永久公网穿透参数")
     st = remote_access.set_tunnel_persistent_config(
         serveo_subdomain=req.serveo_subdomain,
         cf_tunnel_token=req.cf_tunnel_token,
         cf_fixed_url=req.cf_fixed_url,
+        ngrok_authtoken=req.ngrok_authtoken,
+        ngrok_domain=req.ngrok_domain,
     )
     await hub.broadcast({"type": "remote_status_updated", "status": st})
     return st
@@ -2676,6 +2709,7 @@ async def _notify_remote_host_unpair(host_url: str, client_id: str = "", user_ag
     )
     hdrs = {
         "serveo-skip-browser-warning": "true",
+        "ngrok-skip-browser-warning": "true",
         "Bypass-Tunnel-Reminder": "true",
         "Content-Type": "application/json",
     }
@@ -2687,14 +2721,13 @@ async def _notify_remote_host_unpair(host_url: str, client_id: str = "", user_ag
         hdrs["User-Agent"] = user_agent
     proxy = None if is_private else get_system_proxy_url()
     for px in ([None, proxy] if proxy else [None]):
-        kw: dict[str, Any] = {"timeout": 3.5, "follow_redirects": False, "trust_env": False}
+        kw: dict[str, Any] = {"timeout": 3.5, "follow_redirects": True, "trust_env": False}
         if px:
             kw["proxy"] = px
         try:
             async with httpx.AsyncClient(**kw) as cli:
                 r = await cli.post(
                     f"{origin}/api/remote/unpair-self",
-                    params={"serveo-skip-browser-warning": "true"},
                     headers=hdrs,
                     json={"token": tok, "client_id": client_id},
                 )

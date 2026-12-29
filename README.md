@@ -12,7 +12,7 @@
 
 **让 Codex、Antigravity、Claude Code、Muse、DeepSeek Harness 与豆包坐在同一个群聊里——Git Worktree 零冲突并行改代码、无污染检查点一键可逆回滚、`aether.yaml` 自动验收与 PR/CI 闭环、跨引擎 `/slash` 技能复用、六大引擎多账号无感续航、独立安卓 App 与 iOS 全屏应用扫码随身掌控，原生覆盖 Windows / macOS / Linux。**
 
-[立即下载 v2.9.0 全平台安装包](https://github.com/Lyrics-Kirito/aether-desk/releases/latest) · [工程化并行开发闭环](#1-工程化多智能体并行开发与交付闭环v20--v21-重磅升级) · [一键公网穿透与手机 App](#2-本地优先远程控制一键公网随身穿透与独立手机-app) · [六大引擎多账号隔离](#4-多账号池wsl-2-原生隔离与多维额度智能切换) · [全平台安装与无头部署](#安装与上手) · [版本演进](CHANGELOG.md)
+[立即下载 v2.10.0 全平台安装包](https://github.com/Lyrics-Kirito/aether-desk/releases/latest) · [工程化并行开发闭环](#1-工程化多智能体并行开发与交付闭环v20--v21-重磅升级) · [一键公网穿透与手机 App](#2-本地优先远程控制一键公网随身穿透与独立手机-app) · [六大引擎多账号隔离](#4-多账号池wsl-2-原生隔离与多维额度智能切换) · [全平台安装与无头部署](#安装与上手) · [版本演进](CHANGELOG.md)
 
 </div>
 
