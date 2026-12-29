@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 APP_NAME = "星屿 · Aether"
-APP_VERSION = "2.11.0"
+APP_VERSION = "2.11.1"
 
 # Official locked GitHub Releases repository
 DEFAULT_UPDATE_SOURCE = "Lyrics-Kirito/aether-desk"
