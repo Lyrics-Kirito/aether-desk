@@ -586,6 +586,7 @@ async function probeRemoteAlive(timeoutMs) {
     const hdrs = {
       Accept: "application/json",
       "serveo-skip-browser-warning": "true",
+      "tunnl-skip-browser-warning": "true",
       "ngrok-skip-browser-warning": "true",
       ...(sid ? { "X-Aether-Session": sid } : {}),
       ...(cid ? { "X-Aether-Client-Id": cid } : {}),
@@ -5437,7 +5438,6 @@ function renderAccountPoolSlot(engine) {
 async function openEngineModal(engine) {
   const meta = ENGINE_POOL_META[engine];
   if (!meta) return;
-  if (isMobileViewport()) closeMobileDrawer();
   state.engineModalOpen = engine;
   const isAgy = engine === "antigravity";
   const isCodex = engine === "codex";
@@ -6352,6 +6352,9 @@ function switchRightTab(tabName) {
   document.querySelectorAll(".rtab-body").forEach((b) => b.classList.remove("active"));
   targetBtn.classList.add("active");
   targetBody.classList.add("active");
+  if (isMobileViewport()) {
+    try { targetBtn.scrollIntoView({ inline: "center", block: "nearest", behavior: "smooth" }); } catch {}
+  }
   if (tabName === "files") loadFileExplorer(state.fsCurrentPath || "");
   else if (tabName === "diff") refreshRoomWorktrees().then(() => refreshGitDiff()).catch(() => {});
   else if (tabName === "terminal") loadTerminalHistory().catch(() => {});
@@ -6707,12 +6710,69 @@ function closeMobileDrawer() {
   }
 }
 
+function installMobileTapGuard() {
+  const sidebar = document.querySelector(".sidebar");
+  if (!sidebar) return;
+  let touchItem = null;
+  let sx = 0;
+  let sy = 0;
+  let moved = false;
+  let cancelClickUntil = 0;
+
+  sidebar.addEventListener("touchstart", (e) => {
+    if (!isMobileViewport() || e.touches.length !== 1) return;
+    touchItem = e.target.closest(".engine-row, .room-item");
+    moved = false;
+    if (touchItem) {
+      touchItem.classList.remove("touch-cancelled");
+      sx = e.touches[0].clientX;
+      sy = e.touches[0].clientY;
+    }
+  }, { passive: true });
+
+  sidebar.addEventListener("touchmove", (e) => {
+    if (!touchItem || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dist = Math.hypot(t.clientX - sx, t.clientY - sy);
+    const rect = touchItem.getBoundingClientRect();
+    const outOfBounds = t.clientX < rect.left - 6 || t.clientX > rect.right + 6
+      || t.clientY < rect.top - 6 || t.clientY > rect.bottom + 6;
+    if (dist > 10 || outOfBounds) {
+      moved = true;
+      cancelClickUntil = performance.now() + 450;
+      touchItem.classList.add("touch-cancelled");
+      try { touchItem.blur(); } catch {}
+    }
+  }, { passive: true });
+
+  const clearGuard = () => {
+    if (touchItem) {
+      const el = touchItem;
+      if (moved) cancelClickUntil = performance.now() + 450;
+      setTimeout(() => el.classList.remove("touch-cancelled"), 260);
+    }
+    touchItem = null;
+  };
+  sidebar.addEventListener("touchend", clearGuard, { passive: true });
+  sidebar.addEventListener("touchcancel", clearGuard, { passive: true });
+
+  // Capture-phase click suppressor so sliding finger off a partner/room NEVER fires click!
+  sidebar.addEventListener("click", (e) => {
+    if (isMobileViewport() && performance.now() < cancelClickUntil) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+}
+
 function setupMobileSwipeGestures() {
   const appEl = $("app");
   const sidebar = document.querySelector(".sidebar");
   const rightPanel = $("right-panel");
   const backdrop = $("mobile-sidebar-backdrop");
   if (!appEl || !sidebar || !rightPanel) return;
+
+  const RIGHT_TAB_ORDER = ["files", "preview", "diff", "terminal", "memory", "plugins"];
 
   let tracking = false;
   let axis = null; // 'h' | 'v'
@@ -6721,6 +6781,9 @@ function setupMobileSwipeGestures() {
   let lastX = 0;
   let startT = 0;
   let openState = "none"; // 'none' | 'left' | 'right'
+  let rightSwipeMode = ""; // 'tab' | 'close_drawer' | ''
+  let rightScroller = null;
+  let activeRightBody = null;
   let drawerW = 300;
   let swipeRafId = 0;
   let pendingDx = 0;
@@ -6738,11 +6801,29 @@ function setupMobileSwipeGestures() {
     return false;
   };
 
+  const findRightHorizScroller = (target) => {
+    let el = target;
+    while (el && el !== rightPanel && el !== document.body) {
+      if (el.scrollWidth > el.clientWidth + 4) {
+        const ovx = getComputedStyle(el).overflowX;
+        if (ovx === "auto" || ovx === "scroll" || el.matches?.("pre, code, table, .term-output, .right-tabs, .fs-roots-bar, .fs-breadcrumbs")) {
+          return el;
+        }
+      }
+      el = el.parentElement;
+    }
+    return null;
+  };
+
   const resetInlineStyles = () => {
     sidebar.style.transition = "";
     sidebar.style.transform = "";
     rightPanel.style.transition = "";
     rightPanel.style.transform = "";
+    if (activeRightBody) {
+      activeRightBody.style.transition = "";
+      activeRightBody.style.transform = "";
+    }
     if (backdrop) {
       backdrop.style.transition = "";
       backdrop.style.opacity = "";
@@ -6760,9 +6841,17 @@ function setupMobileSwipeGestures() {
     const leftOpen = appEl.classList.contains("mobile-drawer-open");
     const rightOpen = !appEl.classList.contains("right-collapsed");
     openState = leftOpen ? "left" : rightOpen ? "right" : "none";
+    rightSwipeMode = "";
+    rightScroller = null;
+    activeRightBody = null;
 
-    // Skip horizontal scroll areas (code blocks, pill bars, file breadcrumbs, text inputs)
-    if (isInsideHorizScroll(e.target)) return;
+    if (openState === "right") {
+      // Inside right drawer: never hijack form inputs; allow edge-aware horizontal scroll on code/terminal!
+      if (e.target.closest?.("input, textarea, select")) return;
+      rightScroller = findRightHorizScroller(e.target);
+    } else if (isInsideHorizScroll(e.target)) {
+      return;
+    }
 
     const t = e.touches[0];
     startX = lastX = t.clientX;
@@ -6785,18 +6874,43 @@ function setupMobileSwipeGestures() {
     if (!axis) {
       if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
       if (Math.abs(dx) > Math.abs(dy) * 1.25) {
-        axis = "h";
-        // Prepare target panel for live 1:1 finger tracking
-        if (backdrop) {
-          backdrop.style.transition = "none";
-          backdrop.classList.remove("hidden");
-        }
-        if (openState === "left" || (openState === "none" && dx > 0)) {
-          drawerW = sidebar.getBoundingClientRect().width || Math.min(window.innerWidth * 0.84, 304);
-          sidebar.style.transition = "none";
+        if (openState === "right") {
+          // Edge-aware horizontal scroll handoff: scroll code/terminal first until hitting left/right edge!
+          if (rightScroller) {
+            const canScrollRight = rightScroller.scrollLeft + rightScroller.clientWidth < rightScroller.scrollWidth - 4;
+            const canScrollLeft = rightScroller.scrollLeft > 4;
+            if ((dx < 0 && canScrollRight) || (dx > 0 && canScrollLeft)) {
+              tracking = false;
+              axis = "v";
+              return;
+            }
+          }
+          const curTab = document.querySelector(".rtab.active")?.dataset?.tab || "files";
+          const curIdx = Math.max(0, RIGHT_TAB_ORDER.indexOf(curTab));
+          if (dx > 0 && curIdx === 0) {
+            rightSwipeMode = "close_drawer";
+            drawerW = rightPanel.getBoundingClientRect().width || Math.min(window.innerWidth * 0.88, 380);
+            rightPanel.style.transition = "none";
+            if (backdrop) backdrop.style.transition = "none";
+          } else {
+            rightSwipeMode = "tab";
+            activeRightBody = document.querySelector(".rtab-body.active");
+            if (activeRightBody) activeRightBody.style.transition = "none";
+          }
+          axis = "h";
         } else {
-          drawerW = rightPanel.getBoundingClientRect().width || Math.min(window.innerWidth * 0.88, 380);
-          rightPanel.style.transition = "none";
+          axis = "h";
+          if (backdrop) {
+            backdrop.style.transition = "none";
+            backdrop.classList.remove("hidden");
+          }
+          if (openState === "left" || (openState === "none" && dx > 0)) {
+            drawerW = sidebar.getBoundingClientRect().width || Math.min(window.innerWidth * 0.84, 304);
+            sidebar.style.transition = "none";
+          } else {
+            drawerW = rightPanel.getBoundingClientRect().width || Math.min(window.innerWidth * 0.88, 380);
+            rightPanel.style.transition = "none";
+          }
         }
       } else {
         axis = "v";
@@ -6829,11 +6943,16 @@ function setupMobileSwipeGestures() {
           const ratio = Math.max(0, Math.min(1, 1 + curDx / drawerW));
           sidebar.style.transform = `translate3d(${tx}px,0,0)`;
           if (backdrop) backdrop.style.opacity = String(ratio);
-        } else if (openState === "right" && curDx > 0) {
-          const tx = Math.min(drawerW, curDx);
-          const ratio = Math.max(0, Math.min(1, 1 - curDx / drawerW));
-          rightPanel.style.transform = `translate3d(${tx}px,0,0)`;
-          if (backdrop) backdrop.style.opacity = String(ratio);
+        } else if (openState === "right") {
+          if (rightSwipeMode === "close_drawer" && curDx > 0) {
+            const tx = Math.min(drawerW, curDx);
+            const ratio = Math.max(0, Math.min(1, 1 - curDx / drawerW));
+            rightPanel.style.transform = `translate3d(${tx}px,0,0)`;
+            if (backdrop) backdrop.style.opacity = String(ratio);
+          } else if (rightSwipeMode === "tab" && activeRightBody) {
+            const nudge = Math.max(-42, Math.min(42, curDx * 0.24));
+            activeRightBody.style.transform = `translate3d(${nudge}px,0,0)`;
+          }
         }
       });
     }
@@ -6849,7 +6968,12 @@ function setupMobileSwipeGestures() {
     const velocity = Math.abs(dx) / dt;
     const commit = Math.abs(dx) > Math.min(72, drawerW * 0.24) || (Math.abs(dx) > 28 && velocity > 0.36);
 
+    const prevMode = rightSwipeMode;
     resetInlineStyles();
+    rightSwipeMode = "";
+    activeRightBody = null;
+    rightScroller = null;
+
     if (openState === "none") {
       if (commit && dx > 0) {
         openMobileLeftDrawer();
@@ -6862,8 +6986,22 @@ function setupMobileSwipeGestures() {
       if (commit && dx < 0) closeMobileDrawer();
       else openMobileLeftDrawer();
     } else if (openState === "right") {
-      if (commit && dx > 0) closeMobileDrawer();
-      else openMobileRightDrawer();
+      if (prevMode === "close_drawer") {
+        if (commit && dx > 0) closeMobileDrawer();
+        else openMobileRightDrawer();
+      } else if (prevMode === "tab") {
+        const tabCommit = Math.abs(dx) > 46 || (Math.abs(dx) > 24 && velocity > 0.32);
+        if (tabCommit) {
+          const curTab = document.querySelector(".rtab.active")?.dataset?.tab || "files";
+          const curIdx = Math.max(0, RIGHT_TAB_ORDER.indexOf(curTab));
+          const nextIdx = dx < 0
+            ? Math.min(RIGHT_TAB_ORDER.length - 1, curIdx + 1)
+            : Math.max(0, curIdx - 1);
+          if (nextIdx !== curIdx) {
+            switchRightTab(RIGHT_TAB_ORDER[nextIdx]);
+          }
+        }
+      }
     }
   };
 
@@ -7989,12 +8127,15 @@ async function openRemoteAccessModal(silentRefresh = false) {
         </div>
 
         <div class="auth-panel" style="display:flex;flex-direction:column;gap:7px">
-          <div style="font-weight:700;font-size:13.5px">方案 2 · Serveo 免费固定子域名（免下载软件 · 30 秒搞定）</div>
-          <div><strong>第 1 步：</strong>点击下方 <strong>「🔑 一键前往 Serveo 绑定本机密钥」</strong>（星屿已自动带上本机密钥指纹，无需手动复制代码），用 Google 或 GitHub 登录确认即可（每台电脑只需绑一次）。</div>
-          <div><strong>第 2 步：</strong>返回上一页，起一个<strong>不容易重名</strong>的英文前缀（避免 <code>test</code>、<code>myaether</code> 等常见词，建议加上数字，如 <code>你的昵称-aether88</code>）。</div>
-          <div><strong>第 3 步：</strong>点 <strong>「保存并启用」</strong>，上方链接与二维码会立即切换为 <code>https://你的前缀.serveo.net/p/...</code> 并长期固定。</div>
+          <div style="font-weight:700;font-size:13.5px">方案 2 · Serveo 免配置 vs 固定子域名（免下载 · 30 秒升级固定）</div>
+          <div class="muted-text" style="font-size:12px">
+            • <strong>免配置模式（子域名栏留空）</strong>：直接点开启即可使用，系统分配<strong>随机临时网址</strong>（关闭重开后会变化）；<br/>
+            • <strong>固定子域名模式（填入专属前缀）</strong>：绑定一次密钥并填入前缀后，网址永久固定为 <code>https://你的前缀.serveo.net</code>；随时点 <strong>「清除」</strong> 即可恢复免配置模式。
+          </div>
+          <div><strong>第 1 步：</strong>点击下方 <strong>「🔑 一键前往 Serveo 绑定本机密钥」</strong>（自动带入指纹，无需复制代码），用 Google 或 GitHub 登录确认一次即可。</div>
+          <div><strong>第 2 步：</strong>返回上一页起一个<strong>不易重名</strong>的英文前缀（建议带数字，如 <code>昵称-aether88</code>），点 <strong>「保存并启用」</strong> 即刻生效。</div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px">
-            <button type="button" class="mini-btn" data-guide-url="${escapeHtml(regUrl)}">🔑 一键前往 Serveo 绑定本机密钥 ↗</button>
+            <button type="button" class="mini-btn soft-primary" data-guide-url="${escapeHtml(regUrl)}">🔑 一键前往 Serveo 绑定本机密钥 ↗</button>
             ${tunnel.ssh_public_key ? `<button type="button" id="btn-guide-copy-pub" class="mini-btn ghost">复制完整公钥（备用）</button>` : ""}
           </div>
         </div>
@@ -8046,11 +8187,14 @@ async function openRemoteAccessModal(silentRefresh = false) {
           </div>
         </div>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:10px;padding-top:8px;border-top:1px solid var(--border-hairline)">
-          <strong style="font-size:12px">2. Serveo 免费固定子域名</strong>
+          <strong style="font-size:12px">2. Serveo 固定子域名</strong>
           <button type="button" id="btn-serveo-bind-key" class="mini-btn ghost" style="padding:2px 8px;font-size:11.2px">🔑 一键绑定本机密钥</button>
         </div>
+        <div class="muted-text" style="font-size:11.3px;line-height:1.45;margin-top:4px">
+          留空 = 免配置临时网址（重开会变）；绑一次密钥并填专属前缀 = 固定域名，点「清除」恢复免配置。
+        </div>
         <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">
-          <input id="remote-serveo-sub" class="auth-input" style="flex:1;min-width:140px" placeholder="专属前缀（避开常见词，如 nick-aether88）" value="${escapeHtml(tunnel.serveo_subdomain || "")}" />
+          <input id="remote-serveo-sub" class="auth-input" style="flex:1;min-width:140px" placeholder="留空即免配置；填专属前缀升级固定域名" value="${escapeHtml(tunnel.serveo_subdomain || "")}" />
           ${tunnel.serveo_subdomain ? `<button type="button" id="btn-clear-serveo-sub" class="mini-btn ghost">清除</button>` : ""}
           <button type="button" id="btn-save-serveo-sub" class="mini-btn soft-primary">保存并启用</button>
         </div>
@@ -8062,12 +8206,16 @@ async function openRemoteAccessModal(silentRefresh = false) {
   const pubOn = Boolean(tunnel.running && tunnel.pair_url);
 
   const renderTunnelProviderSelect = (activeVal, idName = "remote-tunnel-provider") => {
-    const val = (activeVal === "ngrok" || activeVal === "serveo" || activeVal === "cloudflare_token")
+    const val = (activeVal === "ngrok" || activeVal === "serveo" || activeVal === "tunnl_gg" || activeVal === "cloudflare_token")
       ? activeVal
       : (tunnel.ngrok_configured ? "ngrok" : "serveo");
+    const serveoLabel = tunnel.serveo_subdomain
+      ? `Serveo 固定域名（${escapeHtml(tunnel.serveo_subdomain)}.serveo.net）`
+      : "Serveo 免配置（临时网址 · 即开即用）";
     return `
       <select id="${idName}" class="ghost-select" style="font-size:12px">
-        <option value="serveo" ${val === "serveo" ? "selected" : ""}>默认免配置（Serveo · 即开即用）</option>
+        <option value="serveo" ${val === "serveo" ? "selected" : ""}>${serveoLabel}</option>
+        <option value="tunnl_gg" ${val === "tunnl_gg" ? "selected" : ""}>Tunnl.gg 免配置（临时网址 · 无 10 分钟限制）</option>
         <option value="ngrok" ${val === "ngrok" ? "selected" : ""}>ngrok 固定静态域名${tunnel.ngrok_configured ? "（已配置 · 24h 固定）" : "（需填 Token）"}</option>
         ${tunnel.cf_tunnel_configured ? `<option value="cloudflare_token" ${val === "cloudflare_token" ? "selected" : ""}>Cloudflare 固定隧道</option>` : ""}
       </select>`;
@@ -8107,7 +8255,8 @@ async function openRemoteAccessModal(silentRefresh = false) {
   } else if (tab === "public") {
     if (pubOn) {
       const shortProvMap = {
-        serveo: "Serveo",
+        serveo: tunnel.serveo_subdomain && tunnel.serveo_subdomain_status === "active" ? "Serveo 固定" : "Serveo 免配置",
+        tunnl_gg: "Tunnl.gg 免配置",
         ngrok: "ngrok",
         cloudflare_token: "Cloudflare 固定",
       };
@@ -8144,7 +8293,11 @@ async function openRemoteAccessModal(silentRefresh = false) {
           <div class="remote-qr-svg">${tunnel.qr_svg || ""}</div>
           <div class="muted-text" style="text-align:center;line-height:1.5;font-size:12px">
             手机 4G/5G 优先在「星屿」App 内扫码直连，其他电脑浏览器粘贴下方链接即可。
-            ${tunnel.is_fixed_24h ? `<br/><span style="color:var(--ok-dot,#1d9a64);font-weight:600">✅ 当前已启用固定公网网址</span>` : ""}
+            <div style="margin-top:4px">
+              ${tunnel.is_fixed_24h
+                ? `<span class="room-chip" style="color:var(--ok-dot,#1d9a64);background:rgba(29,154,100,0.10)">🔒 固定域名 · 重开不变</span>`
+                : `<span class="room-chip">⏱ 免配置临时网址 · 重开会变</span>`}
+            </div>
           </div>
           <div class="remote-url-box">
             <input id="remote-pub-pair-url" class="auth-input" type="text" readonly value="${escapeHtml(tunnel.pair_url || "")}" />
@@ -9493,7 +9646,7 @@ async function tryAutoFallbackToLiveHostEndpoint() {
       const r = await fetch(`${origin}/api/remote/ping?t=${Date.now()}`, {
         mode: "cors",
         cache: "no-store",
-        headers: { "serveo-skip-browser-warning": "true", "ngrok-skip-browser-warning": "true", Accept: "application/json" },
+        headers: { "serveo-skip-browser-warning": "true", "tunnl-skip-browser-warning": "true", "ngrok-skip-browser-warning": "true", Accept: "application/json" },
         signal: ctrl ? ctrl.signal : undefined,
       });
       if (timer) clearTimeout(timer);
@@ -9581,7 +9734,7 @@ async function _notifyRemoteHostUnpairDirect(rawUrl) {
       method: "POST",
       mode: isSameOrigin ? "same-origin" : "cors",
       credentials: isSameOrigin ? "same-origin" : "omit",
-      headers: { ...headers, "ngrok-skip-browser-warning": "true" },
+      headers: { ...headers, "tunnl-skip-browser-warning": "true", "ngrok-skip-browser-warning": "true" },
       body: JSON.stringify({ token: tok, client_id: cid }),
       signal: ctrl ? ctrl.signal : undefined,
     });
@@ -9810,7 +9963,7 @@ async function openMultiHostModal(fromRemote = false) {
       const r = await fetch(`${origin}/api/remote/ping?t=${Date.now()}`, {
         mode: "cors",
         cache: "no-store",
-        headers: { "serveo-skip-browser-warning": "true", "ngrok-skip-browser-warning": "true", Accept: "application/json" },
+        headers: { "serveo-skip-browser-warning": "true", "tunnl-skip-browser-warning": "true", "ngrok-skip-browser-warning": "true", Accept: "application/json" },
         signal: ctrl ? ctrl.signal : undefined,
       });
       if (timer) clearTimeout(timer);
@@ -10734,6 +10887,7 @@ async function init() {
   }
   absorbIncomingHostsHash();
   wireEvents();
+  installMobileTapGuard();
   setupMobileSwipeGestures();
   setupMobileModalSwipeDown();
   setupSelectionToolbar();

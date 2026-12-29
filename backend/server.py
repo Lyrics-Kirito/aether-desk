@@ -3106,6 +3106,12 @@ async def api_update_cancel() -> dict[str, Any]:
 @app.post("/api/update/install")
 async def api_update_install() -> dict[str, Any]:
     try:
+        # Cleanly stop any running public tunnel (Serveo SSH / ngrok / cloudflared) BEFORE update exit
+        # so restarted Aether NEVER collides with an orphaned process holding the user's fixed domain!
+        try:
+            await asyncio.to_thread(remote_access.disable_public_tunnel)
+        except Exception:
+            pass
         return await updater.apply_update_and_restart()
     except Exception as exc:
         raise HTTPException(400, str(exc))

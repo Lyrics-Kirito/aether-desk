@@ -57,6 +57,7 @@ _TUNNEL_HTTPS_SUFFIXES = (
     ".lhr.life",
     ".serveo.net",
     ".serveousercontent.com",
+    ".tunnl.gg",
     ".pinggy.link",
     ".ngrok-free.app",
     ".ngrok-free.dev",

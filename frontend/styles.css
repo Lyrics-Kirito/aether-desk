@@ -4913,6 +4913,18 @@ body:not(.light) .dev-mode-tag.mesh { color: #fbbf24; }
   .mini-btn:active {
     transform: scale(0.98);
   }
+  /* Prevent sticky :hover highlight on mobile touchscreens when sliding finger away from a row */
+  .sidebar .engine-row:hover,
+  .sidebar .room-item:not(.active):hover,
+  .mob-sheet-btn:hover {
+    background: transparent !important;
+    border-color: transparent !important;
+  }
+  .sidebar .engine-row.touch-cancelled,
+  .sidebar .room-item.touch-cancelled {
+    background: transparent !important;
+    transform: none !important;
+  }
   .message-list {
     -webkit-overflow-scrolling: touch;
     overscroll-behavior-y: contain;

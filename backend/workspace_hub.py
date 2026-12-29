@@ -331,7 +331,7 @@ class HostRegistryManager:
         host = (urlsplit(raw).hostname or "").strip().lower()
         if any(
             host.endswith(sfx)
-            for sfx in (".serveo.net", ".serveousercontent.com", ".trycloudflare.com", ".lhr.life", ".pinggy.link")
+            for sfx in (".serveo.net", ".serveousercontent.com", ".tunnl.gg", ".trycloudflare.com", ".lhr.life", ".pinggy.link")
         ):
             return "tunnel"
         if re.match(r"^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.", host):
@@ -424,9 +424,10 @@ class HostRegistryManager:
         probe_headers = {
             "Accept": "application/json",
             "serveo-skip-browser-warning": "true",
+            "tunnl-skip-browser-warning": "true",
             "ngrok-skip-browser-warning": "true",
             "Bypass-Tunnel-Reminder": "true",
-            "User-Agent": "AetherHostProbe/2.10",
+            "User-Agent": "AetherHostProbe/2.13",
         }
         proxy = None if is_private else get_system_proxy_url()
         # Try direct first (fastest for LAN, Tailscale, localhost.run, ngrok & Serveo direct), then proxy fallback!

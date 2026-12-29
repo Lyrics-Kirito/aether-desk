@@ -51,11 +51,13 @@ _GH_MIRRORS = (
 _TRYCF_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.I)
 _LHR_RE = re.compile(r"https://[a-z0-9.-]+\.lhr\.life", re.I)
 _SERVEO_RE = re.compile(r"https://[a-z0-9.-]+\.(?:serveo\.net|serveousercontent\.com)", re.I)
+_TUNNL_RE = re.compile(r"https://[a-z0-9.-]+\.tunnl\.gg", re.I)
 _NGROK_RE = re.compile(r"https://[a-z0-9.-]+\.(?:ngrok-free\.app|ngrok-free\.dev|ngrok\.app|ngrok\.io)", re.I)
 
 PROVIDER_LABELS = {
     "auto": "智能自动（优先固定域名 / Serveo）",
     "serveo": "Serveo（免注册 · 国内直连快）",
+    "tunnl_gg": "Tunnl.gg（免注册 · 无 10 分钟限制）",
     "ngrok": "ngrok 固定静态域名（最快）",
     "cloudflare_token": "Cloudflare 固定隧道",
 }
@@ -318,6 +320,7 @@ class PublicTunnelManager:
         self._health_thread: threading.Thread | None = None
         self._health_stop = threading.Event()
         self._cancel_event = threading.Event()
+        self._cleanup_stale_managed_tunnels()
         atexit.register(self.stop)
 
     def set_on_change(self, cb: Callable[[], None] | None) -> None:
@@ -565,6 +568,7 @@ class PublicTunnelManager:
         ssh = find_ssh_binary()
         if not ssh:
             return None, "", ["当前系统未安装 OpenSSH 客户端 (ssh)"]
+        self._cleanup_stale_managed_tunnels()
         key_path = ensure_tunnel_ssh_key()
         null_hosts = "NUL" if is_windows() else "/dev/null"
 
@@ -593,6 +597,9 @@ class PublicTunnelManager:
         elif provider == "serveo":
             cmd = [*base_opts, "serveo.net"]
             url_re = _SERVEO_RE
+        elif provider == "tunnl_gg":
+            cmd = [*base_opts, "proxy.tunnl.gg"]
+            url_re = _TUNNL_RE
         else:
             return None, "", [f"未知 SSH 穿透线路：{provider}"]
 
@@ -609,6 +616,7 @@ class PublicTunnelManager:
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
         proc = subprocess.Popen(cmd, **popen_kwargs)
+        self._save_managed_pid(proc.pid)
         found_url = ""
         found_evt = threading.Event()
         tail_lines: list[str] = []
@@ -855,6 +863,7 @@ class PublicTunnelManager:
                 popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
             proc = subprocess.Popen(cmd, **popen_kwargs)
+            self._save_managed_pid(proc.pid)
             ready_evt = threading.Event()
             tail_lines: list[str] = []
 
@@ -986,33 +995,47 @@ class PublicTunnelManager:
                 last_err = str(exc)
         raise RuntimeError(f"自动下载 ngrok 失败（{last_err}）")
 
-    def _cleanup_stale_managed_ngrok(self) -> None:
-        """Terminate any orphaned `ngrok` process left behind by a previous crashed/hot-restarted Aether session."""
-        pid_file = get_data_dir() / "tools" / "ngrok.pid"
-        if not pid_file.is_file():
-            return
+    def _save_managed_pid(self, pid: int) -> None:
         try:
-            raw_pid = int(pid_file.read_text(encoding="utf-8").strip())
-            pid_file.unlink(missing_ok=True)
-            if raw_pid <= 0 or raw_pid == os.getpid():
-                return
-            if is_windows():
-                subprocess.run(
-                    ["taskkill", "/PID", str(raw_pid), "/F"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=3,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
-                )
-            else:
-                import signal
-                os.kill(raw_pid, signal.SIGTERM)
-            time.sleep(0.5)
+            pid_file = get_data_dir() / "tools" / "tunnel.pid"
+            pid_file.parent.mkdir(parents=True, exist_ok=True)
+            pid_file.write_text(str(int(pid)), encoding="utf-8")
         except Exception:
+            pass
+
+    def _cleanup_stale_managed_tunnels(self) -> None:
+        """Terminate any orphaned tunnel child (`ssh`/`ngrok`/`cloudflared`) left behind by a previous
+        hot-patch update restart or abrupt exit so fixed Serveo/ngrok domains are NEVER blocked!"""
+        tools_dir = get_data_dir() / "tools"
+        killed_any = False
+        for name in ("tunnel.pid", "ngrok.pid"):
+            pid_file = tools_dir / name
+            if not pid_file.is_file():
+                continue
             try:
+                raw_pid = int(pid_file.read_text(encoding="utf-8").strip())
                 pid_file.unlink(missing_ok=True)
+                if raw_pid <= 0 or raw_pid == os.getpid():
+                    continue
+                if is_windows():
+                    subprocess.run(
+                        ["taskkill", "/PID", str(raw_pid), "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=3,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                    )
+                else:
+                    import signal
+                    os.kill(raw_pid, signal.SIGTERM)
+                killed_any = True
             except Exception:
-                pass
+                try:
+                    pid_file.unlink(missing_ok=True)
+                except Exception:
+                    pass
+        if killed_any:
+            time.sleep(0.45)
 
     def _spawn_ngrok(self, local_port: int) -> tuple[subprocess.Popen[str] | None, str, list[str]]:
         """Run ngrok v3 HTTP tunnel with user's free authtoken & optional free permanent static domain (24h zero-drop!)."""
@@ -1021,7 +1044,7 @@ class PublicTunnelManager:
         if tok_err:
             raise RuntimeError(tok_err)
         bin_path = self._ensure_ngrok_binary()
-        self._cleanup_stale_managed_ngrok()
+        self._cleanup_stale_managed_tunnels()
         domain = sanitize_ngrok_domain(self._ngrok_domain)
         with self._lock:
             self._state = "starting"
@@ -1057,12 +1080,7 @@ class PublicTunnelManager:
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
         proc = subprocess.Popen(cmd, **popen_kwargs)
-        try:
-            pid_file = get_data_dir() / "tools" / "ngrok.pid"
-            pid_file.parent.mkdir(parents=True, exist_ok=True)
-            pid_file.write_text(str(proc.pid), encoding="utf-8")
-        except Exception:
-            pass
+        self._save_managed_pid(proc.pid)
         found_url = ""
         found_evt = threading.Event()
         tail_lines: list[str] = []
@@ -1141,9 +1159,10 @@ class PublicTunnelManager:
         headers = {
             "Accept": "application/json",
             "serveo-skip-browser-warning": "true",
+            "tunnl-skip-browser-warning": "true",
             "ngrok-skip-browser-warning": "true",
             "Bypass-Tunnel-Reminder": "true",
-            "User-Agent": "AetherTunnelWarmup/2.10",
+            "User-Agent": "AetherTunnelWarmup/2.13",
         }
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
@@ -1172,9 +1191,10 @@ class PublicTunnelManager:
         headers = {
             "Accept": "application/json",
             "serveo-skip-browser-warning": "true",
+            "tunnl-skip-browser-warning": "true",
             "ngrok-skip-browser-warning": "true",
             "Bypass-Tunnel-Reminder": "true",
-            "User-Agent": "AetherTunnelKeepalive/2.10",
+            "User-Agent": "AetherTunnelKeepalive/2.13",
         }
 
         def _monitor() -> None:
@@ -1276,7 +1296,7 @@ class PublicTunnelManager:
         force_restart: bool = False,
     ) -> dict[str, Any]:
         req_provider = (provider or "auto").strip().lower()
-        if req_provider not in ("auto", "serveo", "ngrok", "cloudflare_token"):
+        if req_provider not in ("auto", "serveo", "tunnl_gg", "ngrok", "cloudflare_token"):
             req_provider = "auto"
 
         with self._lock:
@@ -1319,7 +1339,7 @@ class PublicTunnelManager:
             for cand in plan:
                 if self._cancel_event.is_set():
                     raise RuntimeError("已取消开启公网穿透")
-                max_tries = 3 if cand == "serveo" else (2 if cand == "ngrok" else 1)
+                max_tries = 3 if cand == "serveo" else (2 if cand in ("ngrok", "tunnl_gg") else 1)
                 last_cand_err = ""
                 for attempt in range(1, max_tries + 1):
                     if self._cancel_event.is_set():
@@ -1339,7 +1359,7 @@ class PublicTunnelManager:
                         self._emit_change()
 
                     try:
-                        if cand in ("localhost_run", "serveo"):
+                        if cand in ("localhost_run", "serveo", "tunnl_gg"):
                             proc, url, tail = self._spawn_ssh_provider(cand, int(local_port))
                         elif cand == "cloudflare_token":
                             proc, url, tail = self._spawn_cloudflare_named(int(local_port))
@@ -1436,9 +1456,10 @@ class PublicTunnelManager:
             self._last_health_ok_at = 0.0
             self._reconnect_attempt = 0
         self._terminate_proc(proc)
-        try:
-            (get_data_dir() / "tools" / "ngrok.pid").unlink(missing_ok=True)
-        except Exception:
-            pass
+        for fn in ("tunnel.pid", "ngrok.pid"):
+            try:
+                (get_data_dir() / "tools" / fn).unlink(missing_ok=True)
+            except Exception:
+                pass
         self._emit_change()
         return self.get_state()
