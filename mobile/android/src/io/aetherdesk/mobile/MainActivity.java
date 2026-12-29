@@ -152,6 +152,7 @@ public class MainActivity extends Activity {
     private long pendingUpdateDownloadId = -1L;
     private Uri pendingInstallApkUri = null;
     private String lastPromptedUpdateVer = "";
+    private String defaultWebViewUa = "";
     private BroadcastReceiver updateDownloadReceiver = null;
 
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
@@ -190,8 +191,8 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         }
-        String defaultUa = ws.getUserAgentString();
-        ws.setUserAgentString(defaultUa + " AetherMobileApp/2.13");
+        defaultWebViewUa = ws.getUserAgentString();
+        ws.setUserAgentString(defaultWebViewUa + " AetherMobileApp/2.13");
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
@@ -883,11 +884,31 @@ public class MainActivity extends Activity {
         }
     }
 
+    private boolean isTunnlHostUrl(String url) {
+        if (url == null || url.isEmpty()) return false;
+        try {
+            Uri u = Uri.parse(url);
+            String h = u.getHost() == null ? "" : u.getHost().toLowerCase();
+            return h.equals("tunnl.gg") || h.endsWith(".tunnl.gg");
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     private void loadUrlWithWatchdog(final String url) {
         cancelPageLoadWatchdog();
         isSessionActive = false;
         lastLoadFailed = false;
         retriedPairOn401 = false;
+        if (webView != null) {
+            if (isTunnlHostUrl(url)) {
+                // Tunnl.gg only returns 307 warning redirect to "Mozilla/..." User-Agents.
+                // Using a clean non-Mozilla app UA bypasses 307 natively on BOTH fetch() AND new WebSocket()!
+                webView.getSettings().setUserAgentString("AetherMobileApp/2.13 Android");
+            } else if (defaultWebViewUa != null && !defaultWebViewUa.isEmpty()) {
+                webView.getSettings().setUserAgentString(defaultWebViewUa + " AetherMobileApp/2.13");
+            }
+        }
         pageLoadWatchdog = () -> {
             if (!isSessionActive && !isFinishing()
                     && (setupOverlay == null || setupOverlay.getVisibility() != View.VISIBLE)) {
@@ -1500,7 +1521,11 @@ public class MainActivity extends Activity {
                 req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
                 req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
                 req.addRequestHeader("serveo-skip-browser-warning", "true");
+                req.addRequestHeader("tunnl-skip-browser-warning", "true");
                 req.addRequestHeader("ngrok-skip-browser-warning", "true");
+                if (isTunnlHostUrl(apkUrl)) {
+                    req.addRequestHeader("User-Agent", "AetherMobileApp/2.13 Android");
+                }
                 pendingUpdateDownloadId = dm.enqueue(req);
                 Toast.makeText(MainActivity.this, "⬇️ 正在下载星屿 v" + targetVer + "（约 390 KB），下载完成后将自动弹出安装…", Toast.LENGTH_LONG).show();
             } catch (Exception e) {
@@ -1714,7 +1739,12 @@ public class MainActivity extends Activity {
                 if (sessionSid != null && !sessionSid.trim().isEmpty()) {
                     req.addRequestHeader("X-Aether-Session", sessionSid.trim());
                 }
-                if (webView != null) {
+                req.addRequestHeader("serveo-skip-browser-warning", "true");
+                req.addRequestHeader("tunnl-skip-browser-warning", "true");
+                req.addRequestHeader("ngrok-skip-browser-warning", "true");
+                if (isTunnlHostUrl(finalUrl)) {
+                    req.addRequestHeader("User-Agent", "AetherMobileApp/2.13 Android");
+                } else if (webView != null) {
                     req.addRequestHeader("User-Agent", webView.getSettings().getUserAgentString());
                 }
                 if (mimeType != null && !mimeType.isEmpty()) {

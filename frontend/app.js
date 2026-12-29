@@ -270,8 +270,13 @@ async function api(path, opts = {}) {
     baseHeaders["X-Aether-Client-Id"] = cid;
   }
   const sid = getStoredRemoteSid();
-  if (sid && isRemoteWebClient()) {
-    baseHeaders["X-Aether-Session"] = sid;
+  if (isRemoteWebClient()) {
+    if (sid) {
+      baseHeaders["X-Aether-Session"] = sid;
+    }
+    baseHeaders["serveo-skip-browser-warning"] = "true";
+    baseHeaders["tunnl-skip-browser-warning"] = "true";
+    baseHeaders["ngrok-skip-browser-warning"] = "true";
   }
   const mergedHeaders = { ...baseHeaders, ...(opts.headers || {}) };
   const res = await fetch(path, {
@@ -6027,9 +6032,20 @@ function enqueueLiveSpeech(engine, text) {
   const L = state.live;
   if (!L.active) return;
   const chosenVoice = state.selectedVoices[engine] || state.voiceConfig.default_voices?.[engine] || null;
+  const ttsHeaders = { "Content-Type": "application/json" };
+  const ttsCid = getOrCreateClientUid();
+  if (ttsCid) ttsHeaders["X-Aether-Client-Id"] = ttsCid;
+  if (isRemoteWebClient()) {
+    const ttsSid = getStoredRemoteSid();
+    if (ttsSid) ttsHeaders["X-Aether-Session"] = ttsSid;
+    ttsHeaders["serveo-skip-browser-warning"] = "true";
+    ttsHeaders["tunnl-skip-browser-warning"] = "true";
+    ttsHeaders["ngrok-skip-browser-warning"] = "true";
+  }
   const fetchPromise = fetch("/api/voice/tts", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
+    headers: ttsHeaders,
     body: JSON.stringify({ text, engine, voice: chosenVoice }),
   }).then((r) => (r.ok ? r.blob() : null)).catch(() => null);
 
@@ -6355,7 +6371,7 @@ function switchRightTab(tabName) {
   if (isMobileViewport()) {
     try { targetBtn.scrollIntoView({ inline: "center", block: "nearest", behavior: "smooth" }); } catch {}
   }
-  if (tabName === "files") loadFileExplorer(state.fsCurrentPath || "");
+  if (tabName === "files") loadFileExplorer(state.fsCurrentPath || "", { silent: Boolean(state.fsCurrentPath) });
   else if (tabName === "diff") refreshRoomWorktrees().then(() => refreshGitDiff()).catch(() => {});
   else if (tabName === "terminal") loadTerminalHistory().catch(() => {});
   else if (tabName === "memory") loadWorkspaceMemory().catch(() => {});
@@ -6763,6 +6779,26 @@ function installMobileTapGuard() {
       e.stopPropagation();
     }
   }, true);
+
+  // Suppress accidental long-press text selection / copy popups on sidebar & right-drawer UI chrome,
+  // while keeping code blocks, diffs, terminal output, document previews & form inputs 100% selectable!
+  const ALLOW_SELECT_SEL = "pre, code, .term-output, .diff-code, .code-box, input, textarea, .mem-editor, .fp-preview-body, .fp-code, .fp-doc, .fp-table";
+  const rightPanel = $("right-panel");
+  [sidebar, rightPanel].forEach((panel) => {
+    if (!panel) return;
+    panel.addEventListener("selectstart", (e) => {
+      if (!isMobileViewport()) return;
+      const el = e.target?.nodeType === 1 ? e.target : e.target?.parentElement;
+      if (el?.closest?.(ALLOW_SELECT_SEL)) return;
+      e.preventDefault();
+    });
+    panel.addEventListener("contextmenu", (e) => {
+      if (!isMobileViewport()) return;
+      const el = e.target?.nodeType === 1 ? e.target : e.target?.parentElement;
+      if (el?.closest?.(ALLOW_SELECT_SEL)) return;
+      e.preventDefault();
+    });
+  });
 }
 
 function setupMobileSwipeGestures() {
@@ -6772,7 +6808,11 @@ function setupMobileSwipeGestures() {
   const backdrop = $("mobile-sidebar-backdrop");
   if (!appEl || !sidebar || !rightPanel) return;
 
-  const RIGHT_TAB_ORDER = ["files", "preview", "diff", "terminal", "memory", "plugins"];
+  // Dynamically match exact DOM tab order (["files", "browser", "diff", "terminal", "memory", "plugins"])
+  const getRightTabOrder = () => {
+    const tabs = [...rightPanel.querySelectorAll(".rtab")].map((b) => b.dataset.tab).filter(Boolean);
+    return tabs.length ? tabs : ["files", "browser", "diff", "terminal", "memory", "plugins"];
+  };
 
   let tracking = false;
   let axis = null; // 'h' | 'v'
@@ -6804,9 +6844,8 @@ function setupMobileSwipeGestures() {
   const findRightHorizScroller = (target) => {
     let el = target;
     while (el && el !== rightPanel && el !== document.body) {
-      if (el.scrollWidth > el.clientWidth + 4) {
-        const ovx = getComputedStyle(el).overflowX;
-        if (ovx === "auto" || ovx === "scroll" || el.matches?.("pre, code, table, .term-output, .right-tabs, .fs-roots-bar, .fs-breadcrumbs")) {
+      if (!el.classList?.contains("rtab-body") && !el.classList?.contains("fs-entry-list") && el.scrollWidth > el.clientWidth + 4) {
+        if (el.matches?.("pre, code, table, .term-output, .diff-lines, .diff-review-host, .code-box, .right-tabs, .fs-roots-bar, .fs-breadcrumbs, .wt-switcher-bar")) {
           return el;
         }
       }
@@ -6885,8 +6924,9 @@ function setupMobileSwipeGestures() {
               return;
             }
           }
-          const curTab = document.querySelector(".rtab.active")?.dataset?.tab || "files";
-          const curIdx = Math.max(0, RIGHT_TAB_ORDER.indexOf(curTab));
+          const tabOrder = getRightTabOrder();
+          const curTab = document.querySelector(".rtab.active")?.dataset?.tab || tabOrder[0];
+          const curIdx = Math.max(0, tabOrder.indexOf(curTab));
           if (dx > 0 && curIdx === 0) {
             rightSwipeMode = "close_drawer";
             drawerW = rightPanel.getBoundingClientRect().width || Math.min(window.innerWidth * 0.88, 380);
@@ -6992,13 +7032,14 @@ function setupMobileSwipeGestures() {
       } else if (prevMode === "tab") {
         const tabCommit = Math.abs(dx) > 46 || (Math.abs(dx) > 24 && velocity > 0.32);
         if (tabCommit) {
-          const curTab = document.querySelector(".rtab.active")?.dataset?.tab || "files";
-          const curIdx = Math.max(0, RIGHT_TAB_ORDER.indexOf(curTab));
+          const tabOrder = getRightTabOrder();
+          const curTab = document.querySelector(".rtab.active")?.dataset?.tab || tabOrder[0];
+          const curIdx = Math.max(0, tabOrder.indexOf(curTab));
           const nextIdx = dx < 0
-            ? Math.min(RIGHT_TAB_ORDER.length - 1, curIdx + 1)
+            ? Math.min(tabOrder.length - 1, curIdx + 1)
             : Math.max(0, curIdx - 1);
           if (nextIdx !== curIdx) {
-            switchRightTab(RIGHT_TAB_ORDER[nextIdx]);
+            switchRightTab(tabOrder[nextIdx]);
           }
         }
       }
@@ -7453,6 +7494,7 @@ function openMobileMoreSheet() {
   });
   $("mob-act-review")?.addEventListener("click", () => {
     closeModal();
+    if (isMobileViewport()) closeMobileDrawer();
     setCrossReviewMode(!state.crossReviewMode);
   });
   $("mob-act-collab")?.addEventListener("click", async () => {
@@ -7959,15 +8001,20 @@ async function saveWorkspaceMemory() {
 // ---------- Built-in Browser Design Mode (Element Picker) ----------
 
 function loadBrowserPreviewUrl() {
+  const frame = $("browser-frame");
   let url = ($("browser-url")?.value || "").trim();
   if (!url) {
-    $("browser-frame").src = "about:blank";
+    if (frame) {
+      frame.src = "about:blank";
+      frame.classList.add("is-blank");
+    }
     return;
   }
   if (!/^https?:\/\//i.test(url)) {
     url = /^(?:localhost|127\.0\.0\.1|192\.168\.|10\.)/i.test(url) ? "http://" + url : "https://" + url;
     $("browser-url").value = url;
   }
+  if (frame) frame.classList.remove("is-blank");
   if (state.designMode) {
     $("browser-frame").src = `/api/browser/proxy?url=${encodeURIComponent(url)}&design=1`;
   } else {
@@ -10355,20 +10402,18 @@ function wireEvents() {
   };
   $("mobile-sidebar-backdrop")?.addEventListener("click", closeMobileDrawer);
   $("btn-mob-close-left")?.addEventListener("click", closeMobileDrawer);
-  $("btn-mob-search")?.addEventListener("click", () => { closeMobileDrawer(); openQuickSearchModal(); });
+  $("btn-mob-search")?.addEventListener("click", () => { openQuickSearchModal(); });
   $("btn-mob-theme-drawer")?.addEventListener("click", () => {
     const curLight = document.body.classList.contains("light");
     applyTheme(curLight ? "dark" : "light", { manual: true });
   });
   $("btn-host-switcher")?.addEventListener("click", () => {
-    if (isMobileViewport()) closeMobileDrawer();
     openMultiHostModal(false);
   });
   $("btn-mob-host-bar")?.addEventListener("click", () => {
-    closeMobileDrawer();
     openMultiHostModal(false);
   });
-  $("btn-mob-more-bar")?.addEventListener("click", () => { closeMobileDrawer(); openMobileMoreSheet(); });
+  $("btn-mob-more-bar")?.addEventListener("click", () => { openMobileMoreSheet(); });
   $("btn-mob-new-chat")?.addEventListener("click", () => openCreateRoomModal("group"));
   $("btn-mob-plus")?.addEventListener("click", openMobileQuickToolsSheet);
   $("btn-mobile-more")?.addEventListener("click", openMobileMoreSheet);

@@ -1989,7 +1989,7 @@ body:not(.light) .mini-btn.soft-primary:hover {
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 70;
+  z-index: 120;
 }
 
 .modal-card {
@@ -2092,7 +2092,7 @@ body:not(.light) .mini-btn.soft-primary:hover {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  z-index: 90;
+  z-index: 150;
   pointer-events: none;
 }
 
@@ -2107,7 +2107,7 @@ body:not(.light) .mini-btn.soft-primary:hover {
   max-width: 340px;
 }
 
-.lightbox { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.84); backdrop-filter: blur(6px); display: flex; align-items: center; justify-content: center; z-index: 80; cursor: zoom-out; }
+.lightbox { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.84); backdrop-filter: blur(6px); display: flex; align-items: center; justify-content: center; z-index: 140; cursor: zoom-out; }
 .lightbox img { max-width: 90vw; max-height: 90vh; border-radius: 12px; }
 
 /* ---------- Online Updater Modal ---------- */
@@ -5025,6 +5025,57 @@ body:not(.light) .dev-mode-tag.mesh { color: #fbbf24; }
     display: flex !important;
     transform: translate3d(104%, 0, 0);
     pointer-events: none !important;
+  }
+  .right-panel {
+    touch-action: pan-y;
+  }
+  .right-panel pre,
+  .right-panel .term-output,
+  .right-panel .diff-lines,
+  .right-panel .code-box,
+  .right-panel .right-tabs,
+  .right-panel .fs-roots-bar,
+  .right-panel .fs-breadcrumbs,
+  .right-panel .wt-switcher-bar {
+    touch-action: pan-x pan-y;
+  }
+  .right-panel .browser-frame.is-blank {
+    pointer-events: none;
+  }
+  /* Disable unwanted long-press text selection / copy menu on sidebar & right-drawer UI chrome */
+  .right-panel,
+  .right-panel *,
+  .sidebar,
+  .sidebar * {
+    -webkit-user-select: none !important;
+    user-select: none !important;
+    -webkit-touch-callout: none !important;
+  }
+  /* Allow text selection & copy ONLY for code, diffs, terminal output, document previews & form inputs */
+  .right-panel pre,
+  .right-panel pre *,
+  .right-panel code,
+  .right-panel code *,
+  .right-panel .term-output,
+  .right-panel .term-output *,
+  .right-panel .diff-code,
+  .right-panel .diff-code *,
+  .right-panel .code-box,
+  .right-panel .code-box *,
+  .right-panel input,
+  .right-panel textarea,
+  .right-panel .mem-editor,
+  .fp-preview-body,
+  .fp-preview-body *,
+  .fp-code,
+  .fp-code *,
+  .fp-doc,
+  .fp-doc *,
+  .fp-table,
+  .fp-table * {
+    -webkit-user-select: text !important;
+    user-select: text !important;
+    -webkit-touch-callout: default !important;
   }
 
   /* Spacious Chat Reading Experience */

@@ -2,6 +2,18 @@
 
 记录「星屿 · Aether」从初始版本到当前版本的完整迭代历程。
 
+## v2.13.1 (2026-12-29)
+- **彻底修复 `Tunnl.gg` 扫码能进工作台但 API 报 `Failed to fetch`、电脑显示 `实时在线: 0 台`、功能不可用**：
+  - 根因：`Tunnl.gg` 会在浏览器 UA 且未携带 `tunnl-skip-browser-warning` 时对所有后续 `fetch("/api/...")` 和 `new WebSocket("/ws")` 返回跨域 `HTTP 307` 重定向至 `https://tunnl.gg/#/warning`，导致 `fetch` 触发 CORS `Failed to fetch`、WebSocket 无法建立（电脑端实时在线始终为 `0 台`）；
+  - 修复：前端 `api()` 与语音 TTS 请求全面自动携带 `tunnl-skip-browser-warning` / `serveo-skip-browser-warning` / `ngrok-skip-browser-warning` 请求头；安卓 App（`Aether-Android-v2.13.1.apk`）在连接 `*.tunnl.gg` 时自动启用纯净非 `Mozilla/` 原生应用 UA，令 `WebSocket`、`fetch`、文件下载与 App 内更新 100% 原生直通零 307，实时在线计数与全部操控恢复如局域网般顺畅。
+- **彻底修复手机端右侧栏滑动切换页签不工作（`文件 ↔ 视窗 ↔ 变更 ↔ 终端 ↔ 记忆 ↔ 配额`）**：
+  - 根因：页签顺序表中「视窗」的真实 tab ID 为 `browser` 而非 `preview`，导致从「文件 → 视窗」「视窗 → 变更」以及「变更 → 视窗」全部失效，同时空白 `视窗` iframe 也会吞掉触摸滑动事件；
+  - 修复：改为直接从 DOM 动态读取页签顺序，空白 `视窗` iframe 自动穿透触摸事件，同时收紧横向滚动容器识别范围（仅代码/终端/Diff/标签条先滚到底再切换页签），全 6 个页签左右无缝顺滑切换。
+- **手机端侧边栏禁止界面控件长按误选复制（保留代码与文档预览可复制）**：
+  - 右侧栏与左侧栏内的按钮、页签与文件列表 UI（如「最新」「上传」、文件名行等）全面禁止移动端长按选中文字与系统复制弹窗；仅在代码/终端输出/Diff/文档预览（`.fp-preview-body`）及输入框内保留自由划词与复制。
+- **全面审计并修复侧边栏内打开弹窗时意外收起侧边栏**：
+  - 左侧栏顶部「登录情况 / 多主机切换」、底部「主机 / 更多」、顶部「搜索」、伙伴详情以及右侧栏文件预览/检查点/Git 操作等全部弹窗均**不再收起底层侧边栏**，同时提升弹窗层级（`z-index: 120`）确保始终稳居侧边栏之上；关闭或下滑收起弹窗后直接回到原侧边栏状态。
+
 ## v2.13.0 (2026-12-29)
 - **彻底根治「热更新重启后 Serveo / ngrok 固定域名被旧进程占用」**：
   - 所有托管公网隧道（`ssh` / `ngrok` / `cloudflared`）统一写入 `tunnel.pid`，在执行在线更新重启前主动优雅停止隧道，并在新版本启动与开启隧道前自动清理任何残留进程，更新重启后再也不会撞上 `already online` 或 `remote port forwarding failed for listen port 80`。
