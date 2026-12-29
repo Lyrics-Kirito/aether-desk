@@ -230,7 +230,7 @@ def get_serveo_register_url() -> str:
     return "https://console.serveo.net/ssh/keys"
 
 
-def _extract_meaningful_error(lines: list[str], provider: str) -> str:
+def _extract_meaningful_error(lines: list[str], provider: str, serveo_subdomain: str = "") -> str:
     """Parse provider errors cleanly into concise, actionable Chinese messages."""
     joined_all = "\n".join(lines)
     if provider == "ngrok":
@@ -247,6 +247,8 @@ def _extract_meaningful_error(lines: list[str], provider: str) -> str:
                 pass
         all_err = "\n".join(err_msgs) + "\n" + joined_all
         low_err = all_err.lower()
+        if "err_ngrok_334" in low_err or "already online" in low_err:
+            return "你的 ngrok 静态域名正在另一处运行（例如另一台电脑、命令行窗口或刚关闭尚未释放）。请先关闭另一处的 ngrok（或打开 dashboard.ngrok.com/endpoints 停止旧会话）后再点开启"
         if "err_ngrok_105" in low_err or "authentication failed" in low_err or "not a valid authtoken" in low_err or "invalid authtoken" in low_err:
             return "ngrok Authtoken 无效（不是账号 ID 也不是域名）。请点「📖 详细配置教程」按步骤复制控制台左侧 Your Authtoken 中的密钥"
         if any(k in low_err for k in ("err_ngrok_313", "err_ngrok_3200", "err_ngrok_322", "not bound to your account", "failed to bind domain", "invalid domain")):
@@ -256,6 +258,10 @@ def _extract_meaningful_error(lines: list[str], provider: str) -> str:
         if err_msgs:
             clean = err_msgs[-1].replace("\r", " ").replace("\n", " ").strip()
             return f"ngrok 连接失败：{clean[:160]}"
+    if provider == "serveo" and "remote port forwarding failed" in joined_all.lower():
+        if serveo_subdomain:
+            return f"Serveo 子域名「{serveo_subdomain}.serveo.net」已被占用，或上次刚断开正在服务端释放（请等 5~10 秒重试，或换一个更独特的前缀；清空前缀即可自动分配）"
+        return "Serveo 节点暂时繁忙（端口转发失败），请稍后重试"
     if "429" in joined_all and provider == "cloudflare":
         return "Cloudflare 匿名隧道对当前网络触发了限流，建议改用 Serveo 或配置固定隧道"
     filtered = [
@@ -980,6 +986,34 @@ class PublicTunnelManager:
                 last_err = str(exc)
         raise RuntimeError(f"自动下载 ngrok 失败（{last_err}）")
 
+    def _cleanup_stale_managed_ngrok(self) -> None:
+        """Terminate any orphaned `ngrok` process left behind by a previous crashed/hot-restarted Aether session."""
+        pid_file = get_data_dir() / "tools" / "ngrok.pid"
+        if not pid_file.is_file():
+            return
+        try:
+            raw_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            pid_file.unlink(missing_ok=True)
+            if raw_pid <= 0 or raw_pid == os.getpid():
+                return
+            if is_windows():
+                subprocess.run(
+                    ["taskkill", "/PID", str(raw_pid), "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                )
+            else:
+                import signal
+                os.kill(raw_pid, signal.SIGTERM)
+            time.sleep(0.5)
+        except Exception:
+            try:
+                pid_file.unlink(missing_ok=True)
+            except Exception:
+                pass
+
     def _spawn_ngrok(self, local_port: int) -> tuple[subprocess.Popen[str] | None, str, list[str]]:
         """Run ngrok v3 HTTP tunnel with user's free authtoken & optional free permanent static domain (24h zero-drop!)."""
         token = sanitize_ngrok_authtoken(self._ngrok_authtoken)
@@ -987,6 +1021,7 @@ class PublicTunnelManager:
         if tok_err:
             raise RuntimeError(tok_err)
         bin_path = self._ensure_ngrok_binary()
+        self._cleanup_stale_managed_ngrok()
         domain = sanitize_ngrok_domain(self._ngrok_domain)
         with self._lock:
             self._state = "starting"
@@ -1022,6 +1057,12 @@ class PublicTunnelManager:
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
         proc = subprocess.Popen(cmd, **popen_kwargs)
+        try:
+            pid_file = get_data_dir() / "tools" / "ngrok.pid"
+            pid_file.parent.mkdir(parents=True, exist_ok=True)
+            pid_file.write_text(str(proc.pid), encoding="utf-8")
+        except Exception:
+            pass
         found_url = ""
         found_evt = threading.Event()
         tail_lines: list[str] = []
@@ -1278,77 +1319,95 @@ class PublicTunnelManager:
             for cand in plan:
                 if self._cancel_event.is_set():
                     raise RuntimeError("已取消开启公网穿透")
-                with self._lock:
-                    self._state = "starting"
-                    self._download_stage = "正在建立公网连接…"
-                self._emit_change()
-
-                try:
-                    if cand in ("localhost_run", "serveo"):
-                        proc, url, tail = self._spawn_ssh_provider(cand, int(local_port))
-                    elif cand == "cloudflare_token":
-                        proc, url, tail = self._spawn_cloudflare_named(int(local_port))
-                    elif cand == "ngrok":
-                        proc, url, tail = self._spawn_ngrok(int(local_port))
-                    else:
-                        proc, url, tail = self._spawn_cloudflare(int(local_port))
-                except Exception as exc:
+                max_tries = 3 if cand == "serveo" else (2 if cand == "ngrok" else 1)
+                last_cand_err = ""
+                for attempt in range(1, max_tries + 1):
                     if self._cancel_event.is_set():
-                        raise
-                    errors.append(f"{cand}: {exc}")
-                    continue
+                        raise RuntimeError("已取消开启公网穿透")
+                    if attempt > 1:
+                        wait_s = 2.2 if cand == "ngrok" else 1.5
+                        with self._lock:
+                            self._state = "starting"
+                            self._download_stage = f"正在重试建立公网连接（第 {attempt}/{max_tries} 次）…"
+                        self._emit_change()
+                        if self._cancel_event.wait(wait_s):
+                            raise RuntimeError("已取消开启公网穿透")
+                    else:
+                        with self._lock:
+                            self._state = "starting"
+                            self._download_stage = "正在建立公网连接…"
+                        self._emit_change()
 
-                if proc is not None and url and proc.poll() is None:
-                    # Inspect Serveo subdomain status so users immediately know if key binding or another prefix is needed!
-                    sub_status = ""
-                    sub_notice = ""
-                    reg_url = ""
-                    if cand == "serveo" and self._serveo_subdomain:
-                        joined_tail = "\n".join(tail)
-                        assigned_host = (urlsplit(url).hostname or "").lower()
-                        expected_prefix = f"{self._serveo_subdomain.lower()}."
-                        m_reg = re.search(r"https://console\.serveo\.net/ssh/keys\?add=[^\s]+", joined_tail)
-                        if m_reg:
-                            reg_url = m_reg.group(0).strip()
-                        if assigned_host.startswith(expected_prefix):
-                            sub_status = "active"
-                        elif "register your ssh public key" in joined_tail.lower() or m_reg:
-                            sub_status = "needs_key_register"
-                            if not reg_url:
-                                reg_url = get_serveo_register_url()
-                            sub_notice = f"本机密钥尚未在 Serveo 绑定，当前暂用临时网址。点击下方按钮绑定一次后即可启用 {self._serveo_subdomain}.serveo.net"
+                    try:
+                        if cand in ("localhost_run", "serveo"):
+                            proc, url, tail = self._spawn_ssh_provider(cand, int(local_port))
+                        elif cand == "cloudflare_token":
+                            proc, url, tail = self._spawn_cloudflare_named(int(local_port))
+                        elif cand == "ngrok":
+                            proc, url, tail = self._spawn_ngrok(int(local_port))
                         else:
-                            sub_status = "taken"
-                            sub_notice = f"子域名「{self._serveo_subdomain}」已被他人占用，当前暂用临时网址，请换一个更独特的名称（例如加上数字）"
+                            proc, url, tail = self._spawn_cloudflare(int(local_port))
+                    except Exception as exc:
+                        if self._cancel_event.is_set():
+                            raise
+                        last_cand_err = str(exc)
+                        break
 
-                    with self._lock:
-                        self._download_stage = "正在确认连接就绪…"
-                    self._emit_change()
-                    self._wait_tunnel_externally_ready(proc, url)
-                    with self._lock:
-                        if self._cancel_event.is_set() or proc.poll() is not None:
-                            self._terminate_proc(proc)
-                            if self._cancel_event.is_set():
-                                raise RuntimeError("已取消开启公网穿透")
-                            errors.append(f"{cand}: 隧道进程意外退出")
-                            continue
-                        self._proc = proc
-                        self._provider = cand
-                        self._public_url = url
-                        self._serveo_subdomain_status = sub_status
-                        self._serveo_notice = sub_notice
-                        if reg_url:
-                            self._serveo_register_url = reg_url
-                        self._state = "running"
-                        self._error = ""
-                        self._started_at = time.time()
-                        self._last_health_ok_at = self._started_at
-                        self._download_stage = ""
-                    self._start_health_monitor(proc, url)
-                    self._emit_change()
-                    return self.get_state()
+                    if proc is not None and url and proc.poll() is None:
+                        sub_status = ""
+                        sub_notice = ""
+                        reg_url = ""
+                        if cand == "serveo" and self._serveo_subdomain:
+                            joined_tail = "\n".join(tail)
+                            assigned_host = (urlsplit(url).hostname or "").lower()
+                            expected_prefix = f"{self._serveo_subdomain.lower()}."
+                            m_reg = re.search(r"https://console\.serveo\.net/ssh/keys\?add=[^\s]+", joined_tail)
+                            if m_reg:
+                                reg_url = m_reg.group(0).strip()
+                            if assigned_host.startswith(expected_prefix):
+                                sub_status = "active"
+                            elif "register your ssh public key" in joined_tail.lower() or m_reg:
+                                sub_status = "needs_key_register"
+                                if not reg_url:
+                                    reg_url = get_serveo_register_url()
+                                sub_notice = f"本机密钥尚未在 Serveo 绑定，当前暂用临时网址。点击下方按钮绑定一次后即可启用 {self._serveo_subdomain}.serveo.net"
+                            else:
+                                sub_status = "taken"
+                                sub_notice = f"子域名「{self._serveo_subdomain}」已被他人占用，当前暂用临时网址，请换一个更独特的名称（例如加上数字）"
 
-                errors.append(_extract_meaningful_error(tail, cand))
+                        with self._lock:
+                            self._download_stage = "正在确认连接就绪…"
+                        self._emit_change()
+                        self._wait_tunnel_externally_ready(proc, url)
+                        with self._lock:
+                            if self._cancel_event.is_set() or proc.poll() is not None:
+                                self._terminate_proc(proc)
+                                if self._cancel_event.is_set():
+                                    raise RuntimeError("已取消开启公网穿透")
+                                last_cand_err = "公网隧道建立后意外中断，请重试"
+                                continue
+                            self._proc = proc
+                            self._provider = cand
+                            self._public_url = url
+                            self._serveo_subdomain_status = sub_status
+                            self._serveo_notice = sub_notice
+                            if reg_url:
+                                self._serveo_register_url = reg_url
+                            self._state = "running"
+                            self._error = ""
+                            self._started_at = time.time()
+                            self._last_health_ok_at = self._started_at
+                            self._download_stage = ""
+                        self._start_health_monitor(proc, url)
+                        self._emit_change()
+                        return self.get_state()
+
+                    last_cand_err = _extract_meaningful_error(tail, cand, serveo_subdomain=self._serveo_subdomain)
+                    # Only retry ngrok on transient `already online` (freshly-closed endpoint releasing in cloud)
+                    if cand == "ngrok" and "另一处运行" not in last_cand_err:
+                        break
+                if last_cand_err:
+                    errors.append(last_cand_err)
 
             msg = "；".join(e for e in errors if e) or "所有公网穿透线路均暂不可用"
             raise RuntimeError(f"未能建立公网隧道（{msg}）。")
@@ -1377,5 +1436,9 @@ class PublicTunnelManager:
             self._last_health_ok_at = 0.0
             self._reconnect_attempt = 0
         self._terminate_proc(proc)
+        try:
+            (get_data_dir() / "tools" / "ngrok.pid").unlink(missing_ok=True)
+        except Exception:
+            pass
         self._emit_change()
         return self.get_state()

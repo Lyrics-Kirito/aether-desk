@@ -1059,7 +1059,7 @@ function setEnginesRefreshUi(mode, text = "") {
       hint.classList.remove("hidden");
       hint.classList.add("done");
       state.refreshHintTimer = setTimeout(() => {
-        if (!state.enginesRefreshing && !state.engines.antigravity?.starting) {
+        if (!state.enginesRefreshing && !state.engines.antigravity?.starting && !state.engines.codex?.starting) {
           hint.classList.add("hidden");
           hint.classList.remove("done");
         }
@@ -1147,7 +1147,7 @@ function applyEnginesPayload(data, vcfg = null, opts = {}) {
     setEnginesRefreshUi("done", "已更新");
     showToast(`已刷新全部伙伴状态（在线 ${onlineCnt} / 6）`, 2400);
   } else if (!state.enginesRefreshing) {
-    if (state.engines.antigravity?.starting) {
+    if (state.engines.antigravity?.starting || state.engines.codex?.starting) {
       setEnginesRefreshUi("loading", "连接中…");
     } else {
       setEnginesRefreshUi("idle");
@@ -1221,6 +1221,10 @@ function renderEngineCards() {
       pill.textContent = cInst.pill;
       pill.className = "dot-pill warn";
       $("meta-codex").textContent = cInst.meta;
+    } else if (c.starting) {
+      pill.textContent = "…";
+      pill.className = "dot-pill loading";
+      $("meta-codex").textContent = "连接中…";
     } else {
       pill.textContent = c.ready ? (c.auth_mode === "chatgpt" ? "账号" : c.auth_mode === "api" ? "已连" : "未登") : "离线";
       pill.className = `dot-pill ${c.ready ? (c.auth_mode === "logged_out" ? "warn" : "ok") : "err"}`;
@@ -7839,7 +7843,7 @@ async function openRemoteAccessModal(silentRefresh = false) {
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             <input id="remote-ngrok-token" class="auth-input" type="password" style="flex:1;min-width:160px" placeholder="${tunnel.ngrok_configured ? "已保存 Authtoken（留空不变，或粘贴新密钥覆盖）" : "粘贴 ngrok Authtoken（点上方教程查看复制位置）"}" />
             ${tunnel.ngrok_configured ? `<button type="button" id="btn-clear-ngrok" class="mini-btn ghost">清除</button>` : ""}
-            <button type="button" id="btn-save-ngrok" class="mini-btn">保存并开启</button>
+            <button type="button" id="btn-save-ngrok" class="mini-btn soft-primary">保存并开启</button>
           </div>
         </div>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:10px;padding-top:8px;border-top:1px solid var(--border-hairline)">
@@ -7849,7 +7853,7 @@ async function openRemoteAccessModal(silentRefresh = false) {
         <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">
           <input id="remote-serveo-sub" class="auth-input" style="flex:1;min-width:140px" placeholder="专属前缀（避开常见词，如 nick-aether88）" value="${escapeHtml(tunnel.serveo_subdomain || "")}" />
           ${tunnel.serveo_subdomain ? `<button type="button" id="btn-clear-serveo-sub" class="mini-btn ghost">清除</button>` : ""}
-          <button type="button" id="btn-save-serveo-sub" class="mini-btn">保存并启用</button>
+          <button type="button" id="btn-save-serveo-sub" class="mini-btn soft-primary">保存并启用</button>
         </div>
       </details>`
     : "";
@@ -7894,7 +7898,7 @@ async function openRemoteAccessModal(silentRefresh = false) {
         <div class="auth-panel" style="display:flex;flex-direction:column;gap:10px;line-height:1.55">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
             <strong>🏠 局域网零延迟直连</strong>
-            <button type="button" id="btn-lan-start" class="mini-btn">🏠 开启局域网直连</button>
+            <button type="button" id="btn-lan-start" class="mini-btn soft-primary">🏠 开启局域网直连</button>
           </div>
           <div class="muted-text" style="font-size:12px">
             开启后生成本机局域网配对二维码与链接，同 Wi-Fi 下的手机 App 或其他电脑浏览器均可极速直连（与公网穿透、异地组网互不冲突）。
@@ -7913,7 +7917,7 @@ async function openRemoteAccessModal(silentRefresh = false) {
         ? `<div style="width:100%;padding:8px 10px;border-radius:9px;background:rgba(217,119,6,0.10);border:1px solid rgba(217,119,6,0.28);font-size:12px;line-height:1.5;display:flex;flex-direction:column;gap:6px">
              <div>⚠️ 本机密钥尚未在 Serveo 绑定，当前暂用临时地址。点下方按钮登录绑定一次后即可启用 <code>${escapeHtml(tunnel.serveo_subdomain)}.serveo.net</code>：</div>
              <div style="display:flex;gap:6px;flex-wrap:wrap">
-               <button type="button" id="btn-banner-bind-serveo" class="mini-btn">🔑 一键前往绑定</button>
+               <button type="button" id="btn-banner-bind-serveo" class="mini-btn soft-primary">🔑 一键前往绑定</button>
                <button type="button" id="btn-banner-retry-serveo" class="mini-btn ghost">已绑定，立即生效</button>
              </div>
            </div>`
@@ -7945,7 +7949,7 @@ async function openRemoteAccessModal(silentRefresh = false) {
           </div>
           <div class="remote-url-box">
             <input id="remote-pub-pair-url" class="auth-input" type="text" readonly value="${escapeHtml(tunnel.pair_url || "")}" />
-            <button type="button" id="btn-remote-copy-pub" class="mini-btn">复制公网链接</button>
+            <button type="button" id="btn-remote-copy-pub" class="mini-btn soft-primary">复制公网链接</button>
           </div>
           ${renderPairedDevicesBlock()}
           ${fixed24hBlock}
@@ -7969,6 +7973,7 @@ async function openRemoteAccessModal(silentRefresh = false) {
     } else {
       const selProv = state.remoteTunnelProvider || (tunnel.ngrok_configured ? "ngrok" : "serveo");
       const showClearNgrokInErr = Boolean(tunnel.error && tunnel.ngrok_configured && /ngrok/i.test(tunnel.error));
+      const showNgrokEndpointsBtn = Boolean(tunnel.error && /endpoints|另一处运行|already online/i.test(tunnel.error));
       tabContent = `
         <div class="auth-panel" style="display:flex;flex-direction:column;gap:10px;line-height:1.55">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
@@ -7981,14 +7986,17 @@ async function openRemoteAccessModal(silentRefresh = false) {
           ${tunnel.error ? `
             <div style="color:var(--err-dot);font-size:12px;padding:8px 10px;border-radius:8px;background:rgba(214,76,76,0.10);display:flex;flex-direction:column;gap:6px">
               <div>⚠️ ${escapeHtml(tunnel.error)}</div>
-              ${showClearNgrokInErr ? `<div><button type="button" id="btn-err-clear-ngrok" class="mini-btn ghost" style="font-size:11.5px">清除当前 ngrok 配置</button></div>` : ""}
+              ${(showClearNgrokInErr || showNgrokEndpointsBtn) ? `<div style="display:flex;gap:6px;flex-wrap:wrap">
+                ${showNgrokEndpointsBtn ? `<button type="button" id="btn-err-ngrok-endpoints" class="mini-btn ghost" style="font-size:11.5px">打开 ngrok 会话管理 ↗</button>` : ""}
+                ${showClearNgrokInErr ? `<button type="button" id="btn-err-clear-ngrok" class="mini-btn ghost" style="font-size:11.5px">清除当前 ngrok 配置</button>` : ""}
+              </div>` : ""}
             </div>` : ""}
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
             <div style="display:flex;align-items:center;gap:6px">
               <span class="muted-text" style="font-size:12px">穿透线路</span>
               ${renderTunnelProviderSelect(selProv, "remote-tunnel-provider")}
             </div>
-            <button type="button" id="btn-tunnel-start" class="mini-btn">🌍 开启公网穿透</button>
+            <button type="button" id="btn-tunnel-start" class="mini-btn soft-primary">🌍 开启公网穿透</button>
           </div>
           ${fixed24hBlock}
         </div>`;
@@ -8009,7 +8017,7 @@ async function openRemoteAccessModal(silentRefresh = false) {
             <input id="remote-cf-token" class="auth-input" type="password" placeholder="${tunnel.cf_tunnel_configured ? "已保存 Token（留空不变，或粘贴新 Token 覆盖）" : "粘贴 Cloudflare Tunnel Token（eyJ...）"}" />
             <div style="display:flex;gap:6px;justify-content:flex-end">
               ${tunnel.cf_tunnel_configured ? `<button type="button" id="btn-cf-token-clear" class="mini-btn ghost">清除</button>` : ""}
-              <button type="button" id="btn-cf-token-save" class="mini-btn">保存并开启隧道</button>
+              <button type="button" id="btn-cf-token-save" class="mini-btn soft-primary">保存并开启隧道</button>
             </div>
           </div>
         </details>`
@@ -8025,7 +8033,7 @@ async function openRemoteAccessModal(silentRefresh = false) {
             ${!isRemoteWebClient() ? `<button type="button" class="mini-btn ghost btn-open-tunnel-guide" style="font-size:11.5px">📖 教程</button>` : ""}
             ${customOn
               ? `<button type="button" id="btn-custom-stop" class="mini-btn ghost" style="color:var(--err-dot)">关闭组网访问</button>`
-              : `<button type="button" id="btn-custom-start" class="mini-btn">🔗 开启组网访问</button>`}
+              : `<button type="button" id="btn-custom-start" class="mini-btn soft-primary">🔗 开启组网访问</button>`}
           </div>
         </div>
         <div class="muted-text" style="font-size:12px;line-height:1.55">
@@ -8453,6 +8461,9 @@ async function openRemoteAccessModal(silentRefresh = false) {
   };
   $("btn-clear-ngrok")?.addEventListener("click", clearNgrokConfig);
   $("btn-err-clear-ngrok")?.addEventListener("click", clearNgrokConfig);
+  $("btn-err-ngrok-endpoints")?.addEventListener("click", () =>
+    openOfficialLink("https://dashboard.ngrok.com/endpoints")
+  );
 
   $("btn-save-ngrok")?.addEventListener("click", async (e) => {
     const dom = ($("remote-ngrok-domain")?.value || "").trim();
@@ -10568,7 +10579,7 @@ async function init() {
     // Quietly fill any uncached items in background without showing "加载中" flicker
     setTimeout(() => {
       const bg = [];
-      if (!boot.engines || boot.engines.antigravity?.starting) bg.push(loadEngines());
+      if (!boot.engines || boot.engines.antigravity?.starting || boot.engines.codex?.starting) bg.push(loadEngines());
       if (!isRemoteWebClient()) {
         bg.push(loadUpdateState());
         bg.push(api("/api/hosts").then((r) => { state.savedHostsCount = (r?.hosts || []).length; renderHostSwitcherPill(); }).catch(() => {}));

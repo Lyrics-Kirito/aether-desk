@@ -648,19 +648,25 @@ cli_installer = CliInstallerManager(
 )
 
 
+_server_boot_ts: float = time.monotonic()
 _warmup_agy_task: asyncio.Task[None] | None = None
 _warmup_agy_booting: bool = False
 _warmup_agy_done_evt: asyncio.Event | None = None
+_warmup_codex_booting: bool = False
+_warmup_codex_done_evt: asyncio.Event | None = None
 _bg_pool_refresh_task: asyncio.Task[None] | None = None
 
 
 @app.on_event("startup")
 async def on_startup() -> None:
-    global _warmup_agy_task, _warmup_agy_booting, _warmup_agy_done_evt
+    global _server_boot_ts, _warmup_agy_task, _warmup_agy_booting, _warmup_agy_done_evt, _warmup_codex_booting, _warmup_codex_done_evt
+    _server_boot_ts = time.monotonic()
     remote_access.attach_loop(asyncio.get_running_loop())
-    # Warm up native runtimes in background so UI loads instantaneously
+    # Warm up native runtimes in background so UI loads instantaneously without flashing false offline/timeouts
     _warmup_agy_booting = True
     _warmup_agy_done_evt = asyncio.Event()
+    _warmup_codex_booting = True
+    _warmup_codex_done_evt = asyncio.Event()
     _warmup_agy_task = asyncio.create_task(_warmup_agy())
     asyncio.create_task(_warmup_rest())
     asyncio.create_task(_auto_check_update_on_boot())
@@ -681,6 +687,13 @@ def _finish_agy_boot_phase() -> None:
     _warmup_agy_booting = False
     if _warmup_agy_done_evt is not None and not _warmup_agy_done_evt.is_set():
         _warmup_agy_done_evt.set()
+
+
+def _finish_codex_boot_phase() -> None:
+    global _warmup_codex_booting
+    _warmup_codex_booting = False
+    if _warmup_codex_done_evt is not None and not _warmup_codex_done_evt.is_set():
+        _warmup_codex_done_evt.set()
 
 
 async def _warmup_agy() -> None:
@@ -725,9 +738,14 @@ async def _warmup_agy() -> None:
 
 async def _warmup_rest() -> None:
     try:
-        await codex.ensure_started()
-    except Exception:
-        pass
+        try:
+            await codex.ensure_started()
+        except Exception:
+            pass
+    finally:
+        _finish_codex_boot_phase()
+    # Immediately push warm Codex status to connected UI so startup `…` flips to `已连` with zero manual refresh!
+    await _warm_engines_status_cache()
     other_engines = [eng for eng in SUPPORTED_ENGINES if eng != "antigravity"]
     await asyncio.gather(
         *(account_pool.refresh_all_profiles(eng) for eng in other_engines),
@@ -829,17 +847,44 @@ async def ws_endpoint(ws: WebSocket) -> None:
 # ---------- Engine Status & Native Auth ----------
 
 @app.get("/api/engines/status")
-async def engines_status(refresh: bool = False, _bypass_stale: bool = False) -> dict[str, Any]:
+async def engines_status(
+    request: Request = None,  # type: ignore[assignment]
+    refresh: bool = False,
+    _bypass_stale: bool = False,
+) -> dict[str, Any]:
     global _engines_status_cache, _engines_status_cache_ts
+    is_local_req = True if request is None else _is_req_local(request)
     if not refresh and not _bypass_stale:
         fresh = _get_cached_engines_snapshot(allow_stale=False)
-        if fresh is not None and not (fresh.get("antigravity") or {}).get("starting"):
+        if fresh is not None and not (fresh.get("antigravity") or {}).get("starting") and not (fresh.get("codex") or {}).get("starting"):
             return fresh
         # Stale-while-revalidate: serve last-known live snapshot instantly & refresh quietly in background
         stale = _get_cached_engines_snapshot(allow_stale=True)
-        if stale is not None and not (stale.get("antigravity") or {}).get("starting"):
+        if stale is not None and not (stale.get("antigravity") or {}).get("starting") and not (stale.get("codex") or {}).get("starting"):
             _schedule_bg_engines_warm()
             return stale
+
+    # Local desktop cold starts (WSL2 / Node / Language Server) need generous headroom (24s);
+    # remote public-tunnel manual refreshes stay isolated at 12s so one bad engine never hangs remote UI.
+    eng_timeout = 24.0 if is_local_req else 12.0
+    in_cold_boot = (time.monotonic() - _server_boot_ts) < 35.0
+
+    async def _get_codex() -> dict[str, Any]:
+        if not refresh and _warmup_codex_booting and _warmup_codex_done_evt is not None:
+            try:
+                await asyncio.wait_for(_warmup_codex_done_evt.wait(), timeout=1.8)
+            except asyncio.TimeoutError:
+                return {
+                    "engine": "codex",
+                    "ready": False,
+                    "starting": True,
+                    "provider": codex.provider,
+                    "models": getattr(codex, "_models", []) or [],
+                    "error": None,
+                }
+            except Exception:
+                pass
+        return await codex.get_status()
 
     async def _get_agy() -> dict[str, Any]:
         # During cold startup (especially WSL 2 cold boot), wait briefly so warm starts resolve in 1 shot,
@@ -867,27 +912,59 @@ async def engines_status(refresh: bool = False, _bypass_stale: bool = False) -> 
                 pass
         return await agy.get_status(force_refresh=refresh)
 
+    codex_timed_out = False
+    agy_timed_out = False
+
     async def _safe_codex() -> dict[str, Any]:
+        nonlocal codex_timed_out
         try:
-            return await asyncio.wait_for(codex.get_status(), timeout=8.0)
-        except Exception as exc:
+            return await asyncio.wait_for(_get_codex(), timeout=eng_timeout)
+        except Exception:
+            codex_timed_out = True
             prev = (_engines_status_cache or {}).get("codex")
-            if isinstance(prev, dict):
-                return {**prev, "error": str(exc) or "查询超时"}
-            return {"engine": "codex", "ready": False, "error": "连接 Codex 引擎超时…"}
+            if isinstance(prev, dict) and prev.get("ready"):
+                _schedule_bg_engines_warm()
+                return dict(prev)
+            if in_cold_boot and not refresh:
+                _schedule_bg_engines_warm()
+                return {
+                    "engine": "codex",
+                    "ready": False,
+                    "starting": True,
+                    "provider": codex.provider,
+                    "models": getattr(codex, "_models", []) or [],
+                    "error": None,
+                }
+            return {"engine": "codex", "ready": False, "starting": False, "error": "连接 Codex 引擎超时，请点右上角刷新重试"}
 
     async def _safe_agy() -> dict[str, Any]:
+        nonlocal agy_timed_out
         try:
-            return await asyncio.wait_for(_get_agy(), timeout=8.0)
+            return await asyncio.wait_for(_get_agy(), timeout=eng_timeout)
         except Exception:
+            agy_timed_out = True
             prev = (_engines_status_cache or {}).get("antigravity")
-            if isinstance(prev, dict):
-                return {**prev, "ready": False, "starting": False, "error": "连接 Antigravity 引擎超时…"}
-            return {"engine": "antigravity", "ready": False, "starting": False, "error": "连接 Antigravity 引擎超时…"}
+            if isinstance(prev, dict) and prev.get("ready"):
+                _schedule_bg_engines_warm()
+                return dict(prev)
+            if in_cold_boot and not refresh:
+                _schedule_bg_engines_warm()
+                win_cli = find_agy_exe()
+                return {
+                    "engine": "antigravity",
+                    "ready": False,
+                    "starting": True,
+                    "is_wsl": bool(agy._wsl_user),
+                    "cli_found": bool(win_cli or agy._wsl_user),
+                    "models": agy._cached_models,
+                    "efforts": agy._cached_efforts,
+                    "error": None,
+                }
+            return {"engine": "antigravity", "ready": False, "starting": False, "error": "连接 Antigravity 引擎超时，请点右上角刷新重试"}
 
     async def _safe_extras() -> dict[str, Any]:
         try:
-            return await asyncio.wait_for(extra_engines.get_all_statuses_async(force_refresh=refresh), timeout=8.0)
+            return await asyncio.wait_for(extra_engines.get_all_statuses_async(force_refresh=refresh), timeout=eng_timeout)
         except Exception:
             prev = _engines_status_cache or {}
             return {k: prev[k] for k in ("claude", "muse", "deepseek", "doubao") if k in prev}
@@ -911,11 +988,12 @@ async def engines_status(refresh: bool = False, _bypass_stale: bool = False) -> 
         "cli_installers": cli_installer.get_all_states(),
         "pending_approvals": coordinator.list_pending_approvals(),
     }
-    if not (a_stat or {}).get("starting"):
+    any_starting = bool((a_stat or {}).get("starting") or (c_stat or {}).get("starting"))
+    if not any_starting and not (codex_timed_out and agy_timed_out):
         _engines_status_cache = dict(payload)
         _engines_status_cache_ts = time.monotonic()
-    # Real-time Host -> Remote live sync: broadcast fresh partner status snapshot over WebSocket
-    # so phones & remote PCs stay 100% synced with the Host PC with ZERO extra HTTP timeouts!
+    # Real-time Host -> UI & Remote live sync: broadcast fresh partner status snapshot over WebSocket
+    # so both local desktop cold-boot AND remote devices flip instantaneously with ZERO manual refresh!
     if refresh or _bypass_stale:
         asyncio.create_task(hub.broadcast({"type": "engines_status_snapshot", "engines": payload}))
     return payload

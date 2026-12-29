@@ -1948,6 +1948,27 @@ body.light .chat-stage.drag-over::after { background: rgba(255, 255, 255, 0.92);
   cursor: pointer;
 }
 .mini-btn:hover { opacity: 0.92; }
+.mini-btn.soft-primary {
+  background: #eef3ff;
+  border-color: #c5d6ff;
+  color: #2b4fd8;
+  font-weight: 600;
+}
+.mini-btn.soft-primary:hover {
+  background: #e1ebff;
+  border-color: #a8c3ff;
+  opacity: 1;
+}
+body:not(.light) .mini-btn.soft-primary {
+  background: rgba(114, 145, 255, 0.16);
+  border-color: rgba(132, 160, 255, 0.36);
+  color: #b7c8ff;
+}
+body:not(.light) .mini-btn.soft-primary:hover {
+  background: rgba(114, 145, 255, 0.25);
+  border-color: rgba(145, 172, 255, 0.5);
+  opacity: 1;
+}
 .mini-btn.ghost { background: transparent; border-color: var(--border-subtle); color: var(--text-primary); }
 .mini-btn.ghost:hover { background: var(--bg-hover); }
 .mini-btn.danger { background: var(--err-dot); color: #ffffff; }
