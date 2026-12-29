@@ -191,7 +191,7 @@ public class MainActivity extends Activity {
             ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         }
         String defaultUa = ws.getUserAgentString();
-        ws.setUserAgentString(defaultUa + " AetherMobileApp/2.12");
+        ws.setUserAgentString(defaultUa + " AetherMobileApp/2.13");
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
@@ -247,6 +247,7 @@ public class MainActivity extends Activity {
                         c.setInstanceFollowRedirects(true);
                         c.setRequestProperty("Accept-Encoding", "gzip");
                         c.setRequestProperty("serveo-skip-browser-warning", "true");
+                        c.setRequestProperty("tunnl-skip-browser-warning", "true");
                         c.setRequestProperty("ngrok-skip-browser-warning", "true");
                         c.setRequestProperty("Bypass-Tunnel-Reminder", "true");
                         String cookies = CookieManager.getInstance().getCookie(u.toString());
@@ -593,6 +594,7 @@ public class MainActivity extends Activity {
             String h = u.getHost() == null ? "" : u.getHost().toLowerCase();
             // ONLY random ephemeral free domains (NEVER delete fixed *.ngrok-free.app or registered *.serveo.net!)
             return h.endsWith(".serveousercontent.com")
+                    || h.endsWith(".tunnl.gg")
                     || h.endsWith(".trycloudflare.com")
                     || h.endsWith(".lhr.life")
                     || h.endsWith(".pinggy.link");
@@ -716,6 +718,7 @@ public class MainActivity extends Activity {
                     conn.setInstanceFollowRedirects(true);
                     conn.setRequestProperty("Accept", "application/json");
                     conn.setRequestProperty("serveo-skip-browser-warning", "true");
+                    conn.setRequestProperty("tunnl-skip-browser-warning", "true");
                     conn.setRequestProperty("ngrok-skip-browser-warning", "true");
                     conn.setRequestProperty("Bypass-Tunnel-Reminder", "true");
                     conn.setRequestProperty("X-Aether-Client-Id", getOrCreateClientId());
@@ -895,6 +898,7 @@ public class MainActivity extends Activity {
         mainHandler.postDelayed(pageLoadWatchdog, watchdogMs);
         Map<String, String> extraHeaders = new HashMap<>();
         extraHeaders.put("serveo-skip-browser-warning", "true");
+        extraHeaders.put("tunnl-skip-browser-warning", "true");
         extraHeaders.put("ngrok-skip-browser-warning", "true");
         extraHeaders.put("Bypass-Tunnel-Reminder", "true");
         extraHeaders.put("X-Aether-Client-Id", getOrCreateClientId());
@@ -1545,6 +1549,7 @@ public class MainActivity extends Activity {
                     c.setInstanceFollowRedirects(true);
                     c.setRequestProperty("Accept", "application/json");
                     c.setRequestProperty("serveo-skip-browser-warning", "true");
+                    c.setRequestProperty("tunnl-skip-browser-warning", "true");
                     c.setRequestProperty("ngrok-skip-browser-warning", "true");
                     if (c.getResponseCode() == 200) {
                         try (BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
@@ -2258,6 +2263,7 @@ public class MainActivity extends Activity {
                         c.setInstanceFollowRedirects(true);
                         c.setRequestProperty("Accept", "application/json");
                         c.setRequestProperty("serveo-skip-browser-warning", "true");
+                        c.setRequestProperty("tunnl-skip-browser-warning", "true");
                         c.setRequestProperty("ngrok-skip-browser-warning", "true");
                         c.setRequestProperty("Bypass-Tunnel-Reminder", "true");
                         c.setRequestProperty("X-Aether-Client-Id", getOrCreateClientId());
