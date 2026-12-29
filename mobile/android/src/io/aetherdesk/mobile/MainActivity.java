@@ -81,6 +81,7 @@ public class MainActivity extends Activity {
     private static final String KEY_HOST_DISCONNECTED = "host_disconnected";
     private static final String KEY_SAVED_HOSTS = "saved_hosts_json";
     private static final String KEY_ACTIVE_HOST_ID = "active_host_id";
+    private static final String KEY_CLIENT_ID = "client_uid";
     private static final int REQ_FILE_CHOOSER = 1001;
     private static final int REQ_AUDIO_PERM = 1002;
     private static final int REQ_NOTIF_PERM = 1003;
@@ -104,7 +105,9 @@ public class MainActivity extends Activity {
     private LinearLayout setupCard;
     private TextView setupTitleText;
     private TextView setupStatusText;
+    private LinearLayout savedHostsHeaderRow;
     private TextView savedHostsHeader;
+    private Button btnRefreshHosts;
     private LinearLayout savedHostsContainer;
     private EditText urlInput;
     private Button btnScanQr;
@@ -163,7 +166,7 @@ public class MainActivity extends Activity {
             ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         }
         String defaultUa = ws.getUserAgentString();
-        ws.setUserAgentString(defaultUa + " AetherMobileApp/2.7");
+        ws.setUserAgentString(defaultUa + " AetherMobileApp/2.8");
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
@@ -433,6 +436,63 @@ public class MainActivity extends Activity {
         return getPrefs().getBoolean(KEY_THEME_LIGHT, true);
     }
 
+    private String getOrCreateClientId() {
+        String cid = getPrefs().getString(KEY_CLIENT_ID, "");
+        if (cid == null || cid.trim().isEmpty()) {
+            cid = "and_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+            getPrefs().edit().putString(KEY_CLIENT_ID, cid).apply();
+        }
+        return cid;
+    }
+
+    private boolean isEphemeralTunnelUrl(String url) {
+        if (url == null || url.isEmpty()) return false;
+        try {
+            Uri u = Uri.parse(url);
+            String h = u.getHost() == null ? "" : u.getHost().toLowerCase();
+            return h.endsWith(".serveo.net")
+                    || h.endsWith(".serveousercontent.com")
+                    || h.endsWith(".trycloudflare.com")
+                    || h.endsWith(".lhr.life")
+                    || h.endsWith(".pinggy.link");
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private String transportBadgeLabel(String url) {
+        if (isEphemeralTunnelUrl(url)) return "🌐 公网穿透";
+        if (url != null) {
+            try {
+                String h = Uri.parse(url).getHost();
+                if (h != null && h.startsWith("100.")) return "🔗 异地组网";
+                if (h != null && (h.startsWith("192.168.") || h.startsWith("10.") || h.startsWith("172.") || h.equals("localhost"))) {
+                    return "🏠 局域网";
+                }
+            } catch (Exception ignored) {}
+        }
+        return "🔗 异地组网";
+    }
+
+    private String extractPairToken(String rawUrl) {
+        if (rawUrl == null || rawUrl.isEmpty()) return "";
+        try {
+            Uri u = Uri.parse(rawUrl);
+            String path = u.getPath();
+            if (path != null && path.startsWith("/p/")) {
+                String rest = path.substring(3).replaceAll("^/+|/+$", "");
+                int slash = rest.indexOf('/');
+                return slash >= 0 ? rest.substring(0, slash) : rest;
+            }
+            String q = u.getQueryParameter("pair");
+            if (q != null && !q.isEmpty()) return q;
+            String t = u.getQueryParameter("token");
+            return t != null ? t : "";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
     private boolean isLocalLanUrl(String url) {
         if (url == null || url.isEmpty()) return true;
         try {
@@ -494,7 +554,7 @@ public class MainActivity extends Activity {
             HttpURLConnection conn = null;
             try {
                 String pingUrl = (baseUrl != null && !baseUrl.isEmpty() ? baseUrl : extractBaseUrl(targetUrl))
-                        + "/api/remote/ping?t=" + System.currentTimeMillis();
+                        + "/api/remote/ping?serveo-skip-browser-warning=true&t=" + System.currentTimeMillis();
                 int probeTimeout = isLocalLanUrl(pingUrl) ? PROBE_TIMEOUT_LAN_MS : PROBE_TIMEOUT_PUBLIC_MS;
                 conn = (HttpURLConnection) new URL(pingUrl).openConnection();
                 conn.setRequestMethod("GET");
@@ -503,6 +563,9 @@ public class MainActivity extends Activity {
                 conn.setUseCaches(false);
                 conn.setInstanceFollowRedirects(false);
                 conn.setRequestProperty("Accept", "application/json");
+                conn.setRequestProperty("serveo-skip-browser-warning", "true");
+                conn.setRequestProperty("Bypass-Tunnel-Reminder", "true");
+                conn.setRequestProperty("X-Aether-Client-Id", getOrCreateClientId());
                 if (cookieHeader != null && !cookieHeader.isEmpty()) {
                     conn.setRequestProperty("Cookie", cookieHeader);
                 }
@@ -659,8 +722,22 @@ public class MainActivity extends Activity {
     private void handleDisconnectedOnUi(String message) {
         cancelPageLoadWatchdog();
         isSessionActive = false;
-        // Persist disconnected state for active host so reopening App stays calmly on Multi-Host Switcher
-        markActiveHostDisconnected(true);
+        String activeId = getPrefs().getString(KEY_ACTIVE_HOST_ID, "");
+        String activeBase = getPrefs().getString(KEY_BASE_URL, "");
+        String displayMsg = message != null ? message : "电脑端已关闭远程连接，已自动断开。";
+        if (!activeId.isEmpty() && isEphemeralTunnelUrl(activeBase)) {
+            // Free public tunnel URLs change on restart -> auto-clean dead ephemeral tunnel entry & explain cleanly!
+            deleteSavedHostById(activeId, false);
+            if (!displayMsg.contains("已自动清理")) {
+                displayMsg += "\n（免费公网穿透链接下次开启会变化，已自动清理该失效公网记录；若需固定保留，推荐使用局域网或 Tailscale/ZeroTier 组网地址。）";
+            }
+        } else {
+            // Fixed LAN / Mesh / Custom IP -> keep entry in saved list and mark stationary disconnected state!
+            markActiveHostDisconnected(true);
+            if (!displayMsg.contains("已保留") && !activeBase.isEmpty()) {
+                displayMsg += "\n（固定地址已保留在下方列表，主电脑重新开启远程连入后点一下即可直连。）";
+            }
+        }
         hideLoadingOverlay();
         if (webView != null) {
             try {
@@ -670,7 +747,7 @@ public class MainActivity extends Activity {
             webView.setVisibility(View.INVISIBLE);
         }
         applyNativeTheme(isPreferredLightTheme());
-        showSetupOverlay(message);
+        showSetupOverlay(displayMsg);
     }
 
     private boolean handleIntent(Intent intent) {
@@ -1002,17 +1079,99 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void updateSavedHostById(String hostEntryId, String newName, String newPairUrl) {
+        if (hostEntryId == null || hostEntryId.isEmpty() || newPairUrl == null || newPairUrl.trim().isEmpty()) return;
+        String cleanUrl = newPairUrl.trim();
+        if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
+            cleanUrl = "http://" + cleanUrl;
+        }
+        String cleanBase = extractBaseUrl(cleanUrl);
+        if (cleanBase.isEmpty()) return;
+        JSONArray arr = loadSavedHosts();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o != null && hostEntryId.equals(o.optString("id", ""))) {
+                try {
+                    if (newName != null && !newName.trim().isEmpty()) o.put("name", newName.trim());
+                    o.put("pair_url", cleanUrl);
+                    o.put("base_url", cleanBase);
+                    o.put("disconnected", false);
+                } catch (Exception ignored) {}
+                persistSavedHosts(arr);
+                if (hostEntryId.equals(getPrefs().getString(KEY_ACTIVE_HOST_ID, ""))) {
+                    getPrefs().edit()
+                            .putString(KEY_PAIR_URL, cleanUrl)
+                            .putString(KEY_BASE_URL, cleanBase)
+                            .apply();
+                }
+                return;
+            }
+        }
+    }
+
+    private void notifyHostUnpairAsync(final String baseUrl, final String pairUrl) {
+        if (baseUrl == null || baseUrl.trim().isEmpty()) return;
+        final String cleanBase = baseUrl.trim().replaceAll("/+$", "");
+        final String tok = extractPairToken(pairUrl);
+        final String cid = getOrCreateClientId();
+        final String cookies = CookieManager.getInstance().getCookie(cleanBase);
+        new Thread(() -> {
+            HttpURLConnection c = null;
+            try {
+                String u = cleanBase + "/api/remote/unpair-self?serveo-skip-browser-warning=true";
+                int to = isLocalLanUrl(u) ? 2000 : 4000;
+                c = (HttpURLConnection) new URL(u).openConnection();
+                c.setRequestMethod("POST");
+                c.setDoOutput(true);
+                c.setConnectTimeout(to);
+                c.setReadTimeout(to);
+                c.setRequestProperty("Content-Type", "application/json");
+                c.setRequestProperty("serveo-skip-browser-warning", "true");
+                c.setRequestProperty("Bypass-Tunnel-Reminder", "true");
+                c.setRequestProperty("X-Aether-Client-Id", cid);
+                if (tok != null && !tok.isEmpty()) {
+                    c.setRequestProperty("Authorization", "Bearer " + tok);
+                }
+                if (cookies != null && !cookies.isEmpty()) {
+                    c.setRequestProperty("Cookie", cookies);
+                }
+                JSONObject body = new JSONObject();
+                body.put("token", tok != null ? tok : "");
+                body.put("client_id", cid);
+                byte[] out = body.toString().getBytes(StandardCharsets.UTF_8);
+                c.getOutputStream().write(out);
+                c.getResponseCode();
+            } catch (Exception ignored) {
+            } finally {
+                if (c != null) try { c.disconnect(); } catch (Exception ignored) {}
+            }
+        }, "aether-unpair-sync").start();
+    }
+
     private void deleteSavedHostById(String hostEntryId) {
+        deleteSavedHostById(hostEntryId, true);
+    }
+
+    private void deleteSavedHostById(String hostEntryId, boolean notifyRemoteHost) {
         if (hostEntryId == null || hostEntryId.isEmpty()) return;
         JSONArray arr = loadSavedHosts();
         JSONArray next = new JSONArray();
+        String removedBase = "";
+        String removedPair = "";
         for (int i = 0; i < arr.length(); i++) {
             JSONObject o = arr.optJSONObject(i);
-            if (o != null && !hostEntryId.equals(o.optString("id", ""))) {
+            if (o == null) continue;
+            if (hostEntryId.equals(o.optString("id", ""))) {
+                removedBase = o.optString("base_url", "");
+                removedPair = o.optString("pair_url", "");
+            } else {
                 next.put(o);
             }
         }
         persistSavedHosts(next);
+        if (notifyRemoteHost && !removedBase.isEmpty()) {
+            notifyHostUnpairAsync(removedBase, removedPair);
+        }
         String activeId = getPrefs().getString(KEY_ACTIVE_HOST_ID, "");
         if (hostEntryId.equals(activeId)) {
             if (next.length() > 0) {
@@ -1225,16 +1384,32 @@ public class MainActivity extends Activity {
         btnScanQr.setOnClickListener(v -> launchQrScanner());
         setupCard.addView(btnScanQr, scanLp);
 
-        // Multi-Host Directory section (simultaneous multi-PC login & 1-tap switcher)
-        savedHostsHeader = new TextView(this);
-        savedHostsHeader.setText("已配对的主电脑（多台同时保持登录 · 点击即切换）");
-        savedHostsHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        savedHostsHeader.setTypeface(Typeface.DEFAULT_BOLD);
+        // Multi-Host Directory section header + explicit ↻ Refresh Status button
+        savedHostsHeaderRow = new LinearLayout(this);
+        savedHostsHeaderRow.setOrientation(LinearLayout.HORIZONTAL);
+        savedHostsHeaderRow.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams hhLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         hhLp.topMargin = dp(2);
         hhLp.bottomMargin = dp(8);
-        setupCard.addView(savedHostsHeader, hhLp);
+
+        savedHostsHeader = new TextView(this);
+        savedHostsHeader.setText("已配对的主电脑（多台同时登录）");
+        savedHostsHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        savedHostsHeader.setTypeface(Typeface.DEFAULT_BOLD);
+        savedHostsHeaderRow.addView(savedHostsHeader, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        btnRefreshHosts = new Button(this);
+        btnRefreshHosts.setText("↻ 刷新状态");
+        btnRefreshHosts.setAllCaps(false);
+        btnRefreshHosts.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        btnRefreshHosts.setPadding(dp(10), 0, dp(10), 0);
+        btnRefreshHosts.setOnClickListener(v -> {
+            renderSavedHostsListUi();
+            Toast.makeText(MainActivity.this, "正在重新检测全部主电脑在线状态…", Toast.LENGTH_SHORT).show();
+        });
+        savedHostsHeaderRow.addView(btnRefreshHosts, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)));
+        setupCard.addView(savedHostsHeaderRow, hhLp);
 
         savedHostsContainer = new LinearLayout(this);
         savedHostsContainer.setOrientation(LinearLayout.VERTICAL);
@@ -1338,6 +1513,10 @@ public class MainActivity extends Activity {
         if (setupTitleText != null) setupTitleText.setTextColor(textPrimary);
         if (setupStatusText != null) setupStatusText.setTextColor(textSecondary);
         if (savedHostsHeader != null) savedHostsHeader.setTextColor(textSecondary);
+        if (btnRefreshHosts != null) {
+            btnRefreshHosts.setTextColor(textSecondary);
+            btnRefreshHosts.setBackground(roundRect(Color.TRANSPARENT, ghostBorder, 8));
+        }
         if (urlInput != null) {
             urlInput.setTextColor(textPrimary);
             urlInput.setHintTextColor(textMuted);
@@ -1412,11 +1591,11 @@ public class MainActivity extends Activity {
         savedHostsContainer.removeAllViews();
         JSONArray arr = loadSavedHosts();
         if (arr.length() == 0) {
-            savedHostsHeader.setVisibility(View.GONE);
+            if (savedHostsHeaderRow != null) savedHostsHeaderRow.setVisibility(View.GONE);
             savedHostsContainer.setVisibility(View.GONE);
             return;
         }
-        savedHostsHeader.setVisibility(View.VISIBLE);
+        if (savedHostsHeaderRow != null) savedHostsHeaderRow.setVisibility(View.VISIBLE);
         savedHostsContainer.setVisibility(View.VISIBLE);
 
         boolean isLight = isPreferredLightTheme();
@@ -1468,7 +1647,7 @@ public class MainActivity extends Activity {
             card.addView(topRow);
 
             TextView tvAddr = new TextView(this);
-            tvAddr.setText(hBase);
+            tvAddr.setText(transportBadgeLabel(hBase) + " · " + hBase);
             tvAddr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
             tvAddr.setTextColor(subClr);
             LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(
@@ -1533,11 +1712,12 @@ public class MainActivity extends Activity {
             bDel.setBackground(roundRect(Color.TRANSPARENT, ghostBorder, 9));
             bDel.setPadding(dp(10), 0, dp(10), 0);
             bDel.setOnClickListener(v -> new AlertDialog.Builder(MainActivity.this)
-                    .setTitle("移除主电脑")
-                    .setMessage("确认从本机列表移除「" + hName + "」吗？（不会影响主电脑本身数据）")
-                    .setPositiveButton("移除", (d, w) -> {
-                        deleteSavedHostById(hid);
+                    .setTitle("移除主电脑配对")
+                    .setMessage("确认删除「" + hName + "」的配对信息吗？删除后将同步通知该主电脑清除本设备的已配对状态。")
+                    .setPositiveButton("确认删除", (d, w) -> {
+                        deleteSavedHostById(hid, true);
                         renderSavedHostsListUi();
+                        Toast.makeText(MainActivity.this, "已删除「" + hName + "」并同步通知主电脑清除配对", Toast.LENGTH_SHORT).show();
                     })
                     .setNegativeButton("取消", null)
                     .show());
@@ -1546,7 +1726,7 @@ public class MainActivity extends Activity {
             card.addView(btnRow);
             savedHostsContainer.addView(card, cLp);
 
-            // Live parallel status probe for each saved host card
+            // Live parallel status probe for each saved host card (bypasses Serveo browser warning!)
             if (!hBase.isEmpty()) {
                 new Thread(() -> {
                     long t0 = System.currentTimeMillis();
@@ -1554,12 +1734,15 @@ public class MainActivity extends Activity {
                     String body = "";
                     HttpURLConnection c = null;
                     try {
-                        String u = hBase + "/api/remote/ping?t=" + System.currentTimeMillis();
-                        int to = isLocalLanUrl(u) ? 2000 : 4500;
+                        String u = hBase + "/api/remote/ping?serveo-skip-browser-warning=true&t=" + System.currentTimeMillis();
+                        int to = isLocalLanUrl(u) ? 2000 : 5000;
                         c = (HttpURLConnection) new URL(u).openConnection();
                         c.setConnectTimeout(to);
                         c.setReadTimeout(to);
                         c.setRequestProperty("Accept", "application/json");
+                        c.setRequestProperty("serveo-skip-browser-warning", "true");
+                        c.setRequestProperty("Bypass-Tunnel-Reminder", "true");
+                        c.setRequestProperty("X-Aether-Client-Id", getOrCreateClientId());
                         code = c.getResponseCode();
                         if (code == 200) {
                             try (BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
@@ -1575,11 +1758,15 @@ public class MainActivity extends Activity {
                     }
                     final long ms = System.currentTimeMillis() - t0;
                     final boolean ok = code == 200 && body.contains("\"ok\"") && !body.contains("\"enabled\":false");
+                    final boolean deadTunnel = !ok && isEphemeralTunnelUrl(hBase) && (code == 403 || code == 404 || code == 502 || code == 503 || code == 504);
                     runOnUiThread(() -> {
                         if (pSeq != hostsProbeSeq.get() || isFinishing()) return;
                         if (ok) {
                             tvStatus.setText("● 在线 " + ms + "ms");
                             tvStatus.setTextColor(Color.parseColor("#1d9a64"));
+                        } else if (deadTunnel) {
+                            tvStatus.setText("⚠ 临时公网已失效");
+                            tvStatus.setTextColor(Color.parseColor("#d64c4c"));
                         } else {
                             tvStatus.setText("○ 未开启 / 离线");
                             tvStatus.setTextColor(Color.parseColor("#8c92a0"));
@@ -1805,6 +1992,11 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public String getClientId() {
+            return getOrCreateClientId();
+        }
+
+        @JavascriptInterface
         public String getSavedHostsJson() {
             return loadSavedHosts().toString();
         }
@@ -1835,8 +2027,13 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void updateHost(final String hostEntryId, final String newName, final String newPairUrl) {
+            updateSavedHostById(hostEntryId, newName, newPairUrl);
+        }
+
+        @JavascriptInterface
         public void deleteHost(final String hostEntryId) {
-            deleteSavedHostById(hostEntryId);
+            deleteSavedHostById(hostEntryId, true);
         }
     }
 }
