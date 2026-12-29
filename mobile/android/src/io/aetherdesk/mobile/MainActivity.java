@@ -32,6 +32,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -66,6 +67,8 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -95,9 +98,9 @@ public class MainActivity extends Activity {
     private static final int REQ_CAMERA_PERM = 1005;
     private static final String NOTIF_CHANNEL_ID = "aether_tasks";
     private static final int PROBE_TIMEOUT_LAN_MS = 2500;
-    private static final int PROBE_TIMEOUT_PUBLIC_MS = 8000;
+    private static final int PROBE_TIMEOUT_PUBLIC_MS = 12000;
     private static final int PAGE_LOAD_WATCHDOG_LAN_MS = 7500;
-    private static final int PAGE_LOAD_WATCHDOG_PUBLIC_MS = 22000;
+    private static final int PAGE_LOAD_WATCHDOG_PUBLIC_MS = 35000;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicInteger probeSeq = new AtomicInteger(0);
@@ -182,7 +185,7 @@ public class MainActivity extends Activity {
             ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         }
         String defaultUa = ws.getUserAgentString();
-        ws.setUserAgentString(defaultUa + " AetherMobileApp/2.10");
+        ws.setUserAgentString(defaultUa + " AetherMobileApp/2.11");
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
@@ -798,7 +801,12 @@ public class MainActivity extends Activity {
         };
         int watchdogMs = isLocalLanUrl(url) ? PAGE_LOAD_WATCHDOG_LAN_MS : PAGE_LOAD_WATCHDOG_PUBLIC_MS;
         mainHandler.postDelayed(pageLoadWatchdog, watchdogMs);
-        webView.loadUrl(url);
+        Map<String, String> extraHeaders = new HashMap<>();
+        extraHeaders.put("serveo-skip-browser-warning", "true");
+        extraHeaders.put("ngrok-skip-browser-warning", "true");
+        extraHeaders.put("Bypass-Tunnel-Reminder", "true");
+        extraHeaders.put("X-Aether-Client-Id", getOrCreateClientId());
+        webView.loadUrl(url, extraHeaders);
     }
 
     private void cancelPageLoadWatchdog() {
@@ -1760,13 +1768,20 @@ public class MainActivity extends Activity {
         btnRefreshHosts = new Button(this);
         btnRefreshHosts.setText("↻ 刷新状态");
         btnRefreshHosts.setAllCaps(false);
+        btnRefreshHosts.setSingleLine(true);
+        btnRefreshHosts.setMinWidth(0);
+        btnRefreshHosts.setMinimumWidth(0);
+        btnRefreshHosts.setMinHeight(0);
+        btnRefreshHosts.setMinimumHeight(0);
+        btnRefreshHosts.setIncludeFontPadding(false);
+        btnRefreshHosts.setGravity(Gravity.CENTER);
         btnRefreshHosts.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         btnRefreshHosts.setPadding(dp(10), 0, dp(10), 0);
         btnRefreshHosts.setOnClickListener(v -> {
             renderSavedHostsListUi();
             Toast.makeText(MainActivity.this, "正在重新检测全部主电脑在线状态…", Toast.LENGTH_SHORT).show();
         });
-        savedHostsHeaderRow.addView(btnRefreshHosts, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)));
+        savedHostsHeaderRow.addView(btnRefreshHosts, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
         setupCard.addView(savedHostsHeaderRow, hhLp);
 
         savedHostsContainer = new LinearLayout(this);
@@ -2044,14 +2059,23 @@ public class MainActivity extends Activity {
 
             LinearLayout btnRow = new LinearLayout(this);
             btnRow.setOrientation(LinearLayout.HORIZONTAL);
+            btnRow.setGravity(Gravity.CENTER_VERTICAL);
 
             Button bOpen = new Button(this);
             bOpen.setText(isCurrentLive ? "返回工作台" : "🚀 切换进入");
             bOpen.setAllCaps(false);
-            bOpen.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            bOpen.setSingleLine(true);
+            bOpen.setEllipsize(TextUtils.TruncateAt.END);
+            bOpen.setMinWidth(0);
+            bOpen.setMinimumWidth(0);
+            bOpen.setMinHeight(0);
+            bOpen.setMinimumHeight(0);
+            bOpen.setIncludeFontPadding(false);
+            bOpen.setGravity(Gravity.CENTER);
+            bOpen.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
             bOpen.setTypeface(Typeface.DEFAULT_BOLD);
             bOpen.setTextColor(Color.WHITE);
-            bOpen.setBackground(roundRect(accentBg, 0, 9));
+            bOpen.setBackground(roundRect(accentBg, 0, 10));
             bOpen.setPadding(dp(12), 0, dp(12), 0);
             bOpen.setOnClickListener(v -> {
                 if (isCurrentLive) {
@@ -2061,17 +2085,24 @@ public class MainActivity extends Activity {
                     switchToSavedHostById(hid);
                 }
             });
-            LinearLayout.LayoutParams boLp = new LinearLayout.LayoutParams(0, dp(34), 1f);
-            boLp.rightMargin = dp(6);
+            LinearLayout.LayoutParams boLp = new LinearLayout.LayoutParams(0, dp(38), 1f);
+            boLp.rightMargin = dp(8);
             btnRow.addView(bOpen, boLp);
 
             Button bRename = new Button(this);
             bRename.setText("改名");
             bRename.setAllCaps(false);
-            bRename.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            bRename.setSingleLine(true);
+            bRename.setMinWidth(0);
+            bRename.setMinimumWidth(0);
+            bRename.setMinHeight(0);
+            bRename.setMinimumHeight(0);
+            bRename.setIncludeFontPadding(false);
+            bRename.setGravity(Gravity.CENTER);
+            bRename.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f);
             bRename.setTextColor(titleClr);
-            bRename.setBackground(roundRect(Color.TRANSPARENT, ghostBorder, 9));
-            bRename.setPadding(dp(10), 0, dp(10), 0);
+            bRename.setBackground(roundRect(Color.TRANSPARENT, ghostBorder, 10));
+            bRename.setPadding(dp(12), 0, dp(12), 0);
             bRename.setOnClickListener(v -> {
                 EditText et = new EditText(MainActivity.this);
                 et.setText(hName);
@@ -2086,17 +2117,24 @@ public class MainActivity extends Activity {
                         .setNegativeButton("取消", null)
                         .show();
             });
-            LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34));
+            LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
             brLp.rightMargin = dp(6);
             btnRow.addView(bRename, brLp);
 
             Button bDel = new Button(this);
             bDel.setText("删除");
             bDel.setAllCaps(false);
-            bDel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            bDel.setSingleLine(true);
+            bDel.setMinWidth(0);
+            bDel.setMinimumWidth(0);
+            bDel.setMinHeight(0);
+            bDel.setMinimumHeight(0);
+            bDel.setIncludeFontPadding(false);
+            bDel.setGravity(Gravity.CENTER);
+            bDel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f);
             bDel.setTextColor(Color.parseColor("#d64c4c"));
-            bDel.setBackground(roundRect(Color.TRANSPARENT, ghostBorder, 9));
-            bDel.setPadding(dp(10), 0, dp(10), 0);
+            bDel.setBackground(roundRect(Color.TRANSPARENT, ghostBorder, 10));
+            bDel.setPadding(dp(12), 0, dp(12), 0);
             bDel.setOnClickListener(v -> new AlertDialog.Builder(MainActivity.this)
                     .setTitle("移除主电脑配对")
                     .setMessage("确认删除「" + hName + "」的配对信息吗？删除后将同步通知该主电脑清除本设备的已配对状态。")
@@ -2107,7 +2145,7 @@ public class MainActivity extends Activity {
                     })
                     .setNegativeButton("取消", null)
                     .show());
-            btnRow.addView(bDel, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)));
+            btnRow.addView(bDel, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)));
 
             card.addView(btnRow);
             savedHostsContainer.addView(card, cLp);
