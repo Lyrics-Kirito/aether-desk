@@ -3,6 +3,7 @@ package io.aetherdesk.mobile;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.DownloadManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -21,6 +22,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
@@ -32,6 +34,7 @@ import android.view.Window;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
+import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -54,6 +57,7 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -69,6 +73,7 @@ public class MainActivity extends Activity {
     private static final String KEY_PAIR_URL = "pair_url";
     private static final String KEY_BASE_URL = "base_url";
     private static final String KEY_THEME_LIGHT = "theme_light";
+    private static final String KEY_HOST_DISCONNECTED = "host_disconnected";
     private static final int REQ_FILE_CHOOSER = 1001;
     private static final int REQ_AUDIO_PERM = 1002;
     private static final int REQ_NOTIF_PERM = 1003;
@@ -148,7 +153,7 @@ public class MainActivity extends Activity {
             ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         }
         String defaultUa = ws.getUserAgentString();
-        ws.setUserAgentString(defaultUa + " AetherMobileApp/2.5");
+        ws.setUserAgentString(defaultUa + " AetherMobileApp/2.6");
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
@@ -157,6 +162,9 @@ public class MainActivity extends Activity {
         }
 
         webView.addJavascriptInterface(new NativeBridge(), "AetherNative");
+
+        webView.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) ->
+                startNativeDownload(url, null, contentDisposition, mimetype, null));
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
@@ -341,11 +349,15 @@ public class MainActivity extends Activity {
         applyNativeTheme(isLight);
         setContentView(rootLayout);
 
-        // Route initial launch: deep link -> fast-probe saved host -> system-themed setup screen
+        // Route initial launch: deep link -> respect host-disconnected stationary login -> seamless persistent session
         if (!handleIntent(getIntent())) {
             String savedBase = getPrefs().getString(KEY_BASE_URL, "");
             String savedPair = getPrefs().getString(KEY_PAIR_URL, "");
-            if (!savedBase.isEmpty() || !savedPair.isEmpty()) {
+            boolean wasHostDisconnected = getPrefs().getBoolean(KEY_HOST_DISCONNECTED, false);
+            if (wasHostDisconnected) {
+                // Stay calmly on the login screen when PC previously closed remote/public access (zero unwanted auto-retry!)
+                showSetupOverlay("主电脑此前已关闭远程接入或公网穿透。\n重新开启主电脑「📱 远程连入」后，点下方「🚀 连接上方配对链接」或「📷 扫码直连」即可重新进入。");
+            } else if (!savedBase.isEmpty() || !savedPair.isEmpty()) {
                 String base = !savedBase.isEmpty() ? savedBase : extractBaseUrl(savedPair);
                 String cookies = base.isEmpty() ? "" : CookieManager.getInstance().getCookie(base);
                 String target;
@@ -358,7 +370,7 @@ public class MainActivity extends Activity {
                 }
                 probeAndConnect(target, base, savedPair, false);
             } else {
-                showSetupOverlay("首次使用请将电脑端「📱 远程连入」中的配对链接粘贴下方，或在扫码页面点击「一键在星屿 App 中打开」。");
+                showSetupOverlay("首次使用请点击「📷 扫码直连」扫描电脑端「📱 远程连入」二维码，或粘贴配对链接。");
             }
         }
     }
@@ -581,6 +593,7 @@ public class MainActivity extends Activity {
         if (lastLoadFailed || isFinishing()) return;
         cancelPageLoadWatchdog();
         isSessionActive = true;
+        getPrefs().edit().putBoolean(KEY_HOST_DISCONNECTED, false).apply();
         hideLoadingOverlay();
         hideSetupOverlay();
         if (webView != null) {
@@ -624,6 +637,9 @@ public class MainActivity extends Activity {
     private void handleDisconnectedOnUi(String message) {
         cancelPageLoadWatchdog();
         isSessionActive = false;
+        // Persist disconnected state so reopening the App stays calmly on the Login screen
+        // instead of retrying a closed LAN/public tunnel and throwing repeated errors!
+        getPrefs().edit().putBoolean(KEY_HOST_DISCONNECTED, true).apply();
         hideLoadingOverlay();
         if (webView != null) {
             try {
@@ -762,11 +778,91 @@ public class MainActivity extends Activity {
         getPrefs().edit()
                 .putString(KEY_PAIR_URL, cleaned)
                 .putString(KEY_BASE_URL, base)
+                .putBoolean(KEY_HOST_DISCONNECTED, false)
                 .apply();
         if (urlInput != null) {
             urlInput.setText(cleaned);
         }
         probeAndConnect(cleaned, base, cleaned, false);
+    }
+
+    private String resolveDownloadFilename(String absUrl, String suggestedName, String contentDisposition, String mimeType) {
+        String name = suggestedName != null ? suggestedName.trim() : "";
+        if (name.isEmpty() && contentDisposition != null) {
+            int idxStar = contentDisposition.toLowerCase().indexOf("filename*=");
+            if (idxStar >= 0) {
+                String part = contentDisposition.substring(idxStar + 10).trim();
+                int semi = part.indexOf(';');
+                if (semi >= 0) part = part.substring(0, semi).trim();
+                if (part.toLowerCase().startsWith("utf-8''")) {
+                    part = part.substring(7);
+                }
+                try {
+                    name = URLDecoder.decode(part.replace("\"", ""), "UTF-8").trim();
+                } catch (Exception ignored) {}
+            }
+        }
+        if (name.isEmpty()) {
+            try {
+                name = URLUtil.guessFileName(absUrl, contentDisposition, mimeType);
+            } catch (Exception ignored) {}
+        }
+        if (name == null || name.trim().isEmpty()) {
+            name = "aether_download_" + System.currentTimeMillis();
+        }
+        return name.replaceAll("[\\\\/:*?\"<>|]", "_");
+    }
+
+    private void startNativeDownload(
+            final String rawUrl,
+            final String suggestedName,
+            final String contentDisposition,
+            final String mimeType,
+            final String sessionSid
+    ) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return;
+        String absUrl = rawUrl.trim();
+        if (absUrl.startsWith("/")) {
+            String base = getPrefs().getString(KEY_BASE_URL, "");
+            if (!base.isEmpty()) absUrl = base + absUrl;
+        }
+        final String finalUrl = absUrl;
+        final String finalName = resolveDownloadFilename(finalUrl, suggestedName, contentDisposition, mimeType);
+        runOnUiThread(() -> {
+            try {
+                DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+                if (dm == null) {
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(finalUrl)));
+                    return;
+                }
+                DownloadManager.Request req = new DownloadManager.Request(Uri.parse(finalUrl));
+                String cookies = CookieManager.getInstance().getCookie(finalUrl);
+                if (cookies != null && !cookies.isEmpty()) {
+                    req.addRequestHeader("Cookie", cookies);
+                }
+                if (sessionSid != null && !sessionSid.trim().isEmpty()) {
+                    req.addRequestHeader("X-Aether-Session", sessionSid.trim());
+                }
+                if (webView != null) {
+                    req.addRequestHeader("User-Agent", webView.getSettings().getUserAgentString());
+                }
+                if (mimeType != null && !mimeType.isEmpty()) {
+                    req.setMimeType(mimeType);
+                }
+                req.setTitle(finalName);
+                req.setDescription("星屿 · 正在从主电脑下载");
+                req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, finalName);
+                dm.enqueue(req);
+                Toast.makeText(MainActivity.this, "开始下载：" + finalName + "（保存在手机「下载」目录）", Toast.LENGTH_LONG).show();
+            } catch (Exception e) {
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(finalUrl)));
+                } catch (Exception ignored) {
+                    Toast.makeText(MainActivity.this, "下载失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
+                }
+            }
+        });
     }
 
     private SharedPreferences getPrefs() {
@@ -1249,6 +1345,11 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void connectUrl(final String pairUrl) {
             runOnUiThread(() -> connectToPairUrl(pairUrl));
+        }
+
+        @JavascriptInterface
+        public void downloadFile(final String url, final String filename, final String sid) {
+            startNativeDownload(url, filename, null, null, sid);
         }
     }
 }
