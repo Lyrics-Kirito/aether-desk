@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 APP_DIR="$ROOT_DIR/mobile/android"
 OUT_DIR="${1:-$ROOT_DIR/release}"
-VERSION="${2:-2.6.0}"
+VERSION="${2:-2.7.0}"
 # Compute monotonically increasing integer versionCode from X.Y.Z (e.g. 2.4.1 -> 20401)
 IFS='.' read -r V_MAJ V_MIN V_PAT <<< "${VERSION%%-*}"
 V_MAJ="${V_MAJ:-2}"; V_MIN="${V_MIN:-0}"; V_PAT="${V_PAT:-0}"

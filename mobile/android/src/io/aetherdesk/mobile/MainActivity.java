@@ -3,6 +3,7 @@ package io.aetherdesk.mobile;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.DownloadManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -59,7 +60,11 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 /**
  * Native Android Companion App for 星屿 · Aether.
@@ -74,6 +79,8 @@ public class MainActivity extends Activity {
     private static final String KEY_BASE_URL = "base_url";
     private static final String KEY_THEME_LIGHT = "theme_light";
     private static final String KEY_HOST_DISCONNECTED = "host_disconnected";
+    private static final String KEY_SAVED_HOSTS = "saved_hosts_json";
+    private static final String KEY_ACTIVE_HOST_ID = "active_host_id";
     private static final int REQ_FILE_CHOOSER = 1001;
     private static final int REQ_AUDIO_PERM = 1002;
     private static final int REQ_NOTIF_PERM = 1003;
@@ -87,15 +94,18 @@ public class MainActivity extends Activity {
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicInteger probeSeq = new AtomicInteger(0);
+    private final AtomicInteger hostsProbeSeq = new AtomicInteger(0);
 
     private FrameLayout rootLayout;
     private WebView webView;
 
-    // Setup (Login) overlay widgets
+    // Setup (Login & Multi-Host Switcher) overlay widgets
     private ScrollView setupOverlay;
     private LinearLayout setupCard;
     private TextView setupTitleText;
     private TextView setupStatusText;
+    private TextView savedHostsHeader;
+    private LinearLayout savedHostsContainer;
     private EditText urlInput;
     private Button btnScanQr;
     private Button btnConnect;
@@ -153,7 +163,7 @@ public class MainActivity extends Activity {
             ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         }
         String defaultUa = ws.getUserAgentString();
-        ws.setUserAgentString(defaultUa + " AetherMobileApp/2.6");
+        ws.setUserAgentString(defaultUa + " AetherMobileApp/2.7");
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
@@ -547,6 +557,18 @@ public class MainActivity extends Activity {
 
                 // 3. Host reachable & enabled (200 JSON from Aether) — check authorization state
                 if (finalCode == 200 && finalBody.contains("\"ok\"")) {
+                    // Auto-learn host_id & friendly host_name into phone's Multi-Host Directory
+                    try {
+                        JSONObject j = new JSONObject(finalBody);
+                        String rHostId = j.optString("host_id", "");
+                        String rHostName = j.optString("host_name", "");
+                        String effBase = (baseUrl != null && !baseUrl.isEmpty()) ? baseUrl : extractBaseUrl(targetUrl);
+                        String effPair = (fallbackPairUrl != null && !fallbackPairUrl.isEmpty()) ? fallbackPairUrl : targetUrl;
+                        if (!effBase.isEmpty()) {
+                            upsertSavedHost(rHostId, rHostName, effPair, effBase, true);
+                        }
+                    } catch (Exception ignored) {}
+
                     boolean isAuthed = finalBody.contains("\"authorized\":true")
                             || finalBody.contains("\"authorized\": true");
                     if (isSilentResumeCheck) {
@@ -637,9 +659,8 @@ public class MainActivity extends Activity {
     private void handleDisconnectedOnUi(String message) {
         cancelPageLoadWatchdog();
         isSessionActive = false;
-        // Persist disconnected state so reopening the App stays calmly on the Login screen
-        // instead of retrying a closed LAN/public tunnel and throwing repeated errors!
-        getPrefs().edit().putBoolean(KEY_HOST_DISCONNECTED, true).apply();
+        // Persist disconnected state for active host so reopening App stays calmly on Multi-Host Switcher
+        markActiveHostDisconnected(true);
         hideLoadingOverlay();
         if (webView != null) {
             try {
@@ -775,15 +796,243 @@ public class MainActivity extends Activity {
         if (webView != null) {
             webView.setVisibility(View.INVISIBLE);
         }
-        getPrefs().edit()
-                .putString(KEY_PAIR_URL, cleaned)
-                .putString(KEY_BASE_URL, base)
-                .putBoolean(KEY_HOST_DISCONNECTED, false)
-                .apply();
+        upsertSavedHost("", "", cleaned, base, true);
         if (urlInput != null) {
             urlInput.setText(cleaned);
         }
         probeAndConnect(cleaned, base, cleaned, false);
+    }
+
+    private JSONArray loadSavedHosts() {
+        String raw = getPrefs().getString(KEY_SAVED_HOSTS, "");
+        JSONArray arr = null;
+        if (raw != null && !raw.trim().isEmpty()) {
+            try {
+                arr = new JSONArray(raw);
+            } catch (Exception ignored) {}
+        }
+        if (arr == null) arr = new JSONArray();
+        // Seamless one-time migration from legacy single-host storage
+        if (arr.length() == 0) {
+            String oldPair = getPrefs().getString(KEY_PAIR_URL, "");
+            String oldBase = getPrefs().getString(KEY_BASE_URL, "");
+            if (!oldPair.isEmpty() || !oldBase.isEmpty()) {
+                try {
+                    String b = !oldBase.isEmpty() ? oldBase : extractBaseUrl(oldPair);
+                    String id = UUID.randomUUID().toString().substring(0, 8);
+                    JSONObject o = new JSONObject();
+                    o.put("id", id);
+                    o.put("host_id", "");
+                    o.put("name", defaultHostLabel(b));
+                    o.put("pair_url", !oldPair.isEmpty() ? oldPair : b);
+                    o.put("base_url", b);
+                    o.put("last_used_at", System.currentTimeMillis());
+                    o.put("disconnected", getPrefs().getBoolean(KEY_HOST_DISCONNECTED, false));
+                    arr.put(o);
+                    persistSavedHosts(arr);
+                    getPrefs().edit().putString(KEY_ACTIVE_HOST_ID, id).apply();
+                } catch (Exception ignored) {}
+            }
+        }
+        return arr;
+    }
+
+    private void persistSavedHosts(JSONArray arr) {
+        getPrefs().edit().putString(KEY_SAVED_HOSTS, arr.toString()).apply();
+    }
+
+    private String defaultHostLabel(String baseUrl) {
+        try {
+            Uri u = Uri.parse(baseUrl);
+            String h = u.getHost();
+            if (h != null && !h.isEmpty()) {
+                if (h.startsWith("192.168.") || h.startsWith("10.") || h.startsWith("172.")) {
+                    return "局域网电脑 (" + h + ")";
+                }
+                if (h.startsWith("100.")) {
+                    return "组网电脑 (" + h + ")";
+                }
+                if (h.contains("serveousercontent") || h.contains("trycloudflare") || h.contains("lhr.life")) {
+                    return "公网穿透主机";
+                }
+                return h;
+            }
+        } catch (Exception ignored) {}
+        return "星屿主电脑";
+    }
+
+    private String upsertSavedHost(
+            String remoteHostId,
+            String friendlyName,
+            String pairUrl,
+            String baseUrl,
+            boolean makeActive
+    ) {
+        if (baseUrl == null || baseUrl.trim().isEmpty()) return "";
+        String cleanBase = baseUrl.trim().replaceAll("/+$", "");
+        String cleanPair = (pairUrl != null && !pairUrl.trim().isEmpty()) ? pairUrl.trim() : cleanBase;
+        String cleanHid = remoteHostId != null ? remoteHostId.trim() : "";
+        String cleanName = friendlyName != null ? friendlyName.trim() : "";
+
+        JSONArray arr = loadSavedHosts();
+        int matchIdx = -1;
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o == null) continue;
+            String ohid = o.optString("host_id", "");
+            String obase = o.optString("base_url", "");
+            if (!cleanHid.isEmpty() && cleanHid.equals(ohid)) {
+                matchIdx = i;
+                break;
+            }
+            if (cleanBase.equalsIgnoreCase(obase)) {
+                matchIdx = i;
+                break;
+            }
+        }
+        String id;
+        try {
+            JSONObject rec;
+            if (matchIdx >= 0) {
+                rec = arr.getJSONObject(matchIdx);
+                id = rec.optString("id", UUID.randomUUID().toString().substring(0, 8));
+                rec.put("id", id);
+                if (!cleanHid.isEmpty()) rec.put("host_id", cleanHid);
+                String oldName = rec.optString("name", "");
+                boolean oldWasAuto = oldName.isEmpty() || oldName.startsWith("局域网电脑 (")
+                        || oldName.startsWith("组网电脑 (") || oldName.equals("公网穿透主机") || oldName.equals("星屿主电脑");
+                if (!cleanName.isEmpty() && oldWasAuto) {
+                    rec.put("name", cleanName);
+                } else if (oldName.isEmpty()) {
+                    rec.put("name", defaultHostLabel(cleanBase));
+                }
+                rec.put("pair_url", cleanPair);
+                rec.put("base_url", cleanBase);
+                if (makeActive) {
+                    rec.put("last_used_at", System.currentTimeMillis());
+                    rec.put("disconnected", false);
+                }
+            } else {
+                id = UUID.randomUUID().toString().substring(0, 8);
+                rec = new JSONObject();
+                rec.put("id", id);
+                rec.put("host_id", cleanHid);
+                rec.put("name", !cleanName.isEmpty() ? cleanName : defaultHostLabel(cleanBase));
+                rec.put("pair_url", cleanPair);
+                rec.put("base_url", cleanBase);
+                rec.put("last_used_at", System.currentTimeMillis());
+                rec.put("disconnected", false);
+                arr.put(rec);
+            }
+            persistSavedHosts(arr);
+            if (makeActive) {
+                getPrefs().edit()
+                        .putString(KEY_ACTIVE_HOST_ID, id)
+                        .putString(KEY_PAIR_URL, cleanPair)
+                        .putString(KEY_BASE_URL, cleanBase)
+                        .putBoolean(KEY_HOST_DISCONNECTED, false)
+                        .apply();
+            }
+            return id;
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private void markActiveHostDisconnected(boolean disconnected) {
+        String activeId = getPrefs().getString(KEY_ACTIVE_HOST_ID, "");
+        JSONArray arr = loadSavedHosts();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o != null && activeId.equals(o.optString("id", ""))) {
+                try { o.put("disconnected", disconnected); } catch (Exception ignored) {}
+                break;
+            }
+        }
+        persistSavedHosts(arr);
+        getPrefs().edit().putBoolean(KEY_HOST_DISCONNECTED, disconnected).apply();
+    }
+
+    private void switchToSavedHostById(String hostEntryId) {
+        if (hostEntryId == null || hostEntryId.trim().isEmpty()) return;
+        JSONArray arr = loadSavedHosts();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o == null || !hostEntryId.equals(o.optString("id", ""))) continue;
+            String base = o.optString("base_url", "");
+            String pair = o.optString("pair_url", base);
+            if (base.isEmpty()) base = extractBaseUrl(pair);
+            try {
+                o.put("last_used_at", System.currentTimeMillis());
+                o.put("disconnected", false);
+            } catch (Exception ignored) {}
+            persistSavedHosts(arr);
+            getPrefs().edit()
+                    .putString(KEY_ACTIVE_HOST_ID, hostEntryId)
+                    .putString(KEY_BASE_URL, base)
+                    .putString(KEY_PAIR_URL, pair)
+                    .putBoolean(KEY_HOST_DISCONNECTED, false)
+                    .apply();
+            isSessionActive = false;
+            if (webView != null) {
+                webView.setVisibility(View.INVISIBLE);
+            }
+            if (urlInput != null) {
+                urlInput.setText(pair);
+            }
+            String cookies = base.isEmpty() ? "" : CookieManager.getInstance().getCookie(base);
+            String target = (!base.isEmpty() && cookies != null && cookies.contains("aether_remote_session="))
+                    ? base : pair;
+            probeAndConnect(target, base, pair, false);
+            return;
+        }
+    }
+
+    private void renameSavedHostById(String hostEntryId, String newName) {
+        String clean = newName != null ? newName.trim() : "";
+        if (hostEntryId == null || clean.isEmpty()) return;
+        JSONArray arr = loadSavedHosts();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o != null && hostEntryId.equals(o.optString("id", ""))) {
+                try { o.put("name", clean); } catch (Exception ignored) {}
+                persistSavedHosts(arr);
+                return;
+            }
+        }
+    }
+
+    private void deleteSavedHostById(String hostEntryId) {
+        if (hostEntryId == null || hostEntryId.isEmpty()) return;
+        JSONArray arr = loadSavedHosts();
+        JSONArray next = new JSONArray();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o != null && !hostEntryId.equals(o.optString("id", ""))) {
+                next.put(o);
+            }
+        }
+        persistSavedHosts(next);
+        String activeId = getPrefs().getString(KEY_ACTIVE_HOST_ID, "");
+        if (hostEntryId.equals(activeId)) {
+            if (next.length() > 0) {
+                JSONObject first = next.optJSONObject(0);
+                if (first != null) {
+                    getPrefs().edit()
+                            .putString(KEY_ACTIVE_HOST_ID, first.optString("id", ""))
+                            .putString(KEY_BASE_URL, first.optString("base_url", ""))
+                            .putString(KEY_PAIR_URL, first.optString("pair_url", ""))
+                            .apply();
+                }
+            } else {
+                getPrefs().edit()
+                        .remove(KEY_ACTIVE_HOST_ID)
+                        .remove(KEY_BASE_URL)
+                        .remove(KEY_PAIR_URL)
+                        .putBoolean(KEY_HOST_DISCONNECTED, false)
+                        .apply();
+            }
+        }
     }
 
     private String resolveDownloadFilename(String absUrl, String suggestedName, String contentDisposition, String mimeType) {
@@ -966,7 +1215,7 @@ public class MainActivity extends Activity {
 
         // Prominent 1-tap built-in QR Scanner button right at top of login card!
         btnScanQr = new Button(this);
-        btnScanQr.setText("📷 扫码直连电脑工作台");
+        btnScanQr.setText("📷 扫码添加 / 直连主电脑");
         btnScanQr.setAllCaps(false);
         btnScanQr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
         btnScanQr.setTypeface(Typeface.DEFAULT_BOLD);
@@ -976,8 +1225,26 @@ public class MainActivity extends Activity {
         btnScanQr.setOnClickListener(v -> launchQrScanner());
         setupCard.addView(btnScanQr, scanLp);
 
+        // Multi-Host Directory section (simultaneous multi-PC login & 1-tap switcher)
+        savedHostsHeader = new TextView(this);
+        savedHostsHeader.setText("已配对的主电脑（多台同时保持登录 · 点击即切换）");
+        savedHostsHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        savedHostsHeader.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams hhLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hhLp.topMargin = dp(2);
+        hhLp.bottomMargin = dp(8);
+        setupCard.addView(savedHostsHeader, hhLp);
+
+        savedHostsContainer = new LinearLayout(this);
+        savedHostsContainer.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams hcLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hcLp.bottomMargin = dp(14);
+        setupCard.addView(savedHostsContainer, hcLp);
+
         urlInput = new EditText(this);
-        urlInput.setHint("或手动粘贴配对链接（http://... 或 https://...）");
+        urlInput.setHint("或手动粘贴新主电脑的配对链接（http://... 或 https://...）");
         urlInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         urlInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         urlInput.setSingleLine(false);
@@ -1070,6 +1337,7 @@ public class MainActivity extends Activity {
         if (setupCard != null) setupCard.setBackground(roundRect(cardBg, cardBorder, 20));
         if (setupTitleText != null) setupTitleText.setTextColor(textPrimary);
         if (setupStatusText != null) setupStatusText.setTextColor(textSecondary);
+        if (savedHostsHeader != null) savedHostsHeader.setTextColor(textSecondary);
         if (urlInput != null) {
             urlInput.setTextColor(textPrimary);
             urlInput.setHintTextColor(textMuted);
@@ -1139,6 +1407,189 @@ public class MainActivity extends Activity {
         if (loadingOverlay != null) loadingOverlay.setVisibility(View.GONE);
     }
 
+    private void renderSavedHostsListUi() {
+        if (savedHostsContainer == null || savedHostsHeader == null) return;
+        savedHostsContainer.removeAllViews();
+        JSONArray arr = loadSavedHosts();
+        if (arr.length() == 0) {
+            savedHostsHeader.setVisibility(View.GONE);
+            savedHostsContainer.setVisibility(View.GONE);
+            return;
+        }
+        savedHostsHeader.setVisibility(View.VISIBLE);
+        savedHostsContainer.setVisibility(View.VISIBLE);
+
+        boolean isLight = isPreferredLightTheme();
+        int rowBg = Color.parseColor(isLight ? "#f7f8fa" : "#16181d");
+        int rowActiveBg = Color.parseColor(isLight ? "#eef2ff" : "#1f2538");
+        int rowBorder = Color.parseColor(isLight ? "#e4e6ec" : "#2d3240");
+        int rowActiveBorder = Color.parseColor(isLight ? "#b7c8ff" : "#3d528c");
+        int titleClr = Color.parseColor(isLight ? "#14161a" : "#eceef2");
+        int subClr = Color.parseColor(isLight ? "#646b78" : "#9aa1af");
+        int accentBg = Color.parseColor(isLight ? "#4560e4" : "#6c86ff");
+        int ghostBorder = Color.parseColor(isLight ? "#d4d8e1" : "#343946");
+
+        String activeId = getPrefs().getString(KEY_ACTIVE_HOST_ID, "");
+        final int pSeq = hostsProbeSeq.incrementAndGet();
+
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o == null) continue;
+            final String hid = o.optString("id", "");
+            final String hName = o.optString("name", "星屿主电脑");
+            final String hBase = o.optString("base_url", "");
+            final boolean isCurrentLive = isSessionActive && hid.equals(activeId);
+
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setPadding(dp(12), dp(10), dp(12), dp(10));
+            card.setBackground(roundRect(isCurrentLive ? rowActiveBg : rowBg,
+                    isCurrentLive ? rowActiveBorder : rowBorder, 12));
+            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            cLp.bottomMargin = dp(8);
+
+            LinearLayout topRow = new LinearLayout(this);
+            topRow.setOrientation(LinearLayout.HORIZONTAL);
+            topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+            TextView tvName = new TextView(this);
+            tvName.setText("💻 " + hName + (isCurrentLive ? "（当前）" : ""));
+            tvName.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+            tvName.setTypeface(Typeface.DEFAULT_BOLD);
+            tvName.setTextColor(titleClr);
+            topRow.addView(tvName, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            final TextView tvStatus = new TextView(this);
+            tvStatus.setText("检测中…");
+            tvStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            tvStatus.setTextColor(subClr);
+            topRow.addView(tvStatus);
+            card.addView(topRow);
+
+            TextView tvAddr = new TextView(this);
+            tvAddr.setText(hBase);
+            tvAddr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            tvAddr.setTextColor(subClr);
+            LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            aLp.topMargin = dp(3);
+            aLp.bottomMargin = dp(8);
+            card.addView(tvAddr, aLp);
+
+            LinearLayout btnRow = new LinearLayout(this);
+            btnRow.setOrientation(LinearLayout.HORIZONTAL);
+
+            Button bOpen = new Button(this);
+            bOpen.setText(isCurrentLive ? "返回工作台" : "🚀 切换进入");
+            bOpen.setAllCaps(false);
+            bOpen.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            bOpen.setTypeface(Typeface.DEFAULT_BOLD);
+            bOpen.setTextColor(Color.WHITE);
+            bOpen.setBackground(roundRect(accentBg, 0, 9));
+            bOpen.setPadding(dp(12), 0, dp(12), 0);
+            bOpen.setOnClickListener(v -> {
+                if (isCurrentLive) {
+                    hideSetupOverlay();
+                    webView.setVisibility(View.VISIBLE);
+                } else {
+                    switchToSavedHostById(hid);
+                }
+            });
+            LinearLayout.LayoutParams boLp = new LinearLayout.LayoutParams(0, dp(34), 1f);
+            boLp.rightMargin = dp(6);
+            btnRow.addView(bOpen, boLp);
+
+            Button bRename = new Button(this);
+            bRename.setText("改名");
+            bRename.setAllCaps(false);
+            bRename.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            bRename.setTextColor(titleClr);
+            bRename.setBackground(roundRect(Color.TRANSPARENT, ghostBorder, 9));
+            bRename.setPadding(dp(10), 0, dp(10), 0);
+            bRename.setOnClickListener(v -> {
+                EditText et = new EditText(MainActivity.this);
+                et.setText(hName);
+                et.setSingleLine(true);
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("修改主电脑名称")
+                        .setView(et)
+                        .setPositiveButton("保存", (d, w) -> {
+                            renameSavedHostById(hid, et.getText().toString());
+                            renderSavedHostsListUi();
+                        })
+                        .setNegativeButton("取消", null)
+                        .show();
+            });
+            LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34));
+            brLp.rightMargin = dp(6);
+            btnRow.addView(bRename, brLp);
+
+            Button bDel = new Button(this);
+            bDel.setText("删除");
+            bDel.setAllCaps(false);
+            bDel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            bDel.setTextColor(Color.parseColor("#d64c4c"));
+            bDel.setBackground(roundRect(Color.TRANSPARENT, ghostBorder, 9));
+            bDel.setPadding(dp(10), 0, dp(10), 0);
+            bDel.setOnClickListener(v -> new AlertDialog.Builder(MainActivity.this)
+                    .setTitle("移除主电脑")
+                    .setMessage("确认从本机列表移除「" + hName + "」吗？（不会影响主电脑本身数据）")
+                    .setPositiveButton("移除", (d, w) -> {
+                        deleteSavedHostById(hid);
+                        renderSavedHostsListUi();
+                    })
+                    .setNegativeButton("取消", null)
+                    .show());
+            btnRow.addView(bDel, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)));
+
+            card.addView(btnRow);
+            savedHostsContainer.addView(card, cLp);
+
+            // Live parallel status probe for each saved host card
+            if (!hBase.isEmpty()) {
+                new Thread(() -> {
+                    long t0 = System.currentTimeMillis();
+                    int code = -1;
+                    String body = "";
+                    HttpURLConnection c = null;
+                    try {
+                        String u = hBase + "/api/remote/ping?t=" + System.currentTimeMillis();
+                        int to = isLocalLanUrl(u) ? 2000 : 4500;
+                        c = (HttpURLConnection) new URL(u).openConnection();
+                        c.setConnectTimeout(to);
+                        c.setReadTimeout(to);
+                        c.setRequestProperty("Accept", "application/json");
+                        code = c.getResponseCode();
+                        if (code == 200) {
+                            try (BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
+                                StringBuilder sb = new StringBuilder();
+                                String ln;
+                                while ((ln = br.readLine()) != null && sb.length() < 1024) sb.append(ln);
+                                body = sb.toString();
+                            }
+                        }
+                    } catch (Exception ignored) {
+                    } finally {
+                        if (c != null) try { c.disconnect(); } catch (Exception ignored) {}
+                    }
+                    final long ms = System.currentTimeMillis() - t0;
+                    final boolean ok = code == 200 && body.contains("\"ok\"") && !body.contains("\"enabled\":false");
+                    runOnUiThread(() -> {
+                        if (pSeq != hostsProbeSeq.get() || isFinishing()) return;
+                        if (ok) {
+                            tvStatus.setText("● 在线 " + ms + "ms");
+                            tvStatus.setTextColor(Color.parseColor("#1d9a64"));
+                        } else {
+                            tvStatus.setText("○ 未开启 / 离线");
+                            tvStatus.setTextColor(Color.parseColor("#8c92a0"));
+                        }
+                    });
+                }, "aether-host-card-probe").start();
+            }
+        }
+    }
+
     private void showSetupOverlay(String msg) {
         applyNativeTheme(isPreferredLightTheme());
         if (setupStatusText != null && msg != null) {
@@ -1147,6 +1598,7 @@ public class MainActivity extends Activity {
         if (resumeBtn != null) {
             resumeBtn.setVisibility(isSessionActive ? View.VISIBLE : View.GONE);
         }
+        renderSavedHostsListUi();
         if (setupOverlay != null) {
             setupOverlay.setVisibility(View.VISIBLE);
         }
@@ -1350,6 +1802,41 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void downloadFile(final String url, final String filename, final String sid) {
             startNativeDownload(url, filename, null, null, sid);
+        }
+
+        @JavascriptInterface
+        public String getSavedHostsJson() {
+            return loadSavedHosts().toString();
+        }
+
+        @JavascriptInterface
+        public String getActiveHostId() {
+            return getPrefs().getString(KEY_ACTIVE_HOST_ID, "");
+        }
+
+        @JavascriptInterface
+        public void switchToHost(final String hostEntryId) {
+            runOnUiThread(() -> switchToSavedHostById(hostEntryId));
+        }
+
+        @JavascriptInterface
+        public String saveOrUpdateHost(final String name, final String pairUrl) {
+            String cleaned = pairUrl == null ? "" : pairUrl.trim();
+            if (!cleaned.startsWith("http://") && !cleaned.startsWith("https://")) {
+                cleaned = "http://" + cleaned;
+            }
+            String base = extractBaseUrl(cleaned);
+            return upsertSavedHost("", name, cleaned, base, false);
+        }
+
+        @JavascriptInterface
+        public void renameHost(final String hostEntryId, final String newName) {
+            renameSavedHostById(hostEntryId, newName);
+        }
+
+        @JavascriptInterface
+        public void deleteHost(final String hostEntryId) {
+            deleteSavedHostById(hostEntryId);
         }
     }
 }
