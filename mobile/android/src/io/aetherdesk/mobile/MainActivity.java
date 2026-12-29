@@ -162,6 +162,10 @@ public class MainActivity extends Activity {
 
         webView = new WebView(this);
         webView.setVisibility(View.INVISIBLE);
+        webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        webView.setVerticalScrollBarEnabled(false);
+        webView.setHorizontalScrollBarEnabled(false);
         WebSettings ws = webView.getSettings();
         ws.setJavaScriptEnabled(true);
         ws.setDomStorageEnabled(true);
@@ -178,7 +182,7 @@ public class MainActivity extends Activity {
             ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         }
         String defaultUa = ws.getUserAgentString();
-        ws.setUserAgentString(defaultUa + " AetherMobileApp/2.9");
+        ws.setUserAgentString(defaultUa + " AetherMobileApp/2.10");
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
@@ -492,8 +496,8 @@ public class MainActivity extends Activity {
         try {
             Uri u = Uri.parse(url);
             String h = u.getHost() == null ? "" : u.getHost().toLowerCase();
-            return h.endsWith(".serveo.net")
-                    || h.endsWith(".serveousercontent.com")
+            // ONLY random ephemeral free domains (NEVER delete fixed *.ngrok-free.app or registered *.serveo.net!)
+            return h.endsWith(".serveousercontent.com")
                     || h.endsWith(".trycloudflare.com")
                     || h.endsWith(".lhr.life")
                     || h.endsWith(".pinggy.link");
@@ -607,16 +611,17 @@ public class MainActivity extends Activity {
                 HttpURLConnection conn = null;
                 try {
                     String pingUrl = (baseUrl != null && !baseUrl.isEmpty() ? baseUrl : extractBaseUrl(targetUrl))
-                            + "/api/remote/ping?serveo-skip-browser-warning=true&t=" + System.currentTimeMillis();
+                            + "/api/remote/ping?t=" + System.currentTimeMillis();
                     int probeTimeout = isLocalLanUrl(pingUrl) ? PROBE_TIMEOUT_LAN_MS : PROBE_TIMEOUT_PUBLIC_MS;
                     conn = (HttpURLConnection) new URL(pingUrl).openConnection();
                     conn.setRequestMethod("GET");
                     conn.setConnectTimeout(probeTimeout);
                     conn.setReadTimeout(probeTimeout);
                     conn.setUseCaches(false);
-                    conn.setInstanceFollowRedirects(false);
+                    conn.setInstanceFollowRedirects(true);
                     conn.setRequestProperty("Accept", "application/json");
                     conn.setRequestProperty("serveo-skip-browser-warning", "true");
+                    conn.setRequestProperty("ngrok-skip-browser-warning", "true");
                     conn.setRequestProperty("Bypass-Tunnel-Reminder", "true");
                     conn.setRequestProperty("X-Aether-Client-Id", getOrCreateClientId());
                     if (cookieHeader != null && !cookieHeader.isEmpty()) {
@@ -1207,7 +1212,7 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             HttpURLConnection c = null;
             try {
-                String u = cleanBase + "/api/remote/unpair-self?serveo-skip-browser-warning=true";
+                String u = cleanBase + "/api/remote/unpair-self";
                 int to = isLocalLanUrl(u) ? 2000 : 4000;
                 c = (HttpURLConnection) new URL(u).openConnection();
                 c.setRequestMethod("POST");
@@ -1216,6 +1221,7 @@ public class MainActivity extends Activity {
                 c.setReadTimeout(to);
                 c.setRequestProperty("Content-Type", "application/json");
                 c.setRequestProperty("serveo-skip-browser-warning", "true");
+                c.setRequestProperty("ngrok-skip-browser-warning", "true");
                 c.setRequestProperty("Bypass-Tunnel-Reminder", "true");
                 c.setRequestProperty("X-Aether-Client-Id", cid);
                 if (tok != null && !tok.isEmpty()) {
@@ -1289,7 +1295,7 @@ public class MainActivity extends Activity {
                 return pi.versionName.trim();
             }
         } catch (Exception ignored) {}
-        return "2.9.0";
+        return "2.10.0";
     }
 
     private int compareSemver(String remoteVer, String localVer) {
@@ -1390,6 +1396,7 @@ public class MainActivity extends Activity {
                 req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
                 req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
                 req.addRequestHeader("serveo-skip-browser-warning", "true");
+                req.addRequestHeader("ngrok-skip-browser-warning", "true");
                 pendingUpdateDownloadId = dm.enqueue(req);
                 Toast.makeText(MainActivity.this, "⬇️ 正在下载星屿 v" + targetVer + "（约 390 KB），下载完成后将自动弹出安装…", Toast.LENGTH_LONG).show();
             } catch (Exception e) {
@@ -1431,12 +1438,14 @@ public class MainActivity extends Activity {
             if (!savedBase.isEmpty()) {
                 HttpURLConnection c = null;
                 try {
-                    String u = savedBase + "/api/remote/ping?serveo-skip-browser-warning=true&t=" + System.currentTimeMillis();
+                    String u = savedBase + "/api/remote/ping?t=" + System.currentTimeMillis();
                     c = (HttpURLConnection) new URL(u).openConnection();
                     c.setConnectTimeout(3000);
                     c.setReadTimeout(3000);
+                    c.setInstanceFollowRedirects(true);
                     c.setRequestProperty("Accept", "application/json");
                     c.setRequestProperty("serveo-skip-browser-warning", "true");
+                    c.setRequestProperty("ngrok-skip-browser-warning", "true");
                     if (c.getResponseCode() == 200) {
                         try (BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
                             StringBuilder sb = new StringBuilder();
@@ -2111,13 +2120,15 @@ public class MainActivity extends Activity {
                     String body = "";
                     HttpURLConnection c = null;
                     try {
-                        String u = hBase + "/api/remote/ping?serveo-skip-browser-warning=true&t=" + System.currentTimeMillis();
+                        String u = hBase + "/api/remote/ping?t=" + System.currentTimeMillis();
                         int to = isLocalLanUrl(u) ? 2000 : 5000;
                         c = (HttpURLConnection) new URL(u).openConnection();
                         c.setConnectTimeout(to);
                         c.setReadTimeout(to);
+                        c.setInstanceFollowRedirects(true);
                         c.setRequestProperty("Accept", "application/json");
                         c.setRequestProperty("serveo-skip-browser-warning", "true");
+                        c.setRequestProperty("ngrok-skip-browser-warning", "true");
                         c.setRequestProperty("Bypass-Tunnel-Reminder", "true");
                         c.setRequestProperty("X-Aether-Client-Id", getOrCreateClientId());
                         code = c.getResponseCode();
