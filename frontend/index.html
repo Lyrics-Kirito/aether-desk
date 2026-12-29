@@ -447,12 +447,27 @@
       <!-- Right Collapsible Inspector Panel -->
       <aside class="right-panel" id="right-panel">
         <div class="right-tabs">
+          <button class="rtab" data-tab="files">文件</button>
           <button class="rtab active" data-tab="browser">视窗</button>
           <button class="rtab" data-tab="diff">变更</button>
           <button class="rtab" data-tab="terminal">终端</button>
           <button class="rtab" data-tab="memory">记忆</button>
           <button class="rtab" data-tab="plugins">配额</button>
           <button id="btn-close-right-mobile" class="icon-btn xs mobile-only" title="收起工作台" style="margin-left:auto">✕</button>
+        </div>
+
+        <div id="tab-files" class="rtab-body">
+          <div id="fs-roots-bar" class="fs-roots-bar"></div>
+          <div class="fs-toolbar">
+            <input id="fs-search" class="auth-input fs-search-input" type="text" placeholder="筛选当前目录文件…" />
+            <button id="btn-fs-sort" type="button" class="mini-btn ghost" title="切换按最新修改时间 / 名称排序">最新↓</button>
+            <button id="btn-fs-upload" type="button" class="mini-btn ghost" title="从本机上传文件到主电脑当前目录">⬆️ 上传</button>
+            <button id="btn-fs-refresh" type="button" class="icon-btn xs" title="刷新目录">↻</button>
+            <input id="fs-upload-input" type="file" multiple class="hidden" />
+          </div>
+          <div id="fs-breadcrumbs" class="fs-breadcrumbs"></div>
+          <div id="fs-scope-banner" class="fs-scope-banner hidden"></div>
+          <div id="fs-entry-list" class="fs-entry-list"></div>
         </div>
 
         <div id="tab-browser" class="rtab-body active">

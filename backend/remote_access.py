@@ -36,7 +36,9 @@ from .store import Store
 from .version import APP_VERSION
 
 REMOTE_SETTINGS_KEY = "remote_access_config"
+REMOTE_SESSIONS_KEY = "remote_paired_sessions"
 REMOTE_COOKIE_NAME = "aether_remote_session"
+SESSION_TTL_SECONDS = 30 * 24 * 3600  # 30-day persistent paired sessions across restarts
 _PROXY_TUNNEL_HEADERS = (
     "cf-connecting-ip",
     "cf-ray",
@@ -462,11 +464,21 @@ class RemoteAccessManager:
                     "token": tok,
                     "preferred_port": int(saved.get("preferred_port") or 18766),
                     "custom_public_url": str(saved.get("custom_public_url") or "").strip(),
+                    "allow_full_fs": bool(saved.get("allow_full_fs", False)),
                 },
             )
         self._token: str = tok
         self._preferred_port: int = int(saved.get("preferred_port") or 18766)
         self._custom_public_url: str = str(saved.get("custom_public_url") or "").strip()
+        self._allow_full_fs: bool = bool(saved.get("allow_full_fs", False))
+
+        # Restore persisted paired sessions so PC restarts/updates never force mobile re-login!
+        raw_sessions = self.store.get_setting(REMOTE_SESSIONS_KEY, {}) or {}
+        if isinstance(raw_sessions, dict):
+            cutoff = time.time() - SESSION_TTL_SECONDS
+            for sid, rec in raw_sessions.items():
+                if isinstance(sid, str) and isinstance(rec, dict) and float(rec.get("last_seen") or 0) >= cutoff:
+                    self._paired_sessions[sid] = dict(rec)
 
     def set_tunnel_change_callback(self, cb: Callable[[], None] | None) -> None:
         self._tunnel.set_on_change(cb)
@@ -478,8 +490,25 @@ class RemoteAccessManager:
                 "token": self._token,
                 "preferred_port": self._preferred_port,
                 "custom_public_url": self._custom_public_url,
+                "allow_full_fs": self._allow_full_fs,
             },
         )
+
+    def _save_sessions_locked(self) -> None:
+        try:
+            self.store.set_setting(REMOTE_SESSIONS_KEY, self._paired_sessions)
+        except Exception:
+            pass
+
+    @property
+    def allow_full_fs(self) -> bool:
+        return self._allow_full_fs
+
+    def set_allow_full_fs(self, enabled: bool) -> dict[str, Any]:
+        with self._lock:
+            self._allow_full_fs = bool(enabled)
+            self._save_config_locked()
+        return self.get_status()
 
     def classify_request(
         self,
@@ -587,6 +616,7 @@ class RemoteAccessManager:
                 if dev_label:
                     rec["label"] = dev_label
                     rec["device_key"] = dev_key
+                self._save_sessions_locked()
                 return existing_sid
 
             # 2. Deduplicate by (IP + device family): re-pairing from the same phone/app replaces its old entry
@@ -612,13 +642,16 @@ class RemoteAccessManager:
                     self._paired_sessions.items(), key=lambda kv: kv[1]["last_seen"]
                 )[0][0]
                 self._paired_sessions.pop(oldest, None)
+            self._save_sessions_locked()
         return sid
 
     def _prune_expired_sessions_locked(self) -> None:
-        cutoff = time.time() - 7 * 24 * 3600
+        cutoff = time.time() - SESSION_TTL_SECONDS
         expired = [k for k, v in self._paired_sessions.items() if v.get("last_seen", 0) < cutoff]
         for k in expired:
             self._paired_sessions.pop(k, None)
+        if expired:
+            self._save_sessions_locked()
 
     def verify_session(self, sid: str | None) -> bool:
         if not sid:
@@ -673,6 +706,7 @@ class RemoteAccessManager:
             self._token = "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(32))
             self._paired_sessions.clear()
             self._save_config_locked()
+            self._save_sessions_locked()
             return self._token
 
     def set_custom_public_url(self, raw_url: str) -> dict[str, Any]:
@@ -773,7 +807,8 @@ class RemoteAccessManager:
             if self._headless_mode:
                 return self.get_status()
             self._enabled = False
-            self._paired_sessions.clear()
+            # Keep persisted paired_sessions so previously paired devices don't need to re-scan
+            # when remote access is turned back ON later (only `rotate_token()` revokes devices!).
             srv = self._lan_server
             task_to_wait = self._lan_task
             self._lan_server = None
@@ -860,6 +895,7 @@ class RemoteAccessManager:
                 "custom_public_url": custom_base,
                 "custom_pair_url": custom_pair_url,
                 "custom_qr_svg": custom_qr_svg,
+                "allow_full_fs": self._allow_full_fs,
                 "android_apk_available": apk_ok,
                 "android_apk_size": apk_size,
                 "android_apk_version": apk_ver,

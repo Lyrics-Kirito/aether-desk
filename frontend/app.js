@@ -435,13 +435,14 @@ function notifyRemoteDisconnected(reasonText) {
     }
   } catch {}
   const msg = reasonText || "电脑端已关闭远程连接，已自动断开。";
+  try { localStorage.setItem("aether_remote_disconnected", msg); } catch {}
   try {
     if (window.AetherNative && typeof window.AetherNative.onHostDisconnected === "function") {
       window.AetherNative.onHostDisconnected(msg);
       return;
     }
   } catch {}
-  // Fallback overlay for mobile/desktop remote web browsers (Safari, Quark, Edge, etc.)
+  // Stationary disconnect screen for iOS / iPadOS WebClip & remote web browsers
   let ov = document.getElementById("aether-remote-disconnect-overlay");
   if (!ov) {
     ov = document.createElement("div");
@@ -450,13 +451,16 @@ function notifyRemoteDisconnected(reasonText) {
       "position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;padding:22px;" +
       "background:var(--bg-chrome);color:var(--text-primary);";
     ov.innerHTML =
-      `<div style="width:100%;max-width:360px;background:var(--bg-elevated);border:1px solid var(--border-subtle);border-radius:16px;padding:24px;box-shadow:var(--shadow-popover);">` +
-      `<div style="font-size:18px;font-weight:700;margin-bottom:8px;">远程连接已断开</div>` +
+      `<div style="width:100%;max-width:360px;background:var(--bg-elevated);border:1px solid var(--border-subtle);border-radius:20px;padding:24px;box-shadow:var(--shadow-popover);">` +
+      `<div style="font-size:18px;font-weight:700;margin-bottom:8px;">星屿 · 远程连接已断开</div>` +
       `<div id="aether-remote-disconnect-msg" style="font-size:13px;color:var(--text-secondary);line-height:1.55;margin-bottom:18px;"></div>` +
-      `<button id="aether-remote-reconnect-btn" type="button" style="width:100%;height:42px;border:none;border-radius:10px;background:var(--accent-primary);color:var(--accent-primary-ink);font-size:14px;font-weight:600;cursor:pointer;">重新连接主机</button>` +
+      `<button id="aether-remote-reconnect-btn" type="button" style="width:100%;height:42px;border:none;border-radius:12px;background:var(--accent-primary);color:var(--accent-primary-ink);font-size:14px;font-weight:600;cursor:pointer;">重新连接主机</button>` +
       `</div>`;
     document.body.appendChild(ov);
-    ov.querySelector("#aether-remote-reconnect-btn").onclick = () => location.reload();
+    ov.querySelector("#aether-remote-reconnect-btn").onclick = () => {
+      try { localStorage.removeItem("aether_remote_disconnected"); } catch {}
+      location.reload();
+    };
   }
   const msgEl = ov.querySelector("#aether-remote-disconnect-msg");
   if (msgEl) msgEl.textContent = msg;
@@ -1258,6 +1262,10 @@ async function selectRoom(roomId, fromHistory = false) {
   if (r) r.unread_count = 0;
   const data = await api(`/api/rooms/${roomId}/messages`);
   state.activeRoom = data.room;
+  state.fsCurrentPath = "";
+  if (document.querySelector(".rtab.active")?.dataset?.tab === "files" && !$("app")?.classList.contains("right-collapsed")) {
+    loadFileExplorer("", { silent: true });
+  }
   state.messages = data.messages || [];
   state.busyEngines = data.busy_engines || [];
   state.queuedEngines = data.queued_engines || {};
@@ -2336,11 +2344,22 @@ function buildMessageEl(m) {
 
   let attHtml = "";
   if (m.attachments && m.attachments.length) {
+    const remoteClient = isRemoteWebClient();
     attHtml = `<div class="att-grid">${m.attachments.map((a) => {
+      const pUrl = buildAuthedFsUrl(`/api/fs/preview?path=${encodeURIComponent(a.path)}`);
+      const dUrl = buildAuthedFsUrl(`/api/fs/preview?path=${encodeURIComponent(a.path)}&download=1`);
       const thumb = a.is_inline_image
-        ? `<img class="att-thumb" src="/api/fs/preview?path=${encodeURIComponent(a.path)}" data-preview-src="/api/fs/preview?path=${encodeURIComponent(a.path)}" />`
+        ? `<img class="att-thumb" src="${escapeHtml(pUrl)}" data-preview-file="${escapeHtml(a.path)}" />`
         : `<span>${a.is_dir ? SVG.folder : SVG.file}</span>`;
-      const routeBadge = a.routing_mode === "local_path_tool" ? " · 本地直读" : "";
+      const routeBadge = a.routing_mode === "local_path_tool" ? " · 主机本地" : "";
+      const btns = remoteClient
+        ? (a.is_dir
+          ? `<button class="msg-act-btn" data-browse-dir="${escapeHtml(a.path)}">浏览</button>`
+          : `<button class="msg-act-btn" data-preview-file="${escapeHtml(a.path)}">预览</button>
+             <button class="msg-act-btn" data-dl-url="${escapeHtml(dUrl)}" data-dl-name="${escapeHtml(a.name || "")}">下载</button>`)
+        : `${a.is_dir ? "" : `<button class="msg-act-btn" data-preview-file="${escapeHtml(a.path)}">预览</button>`}
+           <button class="msg-act-btn" data-reveal="${escapeHtml(a.path)}">定位</button>
+           <button class="msg-act-btn" data-open="${escapeHtml(a.path)}">打开</button>`;
       return `
         <div class="att-card">
           ${thumb}
@@ -2348,10 +2367,7 @@ function buildMessageEl(m) {
             <div class="att-name" title="${escapeHtml(a.path)}">${escapeHtml(a.name)}</div>
             <div class="att-sub">${escapeHtml(a.size_label || "")}${routeBadge}</div>
           </div>
-          <div class="att-btns">
-            <button class="msg-act-btn" data-reveal="${escapeHtml(a.path)}">定位</button>
-            <button class="msg-act-btn" data-open="${escapeHtml(a.path)}">打开</button>
-          </div>
+          <div class="att-btns">${btns}</div>
         </div>`;
     }).join("")}</div>`;
   }
@@ -2435,9 +2451,17 @@ function buildMessageEl(m) {
 
   row.querySelectorAll("[data-reveal]").forEach((b) => b.addEventListener("click", () => api("/api/fs/reveal", { method: "POST", body: JSON.stringify({ path: b.dataset.reveal }) })));
   row.querySelectorAll("[data-open]").forEach((b) => b.addEventListener("click", () => api("/api/fs/open", { method: "POST", body: JSON.stringify({ path: b.dataset.open }) })));
+  row.querySelectorAll("[data-preview-file]").forEach((b) => b.addEventListener("click", () => openFilePreviewModal(b.dataset.previewFile)));
+  row.querySelectorAll("[data-browse-dir]").forEach((b) => b.addEventListener("click", () => openFileExplorerAt(b.dataset.browseDir)));
+  row.querySelectorAll("[data-dl-url]").forEach((b) => b.addEventListener("click", () => triggerFileDownload(b.dataset.dlUrl, b.dataset.dlName)));
   row.querySelectorAll(".path-chip").forEach((chip) => {
-    chip.addEventListener("click", () => api("/api/fs/reveal", { method: "POST", body: JSON.stringify({ path: chip.dataset.path }) }));
-    chip.addEventListener("contextmenu", (e) => { e.preventDefault(); api("/api/fs/open", { method: "POST", body: JSON.stringify({ path: chip.dataset.path }) }); });
+    if (isRemoteWebClient()) {
+      chip.title = `${chip.dataset.path}（点击在线预览 / 下载到本地）`;
+      chip.addEventListener("click", () => openFilePreviewModal(chip.dataset.path));
+    } else {
+      chip.addEventListener("click", () => api("/api/fs/reveal", { method: "POST", body: JSON.stringify({ path: chip.dataset.path }) }));
+      chip.addEventListener("contextmenu", (e) => { e.preventDefault(); openFilePreviewModal(chip.dataset.path); });
+    }
   });
   row.querySelectorAll("[data-copy-code]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -5598,7 +5622,7 @@ function openMobileLeftDrawer() {
   }
 }
 
-function openMobileRightDrawer() {
+function openMobileRightDrawer(preferredTab) {
   if (!isMobileViewport()) return;
   const appEl = $("app");
   if (!appEl) return;
@@ -5610,10 +5634,360 @@ function openMobileRightDrawer() {
     bd.style.opacity = "";
     bd.classList.remove("hidden");
   }
-  if (state.activeRoomId) {
-    refreshRoomWorktrees().then(() => refreshGitDiff()).catch(() => {});
-    loadTerminalHistory().catch(() => {});
-    loadWorkspaceMemory().catch(() => {});
+  const targetTab = preferredTab || (state.rightTabInitializedMobile ? null : "files");
+  if (targetTab) {
+    state.rightTabInitializedMobile = true;
+    switchRightTab(targetTab);
+  } else {
+    const activeTab = document.querySelector(".rtab.active")?.dataset?.tab;
+    if (activeTab === "files") loadFileExplorer(state.fsCurrentPath || "", { silent: true });
+    else if (activeTab === "diff" && state.activeRoomId) refreshRoomWorktrees().then(() => refreshGitDiff()).catch(() => {});
+    else if (activeTab === "terminal") loadTerminalHistory().catch(() => {});
+    else if (activeTab === "memory") loadWorkspaceMemory().catch(() => {});
+  }
+}
+
+function switchRightTab(tabName) {
+  const targetBtn = document.querySelector(`.rtab[data-tab="${tabName}"]`);
+  const targetBody = $(`tab-${tabName}`);
+  if (!targetBtn || !targetBody) return;
+  document.querySelectorAll(".rtab").forEach((t) => t.classList.remove("active"));
+  document.querySelectorAll(".rtab-body").forEach((b) => b.classList.remove("active"));
+  targetBtn.classList.add("active");
+  targetBody.classList.add("active");
+  if (tabName === "files") loadFileExplorer(state.fsCurrentPath || "");
+  else if (tabName === "diff") refreshRoomWorktrees().then(() => refreshGitDiff()).catch(() => {});
+  else if (tabName === "terminal") loadTerminalHistory().catch(() => {});
+  else if (tabName === "memory") loadWorkspaceMemory().catch(() => {});
+}
+
+function buildAuthedFsUrl(rawUrl) {
+  const sid = isRemoteWebClient() ? getStoredRemoteSid() : "";
+  if (!sid) return rawUrl;
+  const sep = rawUrl.includes("?") ? "&" : "?";
+  return `${rawUrl}${sep}sid=${encodeURIComponent(sid)}`;
+}
+
+function triggerFileDownload(rawUrl, filename) {
+  const authed = buildAuthedFsUrl(rawUrl);
+  const name = filename || "download";
+  try {
+    if (window.AetherNative && typeof window.AetherNative.downloadFile === "function") {
+      window.AetherNative.downloadFile(authed, name, getStoredRemoteSid());
+      return;
+    }
+  } catch {}
+  const a = document.createElement("a");
+  a.href = authed;
+  a.download = name;
+  a.rel = "noopener";
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => a.remove(), 120);
+  showToast(`正在下载：${name}`, 2400);
+}
+
+function openFileExplorerAt(dirPath) {
+  if (isMobileViewport()) {
+    openMobileRightDrawer("files");
+  } else {
+    $("app")?.classList.remove("right-collapsed");
+    $("btn-toggle-right")?.classList.add("active");
+    applyPaneWidths(false);
+    switchRightTab("files");
+  }
+  loadFileExplorer(dirPath || "");
+}
+
+function _fsFileIcon(item) {
+  if (item.is_dir) return "📁";
+  const k = item.kind || "";
+  if (k === "image") return "🖼️";
+  if (k === "pdf") return "📕";
+  if (k === "office_docx") return "📘";
+  if (k === "office_xlsx" || k === "csv") return "📊";
+  if (k === "office_pptx") return "📽️";
+  if (k === "markdown") return "📝";
+  if (k === "html") return "🌐";
+  if (k === "audio") return "🎵";
+  if (k === "video") return "🎬";
+  if (k === "zip") return "🗜️";
+  if (k === "code") return "📄";
+  return "📦";
+}
+
+function _fmtShortMtime(ts) {
+  if (!ts) return "";
+  try {
+    const d = new Date(ts * 1000);
+    const now = new Date();
+    const sameDay = d.toDateString() === now.toDateString();
+    if (sameDay) return d.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+    return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  } catch {
+    return "";
+  }
+}
+
+async function loadFileExplorer(targetPath = "", opts = {}) {
+  const listEl = $("fs-entry-list");
+  const rootsEl = $("fs-roots-bar");
+  const crumbEl = $("fs-breadcrumbs");
+  const bannerEl = $("fs-scope-banner");
+  if (!listEl) return;
+  if (!opts.silent) {
+    listEl.innerHTML = `<div class="muted-text" style="padding:18px;text-align:center">正在加载主电脑文件列表…</div>`;
+  }
+  try {
+    const rid = state.activeRoomId || "";
+    const sortBy = state.fsSortBy || "mtime";
+    const q = ($("fs-search")?.value || "").trim();
+    const [rootsData, listData] = await Promise.all([
+      api(`/api/fs/roots?room_id=${encodeURIComponent(rid)}`),
+      api(`/api/fs/list?path=${encodeURIComponent(targetPath || "")}&room_id=${encodeURIComponent(rid)}&sort=${encodeURIComponent(sortBy)}&q=${encodeURIComponent(q)}`),
+    ]);
+    state.fsCurrentPath = listData.path || "";
+    state.fsRoots = rootsData.roots || [];
+
+    if (rootsEl) {
+      rootsEl.innerHTML = state.fsRoots.map((rt) => {
+        const active = listData.path && listData.path.toLowerCase().startsWith(rt.path.toLowerCase());
+        return `<button type="button" class="fs-root-chip ${active ? "active" : ""}" data-fs-root="${escapeHtml(rt.path)}">${escapeHtml(rt.label)}</button>`;
+      }).join("");
+      rootsEl.querySelectorAll("[data-fs-root]").forEach((b) => {
+        b.onclick = () => {
+          if ($("fs-search")) $("fs-search").value = "";
+          loadFileExplorer(b.dataset.fsRoot);
+        };
+      });
+    }
+
+    if (bannerEl) {
+      if (isRemoteWebClient()) {
+        bannerEl.classList.remove("hidden");
+        bannerEl.innerHTML = rootsData.allow_full_fs
+          ? `<span>🔓 已开启主电脑全盘只读浏览（可预览、下载与引用到对话）</span>`
+          : `<span>🔒 当前仅浏览工作区与对话文件 · 如需访问主电脑全部盘符请在电脑端「📱 远程连入」勾选开启</span>`;
+      } else {
+        bannerEl.classList.add("hidden");
+      }
+    }
+
+    if (crumbEl) {
+      const upBtn = listData.parent
+        ? `<button type="button" class="fs-crumb-btn up" data-fs-nav="${escapeHtml(listData.parent)}" title="返回上级目录">↑ 上级</button>`
+        : "";
+      const crumbs = (listData.breadcrumbs || []).map((c, idx, arr) =>
+        `${idx > 0 ? `<span class="fs-crumb-sep">/</span>` : ""}<button type="button" class="fs-crumb-btn ${idx === arr.length - 1 ? "cur" : ""}" data-fs-nav="${escapeHtml(c.path)}">${escapeHtml(c.label)}</button>`
+      ).join("");
+      crumbEl.innerHTML = `${upBtn}${crumbs}`;
+      crumbEl.querySelectorAll("[data-fs-nav]").forEach((b) => {
+        b.onclick = () => {
+          if ($("fs-search")) $("fs-search").value = "";
+          loadFileExplorer(b.dataset.fsNav);
+        };
+      });
+    }
+
+    const items = listData.items || [];
+    if (!items.length) {
+      listEl.innerHTML = `<div class="muted-text" style="padding:24px;text-align:center">${q ? "没有匹配该关键字的文件" : "当前目录为空"}</div>`;
+      return;
+    }
+
+    listEl.innerHTML = items.map((it) => {
+      const ico = _fsFileIcon(it);
+      const sub = it.is_dir ? _fmtShortMtime(it.mtime) : `${it.size_label} · ${_fmtShortMtime(it.mtime)}`;
+      const dUrl = `/api/fs/preview?path=${encodeURIComponent(it.path)}&download=1`;
+      return `
+        <div class="fs-row ${it.is_dir ? "is-dir" : "is-file"}" data-fs-open="${escapeHtml(it.path)}" data-fs-isdir="${it.is_dir ? "1" : "0"}">
+          <span class="fs-row-ico">${ico}</span>
+          <div class="fs-row-info">
+            <div class="fs-row-name" title="${escapeHtml(it.path)}">${escapeHtml(it.name)}</div>
+            <div class="fs-row-sub">${escapeHtml(sub)}</div>
+          </div>
+          <div class="fs-row-acts">
+            ${it.is_dir ? "" : `<button type="button" class="icon-btn xs" data-fs-dl="${escapeHtml(dUrl)}" data-fs-dlname="${escapeHtml(it.name)}" title="下载到本地">⬇️</button>`}
+            <button type="button" class="icon-btn xs" data-fs-quote="${escapeHtml(it.path)}" title="附加到输入框继续提问">📎</button>
+          </div>
+        </div>`;
+    }).join("") + (listData.truncated ? `<div class="muted-text" style="padding:10px;text-align:center;font-size:11.5px">仅显示前 ${items.length} 项（共 ${listData.total} 项），可使用上方搜索框筛选</div>` : "");
+
+    listEl.querySelectorAll(".fs-row").forEach((row) => {
+      row.onclick = (e) => {
+        if (e.target.closest(".fs-row-acts")) return;
+        const p = row.dataset.fsOpen;
+        if (row.dataset.fsIsdir === "1") {
+          if ($("fs-search")) $("fs-search").value = "";
+          loadFileExplorer(p);
+        } else {
+          openFilePreviewModal(p);
+        }
+      };
+    });
+    listEl.querySelectorAll("[data-fs-dl]").forEach((b) => {
+      b.onclick = (e) => {
+        e.stopPropagation();
+        triggerFileDownload(b.dataset.fsDl, b.dataset.fsDlname);
+      };
+    });
+    listEl.querySelectorAll("[data-fs-quote]").forEach((b) => {
+      b.onclick = async (e) => {
+        e.stopPropagation();
+        await attachLocalPath(b.dataset.fsQuote);
+        if (isMobileViewport()) closeMobileDrawer();
+        $("composer-input")?.focus();
+      };
+    });
+  } catch (err) {
+    let msg = String(err?.message || err || "无法加载目录");
+    try { const j = JSON.parse(msg); if (j?.detail) msg = j.detail; } catch {}
+    listEl.innerHTML = `<div class="auth-panel" style="margin:10px;color:var(--err-dot);font-size:12.5px;line-height:1.55">⚠️ ${escapeHtml(msg)}</div>`;
+  }
+}
+
+async function openFilePreviewModal(filePath) {
+  if (!filePath) return;
+  openModal("正在加载文件预览…", `<div class="muted-text" style="padding:28px;text-align:center">正在从主电脑读取文件…</div>`);
+  try {
+    const data = await api(`/api/fs/view?path=${encodeURIComponent(filePath)}`);
+    const streamUrl = buildAuthedFsUrl(data.stream_url || "");
+    const downloadUrl = buildAuthedFsUrl(data.download_url || "");
+    const truncNote = data.truncated ? `<div class="fp-trunc-note">⚡ 为节省流量当前仅预览前段内容，点击下方「下载到本机」可获取完整原文件。</div>` : "";
+    let bodyHtml = "";
+
+    if (data.kind === "image") {
+      bodyHtml = `
+        <div class="fp-img-wrap">
+          <img id="fp-preview-img" src="${escapeHtml(streamUrl)}" alt="${escapeHtml(data.name)}" />
+        </div>`;
+    } else if (data.kind === "markdown") {
+      bodyHtml = `${truncNote}<div class="fp-doc-sheet msg-content">${renderMarkdown(data.text || "")}</div>`;
+    } else if (data.kind === "code") {
+      const lines = (data.text || "").split(/\r?\n/);
+      const numbered = lines.map((ln, i) => `<div class="fp-code-line"><span class="fp-ln">${i + 1}</span><span>${escapeHtml(ln) || " "}</span></div>`).join("");
+      bodyHtml = `${truncNote}<div class="fp-code-box">${numbered}</div>`;
+    } else if (data.kind === "csv") {
+      const rows = data.rows || [];
+      const head = rows[0] ? `<thead><tr>${rows[0].map((c) => `<th>${escapeHtml(c)}</th>`).join("")}</tr></thead>` : "";
+      const body = rows.slice(1).map((r) => `<tr>${r.map((c) => `<td>${escapeHtml(c)}</td>`).join("")}</tr>`).join("");
+      bodyHtml = `${truncNote}<div class="fp-table-wrap"><table class="fp-table">${head}<tbody>${body}</tbody></table></div>`;
+    } else if (data.kind === "html") {
+      bodyHtml = `<iframe class="fp-iframe" src="${escapeHtml(streamUrl)}" sandbox="allow-scripts allow-same-origin"></iframe>`;
+    } else if (data.kind === "pdf") {
+      const isAndroid = /Android/i.test(navigator.userAgent || "");
+      bodyHtml = isAndroid
+        ? `<div class="auth-panel" style="gap:10px;text-align:center;padding:20px">
+             <div style="font-size:36px">📕</div>
+             <div><strong>${escapeHtml(data.name)}</strong>（${escapeHtml(data.size_label)}）</div>
+             <div class="muted-text">安卓系统内嵌内核不支持直接平铺 PDF，点击下方可直接下载到手机并用系统 PDF 阅读器 / WPS 打开，或在新窗口查看。</div>
+             <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
+               <button type="button" id="fp-pdf-open" class="mini-btn ghost">↗ 新窗口打开</button>
+             </div>
+           </div>`
+        : `<iframe class="fp-iframe" src="${escapeHtml(streamUrl)}"></iframe>`;
+    } else if (data.kind === "office_docx") {
+      bodyHtml = `${truncNote}<div class="fp-doc-sheet">${data.html || ""}</div>`;
+    } else if (data.kind === "office_xlsx") {
+      const sheets = data.sheets || [];
+      if (!sheets.length) {
+        bodyHtml = `<div class="muted-text" style="padding:20px;text-align:center">工作簿为空或暂不支持预览，请直接下载查看原表格。</div>`;
+      } else {
+        const tabs = sheets.map((s, idx) => `<button type="button" class="fp-sheet-tab ${idx === 0 ? "active" : ""}" data-sheet-idx="${idx}">${escapeHtml(s.name)}</button>`).join("");
+        bodyHtml = `${truncNote}<div class="fp-sheet-tabs">${tabs}</div><div id="fp-xlsx-host" class="fp-table-wrap"></div>`;
+      }
+    } else if (data.kind === "office_pptx") {
+      const slides = data.slides || [];
+      bodyHtml = `${truncNote}<div class="fp-slides-list">${
+        slides.length
+          ? slides.map((s) => `<div class="fp-slide-card"><div class="fp-slide-num">第 ${s.index} 页</div>${s.lines.map((l) => `<p>${escapeHtml(l)}</p>`).join("") || `<p class="muted-text">（无文字内容）</p>`}</div>`).join("")
+          : `<div class="muted-text" style="padding:20px;text-align:center">未提取到幻灯片文字，请下载原文件查看。</div>`
+      }</div>`;
+    } else if (data.kind === "audio") {
+      bodyHtml = `<div class="auth-panel" style="padding:20px;align-items:center;gap:12px"><div style="font-size:32px">🎵</div><audio controls preload="metadata" style="width:100%" src="${escapeHtml(streamUrl)}"></audio></div>`;
+    } else if (data.kind === "video") {
+      bodyHtml = `<div class="fp-video-wrap"><video controls playsinline preload="metadata" src="${escapeHtml(streamUrl)}"></video></div>`;
+    } else if (data.kind === "zip") {
+      const ents = data.entries || [];
+      bodyHtml = `${truncNote}<div class="fp-zip-list">${ents.map((e) => `<div class="fp-zip-row"><span>${e.is_dir ? "📁" : "📄"} ${escapeHtml(e.name)}</span><span class="muted-text">${escapeHtml(e.size_label)}</span></div>`).join("")}</div>`;
+    } else {
+      bodyHtml = `
+        <div class="auth-panel" style="gap:8px;text-align:center;padding:24px">
+          <div style="font-size:36px">📦</div>
+          <div><strong>${escapeHtml(data.name)}</strong></div>
+          <div class="muted-text">大小：${escapeHtml(data.size_label)} · 格式：${escapeHtml(data.ext || "二进制文件")}</div>
+          <div class="muted-text">该格式暂不支持免下载在线渲染，可直接下载到本机用对应软件打开。</div>
+        </div>`;
+    }
+
+    const hostLocalBtns = !isRemoteWebClient()
+      ? `<button type="button" id="fp-btn-reveal" class="mini-btn ghost">定位</button>
+         <button type="button" id="fp-btn-sysopen" class="mini-btn ghost">本机打开</button>`
+      : "";
+    const copyBtn = (data.kind === "markdown" || data.kind === "code")
+      ? `<button type="button" id="fp-btn-copy" class="mini-btn ghost">复制全文</button>`
+      : "";
+
+    openModal(`${data.name}（${data.size_label}）`, `
+      <div class="fp-path-bar" title="${escapeHtml(data.path)}">${escapeHtml(data.path)}</div>
+      <div class="fp-preview-body">${bodyHtml}</div>
+      <div class="modal-footer" style="justify-content:space-between;flex-wrap:wrap;gap:6px">
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button type="button" id="fp-btn-quote" class="mini-btn ghost">📎 引用到对话</button>
+          ${copyBtn}
+          ${hostLocalBtns}
+        </div>
+        <button type="button" id="fp-btn-download" class="mini-btn">⬇️ 下载到本机</button>
+      </div>
+    `);
+
+    if (data.kind === "office_xlsx" && (data.sheets || []).length) {
+      const renderSheet = (idx) => {
+        const sh = data.sheets[idx];
+        const host = $("fp-xlsx-host");
+        if (!host || !sh) return;
+        const rows = sh.rows || [];
+        const head = rows[0] ? `<thead><tr>${rows[0].map((c) => `<th>${escapeHtml(c)}</th>`).join("")}</tr></thead>` : "";
+        const body = rows.slice(1).map((r) => `<tr>${r.map((c) => `<td>${escapeHtml(c)}</td>`).join("")}</tr>`).join("");
+        host.innerHTML = `<table class="fp-table">${head}<tbody>${body}</tbody></table>`;
+      };
+      renderSheet(0);
+      document.querySelectorAll("[data-sheet-idx]").forEach((btn) => {
+        btn.onclick = () => {
+          document.querySelectorAll("[data-sheet-idx]").forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          renderSheet(Number(btn.dataset.sheetIdx || 0));
+        };
+      });
+    }
+
+    $("fp-preview-img")?.addEventListener("click", () => {
+      $("lightbox-img").src = streamUrl;
+      $("lightbox").classList.remove("hidden");
+    });
+    $("fp-pdf-open")?.addEventListener("click", () => window.open(streamUrl, "_blank"));
+    $("fp-btn-download")?.addEventListener("click", () => triggerFileDownload(downloadUrl, data.name));
+    $("fp-btn-copy")?.addEventListener("click", async () => {
+      await copyTextToClipboard(data.text || "");
+      showToast("已复制文件内容");
+    });
+    $("fp-btn-quote")?.addEventListener("click", async () => {
+      await attachLocalPath(data.path);
+      closeModal();
+      if (isMobileViewport()) closeMobileDrawer();
+      $("composer-input")?.focus();
+      showToast(`已附着 ${data.name} 到输入框`);
+    });
+    $("fp-btn-reveal")?.addEventListener("click", () => api("/api/fs/reveal", { method: "POST", body: JSON.stringify({ path: data.path }) }));
+    $("fp-btn-sysopen")?.addEventListener("click", () => api("/api/fs/open", { method: "POST", body: JSON.stringify({ path: data.path }) }));
+  } catch (err) {
+    let msg = String(err?.message || err || "文件预览失败");
+    try { const j = JSON.parse(msg); if (j?.detail) msg = j.detail; } catch {}
+    openModal("无法预览文件", `
+      <div class="auth-panel" style="color:var(--err-dot);line-height:1.6">⚠️ ${escapeHtml(msg)}</div>
+      <div class="modal-footer"><button type="button" id="fp-err-ok" class="mini-btn ghost">关闭</button></div>
+    `);
+    $("fp-err-ok")?.addEventListener("click", closeModal);
   }
 }
 
@@ -5650,7 +6024,7 @@ function setupMobileSwipeGestures() {
   const isInsideHorizScroll = (target) => {
     let el = target;
     while (el && el !== appEl && el !== document.body) {
-      if (el.matches?.("pre, code, table, input, textarea, select, .at-chips-slot, .mobile-controls-bar, .workspace-crumb, .right-tabs, .device-chip-list, .wt-switcher-bar")) {
+      if (el.matches?.("pre, code, table, input, textarea, select, .at-chips-slot, .mobile-controls-bar, .workspace-crumb, .right-tabs, .device-chip-list, .wt-switcher-bar, .fs-roots-bar, .fs-breadcrumbs, .fp-table-wrap, .fp-sheet-tabs")) {
         if (el.scrollWidth > el.clientWidth + 4 || el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
           return true;
         }
@@ -5683,8 +6057,8 @@ function setupMobileSwipeGestures() {
     const rightOpen = !appEl.classList.contains("right-collapsed");
     openState = leftOpen ? "left" : rightOpen ? "right" : "none";
 
-    // When closed, skip horizontal scroll areas (code blocks, horizontal pill bars, text inputs)
-    if (openState === "none" && isInsideHorizScroll(e.target)) return;
+    // Skip horizontal scroll areas (code blocks, pill bars, file breadcrumbs, text inputs)
+    if (isInsideHorizScroll(e.target)) return;
 
     const t = e.touches[0];
     startX = lastX = t.clientX;
@@ -5877,20 +6251,22 @@ function openMobileQuickToolsSheet() {
   const inNative = isNativeMobileApp();
   openModal("快捷工具", `
     <div class="mob-tools-grid">
-      <button type="button" class="mob-tool-tile" id="mtool-file"><span class="mob-tool-ico">📎</span><span>文件 / 图片</span></button>
+      <button type="button" class="mob-tool-tile" id="mtool-files"><span class="mob-tool-ico">📂</span><span>主电脑文件</span></button>
+      <button type="button" class="mob-tool-tile" id="mtool-file"><span class="mob-tool-ico">📎</span><span>上传文件</span></button>
       <button type="button" class="mob-tool-tile" id="mtool-skills"><span class="mob-tool-ico">✨</span><span>/ 技能指令</span></button>
       <button type="button" class="mob-tool-tile" id="mtool-live"><span class="mob-tool-ico">🎙️</span><span>Live 语音</span></button>
-      <button type="button" class="mob-tool-tile" id="mtool-right"><span class="mob-tool-ico">🛠️</span><span>代码与终端</span></button>
+      <button type="button" class="mob-tool-tile" id="mtool-right"><span class="mob-tool-ico">🛠️</span><span>变更与终端</span></button>
       ${isGroup ? `<button type="button" class="mob-tool-tile ${state.crossReviewMode ? "active" : ""}" id="mtool-review"><span class="mob-tool-ico">✓</span><span>${state.crossReviewMode ? "退出评审" : "交叉评审"}</span></button>` : ""}
       <button type="button" class="mob-tool-tile" id="mtool-room"><span class="mob-tool-ico">⚙️</span><span>会话与目录</span></button>
       <button type="button" class="mob-tool-tile" id="mtool-theme"><span class="mob-tool-ico">${isLight ? "🌙" : "☀️"}</span><span>${isLight ? "暗夜模式" : "浅色模式"}</span></button>
       <button type="button" class="mob-tool-tile" id="mtool-host"><span class="mob-tool-ico">${inNative ? "📷" : "📱"}</span><span>${inNative ? "扫码换主机" : "装手机 App"}</span></button>
     </div>
   `);
+  $("mtool-files")?.addEventListener("click", () => { closeModal(); openMobileRightDrawer("files"); });
   $("mtool-file")?.addEventListener("click", () => { closeModal(); $("btn-attach-file")?.click(); });
   $("mtool-skills")?.addEventListener("click", () => openSkillsManagerModal());
   $("mtool-live")?.addEventListener("click", () => { closeModal(); $("btn-live-call")?.click(); });
-  $("mtool-right")?.addEventListener("click", () => { closeModal(); openMobileRightDrawer(); });
+  $("mtool-right")?.addEventListener("click", () => { closeModal(); openMobileRightDrawer("diff"); });
   $("mtool-review")?.addEventListener("click", () => { closeModal(); setCrossReviewMode(!state.crossReviewMode); });
   $("mtool-room")?.addEventListener("click", () => openMobileRoomSheet());
   $("mtool-theme")?.addEventListener("click", () => { applyTheme(isLight ? "dark" : "light", { manual: true }); closeModal(); });
@@ -6958,8 +7334,20 @@ async function openRemoteAccessModal(silentRefresh = false) {
         <div class="muted-text" style="font-size:12px">关闭时本机不开放任何网络端口；若需 24 小时云服务器运行，可执行 <code>Aether --serve</code> 无头模式。</div>
       </div>`;
 
+  const fsScopeBlock = st.enabled && !isRemoteWebClient()
+    ? `
+      <label class="remote-fs-scope-card" style="display:flex;align-items:flex-start;gap:9px;padding:10px 12px;margin-top:10px;border-radius:12px;border:1px solid var(--border-subtle);background:var(--bg-surface);cursor:pointer">
+        <input type="checkbox" id="chk-remote-full-fs" ${st.allow_full_fs ? "checked" : ""} style="margin-top:3px;accent-color:var(--agy-tint)" />
+        <div style="font-size:12.2px;line-height:1.5">
+          <strong>允许手机 / 其他设备浏览主电脑全部盘符与本地文件夹（只读预览 / 下载）</strong>
+          <div class="muted-text" style="font-size:11.5px">默认关闭（推荐）：远程设备仅可访问当前工作区及对话内提及的文件；开启后可随时跨设备调取主电脑任意文件夹内容（不开放远程删除）。</div>
+        </div>
+      </label>`
+    : "";
+
   openModal("远程与手机随身连入", `
     ${qrBlock}
+    ${fsScopeBlock}
     <div class="modal-footer" style="justify-content:space-between;flex-wrap:wrap;gap:6px">
       <div style="display:flex;gap:6px;flex-wrap:wrap">
         <button type="button" id="btn-remote-hosts" class="mini-btn ghost">🌐 多主机切换</button>
@@ -7115,6 +7503,19 @@ async function openRemoteAccessModal(silentRefresh = false) {
     openRemoteAccessModal(true);
   });
   $("btn-remote-hosts")?.addEventListener("click", () => openMultiHostModal(true));
+  $("chk-remote-full-fs")?.addEventListener("change", async (e) => {
+    const allowed = Boolean(e.target.checked);
+    try {
+      state.remoteStatus = await api("/api/remote/fs-scope", {
+        method: "POST",
+        body: JSON.stringify({ allow_full_fs: allowed }),
+      });
+      showToast(allowed ? "🔓 已允许远程只读浏览主电脑全部盘符与目录" : "🔒 已恢复仅允许远程访问工作区与对话文件");
+    } catch (err) {
+      e.target.checked = !allowed;
+      showToast(`设置失败：${err.message || err}`, 3600);
+    }
+  });
 }
 
 // ---------- v2.1.0: Task Inbox, Checkpoints, aether.yaml, Git/PR/CI Loop, /Slash Skills & Multi-Host ----------
@@ -8118,17 +8519,41 @@ function wireEvents() {
     }
   });
 
-  // Right Tabs, Browser Design Mode, Terminal & Memory
+  // Right Tabs, Host File Explorer, Browser Design Mode, Terminal & Memory
   document.querySelectorAll(".rtab").forEach((tab) => {
-    tab.onclick = () => {
-      document.querySelectorAll(".rtab").forEach((t) => t.classList.remove("active"));
-      document.querySelectorAll(".rtab-body").forEach((b) => b.classList.remove("active"));
-      tab.classList.add("active");
-      $(`tab-${tab.dataset.tab}`).classList.add("active");
-      if (tab.dataset.tab === "diff") refreshRoomWorktrees().then(() => refreshGitDiff());
-      else if (tab.dataset.tab === "terminal") loadTerminalHistory();
-      else if (tab.dataset.tab === "memory") loadWorkspaceMemory();
-    };
+    tab.onclick = () => switchRightTab(tab.dataset.tab);
+  });
+  let fsSearchTimer = null;
+  $("fs-search")?.addEventListener("input", () => {
+    clearTimeout(fsSearchTimer);
+    fsSearchTimer = setTimeout(() => loadFileExplorer(state.fsCurrentPath || "", { silent: true }), 180);
+  });
+  $("btn-fs-sort")?.addEventListener("click", () => {
+    state.fsSortBy = state.fsSortBy === "name" ? "mtime" : "name";
+    $("btn-fs-sort").textContent = state.fsSortBy === "name" ? "名称↑" : "最新↓";
+    loadFileExplorer(state.fsCurrentPath || "", { silent: true });
+  });
+  $("btn-fs-refresh")?.addEventListener("click", () => loadFileExplorer(state.fsCurrentPath || ""));
+  $("btn-fs-upload")?.addEventListener("click", () => $("fs-upload-input")?.click());
+  $("fs-upload-input")?.addEventListener("change", async (e) => {
+    const files = [...(e.target.files || [])];
+    e.target.value = "";
+    if (!files.length || !state.fsCurrentPath) return;
+    let okCnt = 0;
+    for (const f of files) {
+      try {
+        const fd = new FormData();
+        fd.append("file", f);
+        await api(`/api/fs/upload-to-dir?dir_path=${encodeURIComponent(state.fsCurrentPath)}`, { method: "POST", body: fd });
+        okCnt += 1;
+      } catch (err) {
+        showToast(`上传 ${f.name} 失败：${err.message || err}`, 3600);
+      }
+    }
+    if (okCnt > 0) {
+      showToast(`✅ 已上传 ${okCnt} 个文件到主电脑当前目录`);
+      loadFileExplorer(state.fsCurrentPath, { silent: true });
+    }
   });
   $("btn-browser-go").onclick = loadBrowserPreviewUrl;
   $("browser-url")?.addEventListener("keydown", (e) => { if (e.key === "Enter") loadBrowserPreviewUrl(); });
@@ -8209,6 +8634,25 @@ async function init() {
   })();
   applyTheme(savedTheme, { manual: false });
   if (isRemoteWebClient()) {
+    const isFreshPairUrl = /^\/p\/[^/]+\/?$/.test(location.pathname || "")
+      || Boolean(location.search && /[?&](pair|sid)=/.test(location.search));
+    if (isFreshPairUrl) {
+      try { localStorage.removeItem("aether_remote_disconnected"); } catch {}
+    } else if (!isNativeMobileApp()) {
+      // iOS / iPadOS Home Screen WebClip & remote browser: stay calmly on disconnect screen
+      // when host previously closed remote access (don't loop connect errors!)
+      try {
+        const prevDisc = localStorage.getItem("aether_remote_disconnected");
+        if (prevDisc) {
+          const probe = await probeRemoteAlive();
+          if (!probe.alive) {
+            notifyRemoteDisconnected(prevDisc);
+            return;
+          }
+          localStorage.removeItem("aether_remote_disconnected");
+        }
+      } catch {}
+    }
     document.addEventListener("visibilitychange", async () => {
       if (document.visibilityState === "visible" && !state.remoteKicked) {
         const probe = await probeRemoteAlive();

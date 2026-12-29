@@ -38,10 +38,17 @@ from .paths import get_frontend_dir
 from .platform_compat import get_arch_name, get_os_name, get_platform_tag, is_windows
 from .remote_access import (
     REMOTE_COOKIE_NAME,
+    SESSION_TTL_SECONDS,
     RemoteAccessManager,
     build_ios_mobileconfig,
     get_embedded_android_apk_version,
     is_loopback_host,
+)
+from .remote_files import (
+    build_file_preview_payload,
+    get_fs_roots,
+    is_path_allowed,
+    list_directory_entries,
 )
 from .store import Store
 from .updater import AutoUpdater
@@ -334,7 +341,7 @@ async def remote_auth_and_cache_middleware(request: Request, call_next):
                 httponly=True,
                 secure=is_https,
                 samesite="lax",
-                max_age=7 * 24 * 3600,
+                max_age=SESSION_TTL_SECONDS,
             )
             return page
         return HTMLResponse(_REMOTE_PAIR_HTML, status_code=401)
@@ -1594,12 +1601,131 @@ def api_fs_open(req: PathRequest) -> dict[str, Any]:
     return {"ok": ok}
 
 
+def _is_req_local(request: Request) -> bool:
+    raw_host = request.client.host if request.client else "127.0.0.1"
+    srv_scope = request.scope.get("server")
+    srv_port = int(srv_scope[1]) if (srv_scope and len(srv_scope) > 1 and srv_scope[1]) else None
+    is_local, _, _ = remote_access.classify_request(
+        client_host=raw_host,
+        headers=request.headers,
+        server_port=srv_port,
+        url_scheme=request.url.scheme,
+    )
+    return is_local
+
+
+@app.get("/api/fs/roots")
+def api_fs_roots(request: Request, room_id: str = "") -> dict[str, Any]:
+    return get_fs_roots(
+        store,
+        room_id=room_id,
+        is_local=_is_req_local(request),
+        allow_full_fs=remote_access.allow_full_fs,
+    )
+
+
+@app.get("/api/fs/list")
+def api_fs_list(
+    request: Request,
+    path: str = "",
+    room_id: str = "",
+    sort: str = "mtime",
+    q: str = "",
+) -> dict[str, Any]:
+    is_local = _is_req_local(request)
+    target = path.strip()
+    if not target:
+        roots_info = get_fs_roots(
+            store,
+            room_id=room_id,
+            is_local=is_local,
+            allow_full_fs=remote_access.allow_full_fs,
+        )
+        target = roots_info["default_path"]
+    try:
+        return list_directory_entries(
+            target,
+            store,
+            is_local=is_local,
+            allow_full_fs=remote_access.allow_full_fs,
+            sort_by=sort,
+            query=q,
+        )
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc))
+
+
+@app.get("/api/fs/view")
+def api_fs_view(request: Request, path: str) -> dict[str, Any]:
+    try:
+        return build_file_preview_payload(
+            path,
+            store,
+            is_local=_is_req_local(request),
+            allow_full_fs=remote_access.allow_full_fs,
+        )
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc))
+
+
 @app.get("/api/fs/preview")
-def api_fs_preview(path: str) -> FileResponse:
-    p = Path(path).expanduser().resolve()
+def api_fs_preview(request: Request, path: str, download: bool = False) -> FileResponse:
+    from urllib.parse import quote as _url_quote
+
+    ok, p, err = is_path_allowed(
+        path,
+        store,
+        is_local=_is_req_local(request),
+        allow_full_fs=remote_access.allow_full_fs,
+    )
+    if not ok or p is None:
+        raise HTTPException(403, err or "无权访问该文件")
     if not p.is_file():
         raise HTTPException(404, "File not found")
+    if download:
+        enc_name = _url_quote(p.name, safe="")
+        ascii_fallback = "".join(c if 32 <= ord(c) < 127 and c not in '"\\' else "_" for c in p.name) or "download"
+        return FileResponse(
+            str(p),
+            headers={
+                "Content-Disposition": f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{enc_name}",
+                "Cache-Control": "no-store",
+            },
+        )
     return FileResponse(str(p))
+
+
+@app.post("/api/fs/upload-to-dir")
+async def api_fs_upload_to_dir(
+    request: Request,
+    dir_path: str,
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    is_local = _is_req_local(request)
+    ok, target_dir, err = is_path_allowed(
+        dir_path,
+        store,
+        is_local=is_local,
+        allow_full_fs=remote_access.allow_full_fs,
+    )
+    if not ok or target_dir is None or not target_dir.is_dir():
+        raise HTTPException(403, err or "无权上传到该目录")
+    safe_name = Path(file.filename or "upload.bin").name
+    safe_name = "".join(c if c not in '<>:"/\\|?*' else "_" for c in safe_name) or "upload.bin"
+    dest = target_dir / safe_name
+    if dest.exists():
+        stem, sfx = dest.stem, dest.suffix
+        idx = 1
+        while dest.exists() and idx < 999:
+            dest = target_dir / f"{stem}_{idx}{sfx}"
+            idx += 1
+    data = await file.read()
+    dest.write_bytes(data)
+    return {"ok": True, "file": inspect_local_path(str(dest))}
 
 
 @app.get("/api/rooms/{room_id}/git")
@@ -1870,6 +1996,19 @@ async def api_remote_custom_url(req: RemoteCustomUrlRequest) -> dict[str, Any]:
         raise HTTPException(400, str(exc))
 
 
+class RemoteFsScopeRequest(BaseModel):
+    allow_full_fs: bool = False
+
+
+@app.post("/api/remote/fs-scope")
+async def api_remote_fs_scope(request: Request, req: RemoteFsScopeRequest) -> dict[str, Any]:
+    if not _is_req_local(request):
+        raise HTTPException(403, "安全限制：仅主电脑本机可更改远程目录访问权限")
+    st = remote_access.set_allow_full_fs(req.allow_full_fs)
+    await hub.broadcast({"type": "remote_status_updated", "status": st})
+    return st
+
+
 @app.post("/api/remote/rotate")
 async def api_remote_rotate() -> dict[str, Any]:
     remote_access.rotate_token()
@@ -1911,7 +2050,7 @@ async def api_remote_pair(request: Request, req: RemotePairRequest) -> JSONRespo
         httponly=True,
         secure=is_https,
         samesite="lax",
-        max_age=7 * 24 * 3600,
+        max_age=SESSION_TTL_SECONDS,
     )
     return resp
 
@@ -2463,7 +2602,7 @@ def serve_index(request: Request) -> HTMLResponse:
             httponly=True,
             secure=is_https,
             samesite="lax",
-            max_age=7 * 24 * 3600,
+            max_age=SESSION_TTL_SECONDS,
         )
     return resp
 

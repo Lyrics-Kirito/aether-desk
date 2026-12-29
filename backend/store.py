@@ -545,6 +545,24 @@ class Store:
             ).fetchone()
             return dict(row) if row else None
 
+    def is_path_referenced(self, resolved_path: str) -> bool:
+        """Check whether a local file path was attached or explicitly mentioned in any chat message."""
+        p_norm = (resolved_path or "").strip()
+        if not p_norm:
+            return False
+        variants = {p_norm, p_norm.replace("\\", "/"), p_norm.replace("/", "\\")}
+        with self._lock:
+            cur = self._conn.cursor()
+            for v in variants:
+                like_pat = f"%{v}%"
+                row = cur.execute(
+                    "SELECT 1 FROM messages WHERE attachments_json LIKE ? OR content LIKE ? LIMIT 1",
+                    (like_pat, like_pat),
+                ).fetchone()
+                if row is not None:
+                    return True
+        return False
+
     def get_setting(self, key: str, default: Any = None) -> Any:
         with self._lock:
             row = self._conn.execute(
